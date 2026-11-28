@@ -18216,6 +18216,7 @@ function writeScanState(dir, versions, lastSeenMergeSha, rows) {
 import { mkdtempSync as mkdtempSync2, rmSync as rmSync4 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join13 } from "node:path";
+import { spawnSync as spawnSync3 } from "node:child_process";
 var TEXT_DESCRIPTOR_FIELDS = 3;
 var DAY_MS3 = 864e5;
 var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS3) * DAY_MS3 + DAY_MS3);
@@ -18232,7 +18233,7 @@ function landingCommits(runGit3, record) {
   const mergeCommit = parts.length === 3;
   const head2 = mergeCommit ? parts[2] : record.merge_sha;
   if (!head2 || !/^[0-9a-f]{40}$/.test(head2)) return null;
-  const list = runGit3(["log", "--format=%H%x00%an%x00%ae%x00%B%x00", `${record.base_sha}..${head2}`]);
+  const list = runGit3(["log", ...record.landed_by === "rebase" ? ["--first-parent"] : [], "--format=%H%x00%an%x00%ae%x00%B%x00", `${record.base_sha}..${head2}`]);
   if (list.exitCode !== 0) return null;
   const fields = list.stdout.split("\0");
   const commits = [];
@@ -18242,6 +18243,26 @@ function landingCommits(runGit3, record) {
     commits.push({ oid, author_name: fields[i + 1] || null, author_email: fields[i + 2] || null, author_login: null, message: fields[i + 3] });
   }
   return { commits, oids: new Set(commits.map((commit) => commit.oid)), ciHead: mergeCommit ? head2 : null, mergeCommit };
+}
+function rebaseMatches(repoDir, evidence3, commits) {
+  if (!evidence3 || evidence3.commits.length === 0) return null;
+  const patchIds = (oids) => {
+    const ids = [];
+    for (const oid of oids) {
+      if (!/^[0-9a-f]{40}$/i.test(oid)) return null;
+      const diff = spawnSync3("git", ["--no-lazy-fetch", "-C", repoDir, "show", "--format=", "--no-ext-diff", "--no-renames", "--binary", oid], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+      if (diff.status !== 0) return null;
+      const patch = spawnSync3("git", ["patch-id", "--stable"], { input: diff.stdout, encoding: "utf8" });
+      const id2 = patch.stdout?.trim().split(/\s+/)[0];
+      if (patch.status !== 0 || !id2 || !/^[0-9a-f]{40}$/.test(id2)) return null;
+      ids.push(id2);
+    }
+    return ids.sort();
+  };
+  const source = patchIds(evidence3.commits.map((commit) => commit.oid));
+  const landed = patchIds(commits.map((commit) => commit.oid));
+  if (!source || !landed) return null;
+  return source.length === landed.length && source.every((id2, index) => id2 === landed[index]);
 }
 function discoverMergeAssociations(input) {
   const { target: target2, runGit: runGit3, graphql, from, to } = input;
@@ -18262,25 +18283,32 @@ function collectMergeEvidence(input) {
     const rows = records.map((record) => {
       const evidence3 = input.capture ? input.capture(record.pr_number) : capturePrEvidence(repo, record.pr_number, graphql);
       const landed = landingCommits(runGit3, record);
-      const pinned = landed?.mergeCommit ? landed : null;
-      const safeEvidence = evidence3 && pinned ? { ...evidence3, commits: pinned.commits } : evidence3;
+      const mismatch = record.landed_by === "rebase" && landed !== null && rebaseMatches(target2.repoDir, evidence3, landed.commits) === false;
+      const pinned = mismatch ? null : landed;
+      const useLanded = pinned && !record.batched && record.landed_by !== "squash";
+      const safeEvidence = evidence3 && useLanded ? { ...evidence3, commits: pinned.commits } : evidence3;
+      const commitOids = !pinned || !evidence3 ? void 0 : useLanded ? pinned.oids : new Set(evidence3.commits.map((commit) => commit.oid));
       let ci2 = null;
-      if (pinned?.ciHead) {
+      const ciHead = evidence3?.commits.at(-1)?.oid ?? pinned?.ciHead;
+      if (pinned && ciHead && /^[0-9a-f]{40}$/i.test(ciHead)) {
         try {
-          ci2 = input.captureCi ? input.captureCi(record.pr_number, pinned.ciHead) : captureCommitCi(repo, record.pr_number, pinned.ciHead, graphql);
+          ci2 = input.captureCi ? input.captureCi(record.pr_number, ciHead) : captureCommitCi(repo, record.pr_number, ciHead, graphql);
         } catch {
         }
       }
-      const git2 = pinned ? gitColumns({ index, gitDir: target2.repoDir, record, authorEmails: null }) : {};
-      git2["feature.author.repo_commits_prior"] = null;
-      git2["feature.author.touched_file_commits_prior"] = null;
+      const authorEmails2 = evidence3 && pinned && record.author_login ? [...new Set(evidence3.commits.filter((commit) => commit.author_login === record.author_login && commit.author_email).map((commit) => commit.author_email))] : [];
+      const git2 = pinned ? gitColumns({ index, gitDir: target2.repoDir, record, authorEmails: authorEmails2.length ? authorEmails2 : null }) : {};
+      if (!authorEmails2.length) {
+        git2["feature.author.repo_commits_prior"] = null;
+        git2["feature.author.touched_file_commits_prior"] = null;
+      }
       const extracted = extractPrFeatures({
         record,
         evidence: safeEvidence,
         ci: ci2,
         git: git2,
         historicalOnly: true,
-        ...pinned ? { mergedHeadCommitOids: pinned.oids } : {},
+        ...commitOids ? { mergedHeadCommitOids: commitOids } : {},
         landingMessage: record.batched ? null : index.landingMessages.get(record.merge_sha) ?? null
       });
       const values = { ...extracted.features, "segment.agent.exact_model": null };
@@ -18289,7 +18317,7 @@ function collectMergeEvidence(input) {
       if (evidence3?.head_ref == null) values["segment.agent.marked_by_branch"] = null;
       if (!pinned) {
         values["feature.shape.member_commits"] = null;
-        values["feature.shape.diff_uncertain"] = null;
+        values["feature.shape.diff_uncertain"] = mismatch ? true : null;
       }
       const title = evidence3 ? titleAt(evidence3, record.merged_at, true) : null;
       const body = evidence3 ? bodyAt(evidence3, record.merged_at, true) : null;
@@ -18308,7 +18336,7 @@ ${body}` : void 0;
       const agent_at_merge = marker === true ? "agent" : marker === false && identityKnown ? "not_agent_signal" : "unknown";
       for (const entry2 of REWORK_RISK_FEATURE_MANIFEST.entries) {
         if (values[entry2.name] !== null) continue;
-        const reason = entry2.name.startsWith("segment.ci.") ? "ci" : entry2.name.startsWith("segment.provenance.") ? "instrumentation" : entry2.name.startsWith("feature.agent.") || entry2.name.startsWith("segment.agent.") ? "agent" : entry2.as_of_source.startsWith("git_") ? "git" : "github_history";
+        const reason = entry2.name.startsWith("segment.ci.") ? "ci" : entry2.name.startsWith("segment.provenance.") ? "instrumentation" : entry2.name.startsWith("feature.agent.") || entry2.name.startsWith("segment.agent.") ? "agent" : mismatch && entry2.as_of_source.startsWith("git_") ? "landing_unavailable" : entry2.as_of_source.startsWith("git_") ? "git" : "github_history";
         missing[reason]++;
       }
       return { pr_number: record.pr_number, merge_sha: record.merge_sha, agent_at_merge, text_descriptor, values };
