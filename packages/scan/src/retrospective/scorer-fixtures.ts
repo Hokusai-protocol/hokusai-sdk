@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { REWORK_RISK_FEATURE_MANIFEST } from '@hokusai/core';
-import { hashRepo } from '../example-reports/select.js';
+import { hashRepoId } from '../repo-identity.js';
 import type { MergeEvidenceRow } from '../orchestrate/merge-evidence.js';
 import {
   FIXTURE_LINEAR_RUNTIME,
@@ -17,7 +17,8 @@ import {
   type RetrospectiveScorerInput,
 } from './scorer.js';
 
-export const FIXTURE_REPO = { owner: 'example', name: 'repo' };
+/** A made-up GitHub repository ID. */
+export const FIXTURE_REPO = { database_id: 4242 };
 export const FIXTURE_THRESHOLD = 0.5;
 const SALT = 'fixture-salt';
 const encode = (value: unknown): Uint8Array =>
@@ -30,7 +31,7 @@ type Loose = any;
 
 export interface FixtureBundleOptions {
   /** The repo being scored. Default: `FIXTURE_REPO`. */
-  repo?: { owner: string; name: string };
+  repo?: { database_id: number };
   /** Put that repo in one of the head's sets. Default: in none. */
   memberOf?: 'training' | 'tuning' | 'calibration';
   /** Mutate the split manifest before it is hashed into the artifact. */
@@ -47,14 +48,14 @@ export function fixtureBundle(
   splitManifest: Uint8Array;
 } {
   const repo = options.repo ?? FIXTURE_REPO;
-  const other = (n: number) => hashRepo(SALT, `fixture-org/repo-${n}`);
+  const other = (n: number) => hashRepoId(SALT, 1000 + n);
   const repos = {
     training: [other(1), other(2), other(3)],
     tuning: [other(4)],
     calibration: [other(5)],
   };
   if (options.memberOf)
-    repos[options.memberOf].push(hashRepo(SALT, `${repo.owner}/${repo.name}`));
+    repos[options.memberOf].push(hashRepoId(SALT, repo.database_id));
   const manifest: Loose = {
     split_manifest_schema: SPLIT_MANIFEST_SCHEMA,
     corpus_id: 'fixture-corpus',
@@ -121,7 +122,7 @@ export function fixtureBundle(
       target: 'cr-0.2.0',
       horizon_days: 30,
     },
-    repo: { owner: repo.owner, name: repo.name },
+    repo: { database_id: repo.database_id },
   };
 }
 

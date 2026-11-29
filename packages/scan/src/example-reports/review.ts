@@ -15,7 +15,8 @@
 import { validateArbiterReportV1, type ArbiterReportV1 } from '@hokusai/core';
 import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_REPORT_POLICY, applyReportSuppression } from '../report/suppression.js';
-import { repoKey, type TrainingExclusion } from './select.js';
+import { repoKey } from '../repo-identity.js';
+import type { TrainingExclusion } from './select.js';
 
 export const EXAMPLE_REVIEW_VERSION = '0.2.0';
 

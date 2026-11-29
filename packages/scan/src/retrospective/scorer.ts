@@ -31,7 +31,7 @@ import {
   type RetrospectiveHeadV2,
   type RetrospectiveUnavailableReason,
 } from '@hokusai/core';
-import { hashRepo } from '../example-reports/select.js';
+import { hashRepoId, isRepoDatabaseId } from '../repo-identity.js';
 import type { MergeEvidenceRow } from '../orchestrate/merge-evidence.js';
 
 export const HEAD_ARTIFACT_SCHEMA = 'hokusai-head-artifact/fixture-1' as const;
@@ -141,7 +141,12 @@ export interface RetrospectiveScorerInput {
     target: string;
     horizon_days: number;
   };
-  repo: { owner: string; name: string };
+  /**
+   * GitHub's stable repository ID (`databaseId`). Membership is keyed on it,
+   * not on owner/name, so a renamed or transferred training repo is still
+   * recognised. Null when the ID is unknown, which means no claim.
+   */
+  repo: { database_id: number | null };
   /** Defaults to the fixture runtime, the only one that exists before HOK-2825. */
   runtimes?: readonly ScorerRuntime[];
 }
@@ -195,7 +200,6 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const SEMVER = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-const REPO_PART = /^[A-Za-z0-9_.-]+$/;
 const SPLITS = ['leave_repo_out', 'time_split'] as const;
 type Split = (typeof SPLITS)[number];
 const MAX_INPUTS = 64;
@@ -336,14 +340,25 @@ interface TrainingProvenance {
   trained_at: string;
 }
 
-/** Rows come before their labels, and labels before the artifact was finalised. */
-const cutoffsInOrder = (rows: string, labels: string, trainedAt: string) =>
-  Date.parse(rows) <= Date.parse(labels) &&
+const DAY_MS = 86_400_000;
+/**
+ * Labels were mature when read, and read before the artifact was finalised:
+ * the newest row had its full horizon to be reworked before
+ * `labels_observed_by`. A row observed sooner carries a censored label.
+ */
+const cutoffsMature = (
+  rows: string,
+  labels: string,
+  trainedAt: string,
+  horizonDays: number,
+) =>
+  Date.parse(rows) + horizonDays * DAY_MS <= Date.parse(labels) &&
   Date.parse(labels) <= Date.parse(trainedAt);
 
 function parseTraining(
   value: unknown,
   trainedAt: unknown,
+  horizonDays: number,
 ): TrainingProvenance | null {
   if (
     !hasExactly(value, [
@@ -368,10 +383,11 @@ function parseTraining(
     !isTimestamp(value.rows_merged_before) ||
     !isTimestamp(value.labels_observed_by) ||
     !isTimestamp(trainedAt) ||
-    !cutoffsInOrder(
+    !cutoffsMature(
       value.rows_merged_before,
       value.labels_observed_by,
       trainedAt,
+      horizonDays,
     )
   )
     return null;
@@ -402,6 +418,7 @@ interface PortableCalibration {
 function parseCalibration(
   value: unknown,
   training: TrainingProvenance,
+  horizonDays: number,
 ): PortableCalibration | null {
   if (
     !hasExactly(value, ['kind', 'version', 'threshold', 'fit']) ||
@@ -426,10 +443,11 @@ function parseCalibration(
     fit.split_manifest_sha256 !== training.split_manifest_sha256 ||
     !isTimestamp(fit.rows_merged_before) ||
     !isTimestamp(fit.labels_observed_by) ||
-    !cutoffsInOrder(
+    !cutoffsMature(
       fit.rows_merged_before,
       fit.labels_observed_by,
       training.trained_at,
+      horizonDays,
     )
   )
     return null;
@@ -584,17 +602,21 @@ export function loadRetrospectiveScorer(
   )
     failed.push('horizon_mismatch');
 
-  const training = parseTraining(env.training, env.trained_at);
+  // Maturity is judged against the horizon the artifact itself declares.
+  const training = parseTraining(
+    env.training,
+    env.trained_at,
+    env.horizon_days,
+  );
   if (!training) failed.push('training_provenance_invalid');
   const calibration = training
-    ? parseCalibration(env.calibration, training)
+    ? parseCalibration(env.calibration, training, env.horizon_days)
     : null;
   if (training && !calibration) failed.push('threshold_provenance_invalid');
 
   let split: Split | null = null;
-  const repoKnown =
-    matches(REPO_PART, input.repo.owner) && matches(REPO_PART, input.repo.name);
-  if (!repoKnown) failed.push('repo_identity_missing');
+  const repoId: unknown = input.repo?.database_id;
+  if (!isRepoDatabaseId(repoId)) failed.push('repo_identity_missing');
   if (input.splitManifest === null) failed.push('split_manifest_missing');
   else if (training) {
     if (sha256(input.splitManifest) !== training.split_manifest_sha256)
@@ -602,11 +624,9 @@ export function loadRetrospectiveScorer(
     else {
       const manifest = readSplitManifest(input.splitManifest, training);
       if (typeof manifest === 'string') failed.push(manifest);
-      else if (repoKnown) {
+      else if (isRepoDatabaseId(repoId)) {
         // Membership in any set (training, tuning or calibration) rules out leave-repo-out.
-        const member = manifest.members.has(
-          hashRepo(manifest.salt, `${input.repo.owner}/${input.repo.name}`),
-        );
+        const member = manifest.members.has(hashRepoId(manifest.salt, repoId));
         split = member ? 'time_split' : 'leave_repo_out';
         if (!training.supported_splits.includes(split))
           failed.push('split_unsupported');

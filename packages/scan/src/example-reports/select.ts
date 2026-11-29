@@ -15,7 +15,7 @@
  * out. The evaluation-slice manifest is never read here. A private set that
  * is not in a public manifest can be passed as salted SHA-256 hashes.
  */
-import { createHash } from 'node:crypto';
+import { hashRepo, repoKey } from '../repo-identity.js';
 
 export const EXAMPLE_SELECTION_VERSION = '0.2.0';
 
@@ -85,13 +85,6 @@ export interface ExampleDecision {
 
 export const EXCLUDED_REASON = 'in_training_or_holdout';
 
-/** Repo names compare case-insensitively, as GitHub resolves them. */
-export const repoKey = (repo: string): string => repo.trim().toLowerCase();
-
-/** Hash for a private exclusion list: sha256(salt ‖ 0x00 ‖ lowercased owner/name), hex. */
-export function hashRepo(salt: string, repo: string): string {
-  return createHash('sha256').update(salt).update('\0').update(repoKey(repo)).digest('hex');
-}
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 

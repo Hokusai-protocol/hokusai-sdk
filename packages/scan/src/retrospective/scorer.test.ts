@@ -15,6 +15,7 @@ import type { PrEvidence } from '../corpus/features.js';
 import { collectMergeEvidence } from '../orchestrate/merge-evidence.js';
 import { wilsonInterval } from '../report/stats.js';
 import { applyReportSuppression } from '../report/suppression.js';
+import { hashRepo } from '../repo-identity.js';
 import type { GitRunner } from '../survival-labeller.js';
 import {
   FIXTURE_THRESHOLD,
@@ -251,6 +252,7 @@ describe('retrospective scorer: no predictive claim', () => {
         {
           memberOf: 'training',
           artifact: (a) => {
+            a.calibration.fit.rows_merged_before = '2026-01-01T00:00:00Z';
             a.calibration.fit.labels_observed_by = '2026-02-01T00:00:00Z';
           },
         },
@@ -435,28 +437,131 @@ describe('retrospective scorer: no predictive claim', () => {
     );
   });
 
-  it('gives no claim when the repo cannot be identified', () => {
-    expectNoClaim(
+  it('gives no claim without a stable repository ID', () => {
+    // A name is not an identity: without the ID, membership cannot be checked.
+    for (const repo of [
+      { database_id: null },
+      { database_id: 0 },
+      { database_id: -4242 },
+      { database_id: 42.5 },
+      { database_id: '4242' },
+      { owner: 'example', name: 'repo' },
+      undefined,
+    ])
+      expectNoClaim(
+        scoreRetrospective({
+          ...fixtureBundle({ memberOf: 'training' }),
+          repo: repo as never,
+          prs: COHORT,
+          evidence: EVIDENCE,
+        }),
+        'repo_identity_missing',
+      );
+  });
+
+  it('known training row: a training repo that has since been renamed is still time-split', () => {
+    // The head trained on this repo under its old name. It has since been transferred and renamed.
+    const atTraining = { name: 'old-org/old-name', database_id: 778899 };
+    const today = { name: 'new-org/new-name', database_id: 778899 };
+    // A name-keyed manifest would not recognise it.
+    expect(hashRepo('salt', today.name)).not.toBe(
+      hashRepo('salt', atTraining.name),
+    );
+    const bundle = fixtureBundle({ repo: atTraining, memberOf: 'training' });
+    const prs = [pr(1, '2025-12-01T00:00:00Z'), pr(2, '2026-06-01T00:00:00Z')];
+    const result = ok(
       scoreRetrospective({
-        ...fixtureBundle(),
-        repo: { owner: '', name: 'repo' },
-        prs: COHORT,
+        ...bundle,
+        repo: { database_id: today.database_id },
+        prs,
         evidence: EVIDENCE,
       }),
-      'repo_identity_missing',
+    );
+    expect(result.head.training).toMatchObject({
+      repo_membership: 'included',
+      split: 'time_split',
+    });
+    // Its training-era PR is not scored as out-of-sample.
+    expect(only(result, 1)).toMatchObject({
+      status: 'excluded',
+      reason: 'merged_before_split',
+      score: null,
+    });
+    expect(only(result, 2).status).toBe('scored');
+    // A different repo that later took the old name is a different repo.
+    const squatter = ok(
+      scoreRetrospective({
+        ...bundle,
+        repo: { database_id: 112233 },
+        prs,
+        evidence: EVIDENCE,
+      }),
+    );
+    expect(squatter.head.training).toMatchObject({
+      repo_membership: 'excluded',
+      split: 'leave_repo_out',
+    });
+  });
+
+  it('label maturity: training rows need the full horizon before their labels are read', () => {
+    // Labels were read on 02-01 and the horizon is 30 days.
+    const training = (rows: string) =>
+      run({
+        artifact: (a) => {
+          a.training.rows_merged_before = rows;
+          // Keep the threshold fit valid, so only the training check is under test.
+          a.calibration.fit.rows_merged_before = '2026-01-01T00:00:00Z';
+        },
+        split: (m) => {
+          m.rows_merged_before = rows;
+        },
+      });
+    // Exactly the horizon: 01-02 + 30 days = 02-01.
+    expect(ok(training('2026-01-02T00:00:00Z')).head.training).toMatchObject({
+      rows_merged_before: '2026-01-02T00:00:00Z',
+      labels_observed_by: '2026-02-15T00:00:00Z',
+    });
+    // One day short.
+    expectNoClaim(
+      training('2026-01-03T00:00:00Z'),
+      'training_provenance_invalid',
     );
   });
 
-  it('matches repo membership case-insensitively', () => {
-    const result = ok(
-      scoreRetrospective({
-        ...fixtureBundle({ memberOf: 'tuning' }),
-        repo: { owner: 'Example', name: 'REPO' },
-        prs: COHORT,
-        evidence: EVIDENCE,
-      }),
-    );
-    expect(result.head.training.repo_membership).toBe('included');
+  it('label maturity: the threshold fit needs the full horizon too', () => {
+    // The fit's labels were read on 02-15.
+    const fit = (rows: string) =>
+      run({
+        artifact: (a) => {
+          a.calibration.fit.rows_merged_before = rows;
+        },
+      });
+    // Exactly the horizon: 01-16 + 30 days = 02-15.
+    expect(
+      ok(fit('2026-01-16T00:00:00Z')).head.training.rows_merged_before,
+    ).toBe('2026-01-16T00:00:00Z');
+    // One day short.
+    expectNoClaim(fit('2026-01-17T00:00:00Z'), 'threshold_provenance_invalid');
+  });
+
+  it('label maturity: judged against the horizon the artifact declares', () => {
+    // 31 days of maturity is enough for a 30-day head, not for a 60-day one.
+    const sixty = fixtureBundle({
+      artifact: (a) => {
+        a.horizon_days = 60;
+      },
+    });
+    const result = scoreRetrospective({
+      ...sixty,
+      expected: { ...sixty.expected, horizon_days: 60 },
+      prs: COHORT,
+      evidence: EVIDENCE,
+    });
+    expect(result).toMatchObject({
+      status: 'unavailable',
+      reasons: ['provenance_invalid'],
+      failed_checks: ['training_provenance_invalid'],
+    });
   });
 
   it.each<[string, ScorerLoadCheck, (a: Loose) => void]>([
@@ -654,8 +759,8 @@ describe('retrospective scorer: fixed threshold and determinism', () => {
     );
     const imports = [...source.matchAll(/from '([^']+)'/g)].map((m) => m[1]);
     expect(imports.sort()).toEqual([
-      '../example-reports/select.js',
       '../orchestrate/merge-evidence.js',
+      '../repo-identity.js',
       '@hokusai/core',
       'node:crypto',
     ]);
@@ -882,7 +987,6 @@ describe('retrospective scorer: report integration', () => {
               ...fixtureBundle(
                 split === 'time_split'
                   ? {
-                      repo: v1.repo,
                       memberOf: 'training',
                       // Move the cutoffs into the fixture's window, so its early PRs are training-era.
                       artifact: (a) => {
@@ -895,7 +999,7 @@ describe('retrospective scorer: report integration', () => {
                         m.labels_observed_by = '2026-05-10T12:00:00Z';
                       },
                     }
-                  : { repo: v1.repo },
+                  : {},
               ),
               prs: cohort,
               evidence: cohort.map((p, i) =>
