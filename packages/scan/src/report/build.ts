@@ -27,7 +27,8 @@ export function buildReportDraft(input: BuildReportDraftInput): ArbiterReportDra
     eligibility: { exact_model_table: false, harness_table: false, cost_adjusted_by_model: false, retrospective: false, model_routing_cta: false, reasons: [] },
   };
 }
-function canonicalJson(value: unknown): string {
+/** Compact JSON with object keys sorted at every level: equal values give equal bytes. */
+export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
     const object = value as Record<string, unknown>;

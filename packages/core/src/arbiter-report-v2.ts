@@ -407,6 +407,12 @@ export interface DerivedRetrospective {
   flag_rate: { n: number; value: number | null };
 }
 
+/** The three per-PR fields the counts are derived from. A full {@link PrRowV2} qualifies. */
+export type RetrospectiveCountRow = Pick<
+  PrRowV2,
+  'agent_at_merge' | 'targets' | 'predictions'
+>;
+
 const tally = <R extends string>(
   order: readonly R[],
   seen: R[],
@@ -423,7 +429,7 @@ const tally = <R extends string>(
  * as human. Unknown outcomes are never negatives.
  */
 export function deriveRetrospectiveCounts(
-  prs: readonly PrRowV2[],
+  prs: readonly RetrospectiveCountRow[],
   key: RetrospectiveKey,
 ): DerivedRetrospective {
   const rows = prs.filter(

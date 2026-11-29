@@ -422,6 +422,7 @@ export {
   type ReportPolicyV2,
   type RetrospectiveCalibrationKind,
   type RetrospectiveCalibrationV2,
+  type RetrospectiveCountRow,
   type RetrospectiveCountsV2,
   type RetrospectiveHeadV2,
   type RetrospectiveKey,
