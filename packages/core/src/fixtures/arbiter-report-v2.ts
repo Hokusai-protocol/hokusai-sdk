@@ -126,11 +126,24 @@ function cell(
   };
 }
 
-/** Convert a suppressed v1 fixture into a v2 fixture of the given kind. */
+/** A head, its calibrations and per-PR predictions from a scorer, replacing the synthetic ones. */
+export interface V2FixtureScoring {
+  head: RetrospectiveHeadV2;
+  calibrations: RetrospectiveCalibrationV2[];
+  /** One list per PR, in the order the PRs were given. */
+  predictions: PrPredictionV2[][];
+}
+
+/**
+ * Convert a suppressed v1 fixture into a v2 fixture of the given kind. With
+ * `score`, the head, calibrations and predictions come from the caller's
+ * scorer instead of the built-in synthetic ones; outcomes stay synthetic.
+ */
 export function buildReportV2Fixture(
   v1: ArbiterReportV1,
   kind: V2FixtureKind,
   ci: IntervalFn,
+  score?: (prs: { pr_number: number; merged_at: string }[]) => V2FixtureScoring,
 ): ArbiterReportV2 {
   const {
     retrospective: _retrospective,
@@ -146,12 +159,23 @@ export function buildReportV2Fixture(
       ? day(start, Math.floor(v1.prs.length / 3) + 0.5)
       : day(start, -10);
   const available = kind !== 'unavailable';
+  const scoring =
+    available && score
+      ? score(
+          v1.prs.map((pr, i) => ({
+            pr_number: pr.pr_number,
+            merged_at: day(start, i + 1),
+          })),
+        )
+      : null;
+  const target = scoring?.head.target ?? TARGET;
+  const horizon = scoring?.head.horizon_days ?? HORIZON;
   const prs: PrRowV2[] = v1.prs.map((pr, i) => {
     const { prediction: _p, ...row } = pr;
     void _p;
     const merged_at = day(start, i + 1);
     let prediction: PrPredictionV2 | null = null;
-    if (available) {
+    if (available && !scoring) {
       const score = ((i * 37) % 100) / 100;
       if (kind === 'time_split' && Date.parse(merged_at) <= Date.parse(splitAt))
         prediction = {
@@ -194,14 +218,18 @@ export function buildReportV2Fixture(
       targets: available
         ? [
             {
-              target: TARGET,
-              horizon_days: HORIZON,
+              target,
+              horizon_days: horizon,
               status: immature ? 'immature' : 'mature',
               positive: immature ? null : i % 3 === 0,
             },
           ]
         : [],
-      predictions: prediction ? [prediction] : [],
+      predictions: scoring
+        ? scoring.predictions[i]!
+        : prediction
+          ? [prediction]
+          : [],
     };
   });
   const policy = { ...v1.policy, min_local_calibration_labels: null };
@@ -215,8 +243,8 @@ export function buildReportV2Fixture(
       ? {
           status: 'available',
           unavailable_reasons: [],
-          heads: [head(kind, splitAt)],
-          calibrations: calibrations(),
+          heads: [scoring?.head ?? head(kind, splitAt)],
+          calibrations: scoring?.calibrations ?? calibrations(),
           results: [],
         }
       : {
@@ -228,55 +256,57 @@ export function buildReportV2Fixture(
         },
   };
   if (!available) return report;
-  report.retrospective.results = RETROSPECTIVE_SEGMENTS.map(
-    (segment): RetrospectiveResultV2 => {
-      const key = {
-        target: TARGET,
-        horizon_days: HORIZON,
-        calibration_ref: 'portable',
+  const keys = report.retrospective.calibrations
+    .filter((c) => c.status === 'available')
+    .flatMap((c) =>
+      RETROSPECTIVE_SEGMENTS.map((segment) => ({
+        target,
+        horizon_days: horizon,
+        calibration_ref: c.calibration_ref,
         segment,
-      };
-      const d = deriveRetrospectiveCounts(prs, key);
-      const forced: SuppressionReason[] =
-        d.counts.positive < policy.min_reworked_for_retrospective
-          ? ['reworked_below_floor']
-          : [];
-      return {
-        ...key,
-        basis: 'out_of_sample_prediction',
-        status: forced.length ? 'suppressed' : 'shown',
-        suppression_reasons: forced,
-        counts: d.counts,
-        excluded: d.excluded,
-        not_scored: d.not_scored,
-        not_evaluable: d.not_evaluable,
-        precision: cell(
-          d.precision.n,
-          d.precision.value,
-          d.counts.tp,
-          policy.min_cell_n,
-          ci,
-          forced,
-        ),
-        recall: cell(
-          d.recall.n,
-          d.recall.value,
-          d.counts.tp,
-          policy.min_cell_n,
-          ci,
-          forced,
-        ),
-        flag_rate: cell(
-          d.flag_rate.n,
-          d.flag_rate.value,
-          d.counts.flagged,
-          policy.min_cell_n,
-          ci,
-          forced,
-        ),
-      };
-    },
-  );
+      })),
+    );
+  report.retrospective.results = keys.map((key): RetrospectiveResultV2 => {
+    const d = deriveRetrospectiveCounts(prs, key);
+    const forced: SuppressionReason[] =
+      d.counts.positive < policy.min_reworked_for_retrospective
+        ? ['reworked_below_floor']
+        : [];
+    return {
+      ...key,
+      basis: 'out_of_sample_prediction',
+      status: forced.length ? 'suppressed' : 'shown',
+      suppression_reasons: forced,
+      counts: d.counts,
+      excluded: d.excluded,
+      not_scored: d.not_scored,
+      not_evaluable: d.not_evaluable,
+      precision: cell(
+        d.precision.n,
+        d.precision.value,
+        d.counts.tp,
+        policy.min_cell_n,
+        ci,
+        forced,
+      ),
+      recall: cell(
+        d.recall.n,
+        d.recall.value,
+        d.counts.tp,
+        policy.min_cell_n,
+        ci,
+        forced,
+      ),
+      flag_rate: cell(
+        d.flag_rate.n,
+        d.flag_rate.value,
+        d.counts.flagged,
+        policy.min_cell_n,
+        ci,
+        forced,
+      ),
+    };
+  });
   // Eligibility follows what is shown, with the suppression reason when nothing is.
   const shown = report.retrospective.results.some((r) => r.status === 'shown');
   report.eligibility = {

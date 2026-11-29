@@ -11,6 +11,8 @@ import {
   ARBITER_REPORT_V2_INVARIANT_CODES,
   ARBITER_REPORT_V2_JSON_SCHEMA,
   deriveRetrospectiveCounts,
+  isFlaggedAtThreshold,
+  mergedAtOrBeforeCutoff,
   validateArbiterReportV2,
   type PrRowV2,
   type RetrospectiveKey,
@@ -28,6 +30,17 @@ const ajv = new Ajv2020({ allErrors: true, strict: false }).compile(schema);
 const VALID = ['retrospective', 'time-split', 'suppressed', 'unavailable'];
 
 describe('arbiter_report/v2 (proposed)', () => {
+  it('exports the per-prediction rules the validator applies', () => {
+    expect(isFlaggedAtThreshold(0.5, { value: 0.5 })).toBe(true);
+    expect(isFlaggedAtThreshold(0.4999, { value: 0.5 })).toBe(false);
+    const cutoff = '2026-02-01T00:00:00Z';
+    expect(mergedAtOrBeforeCutoff('2026-02-01T00:00:00.000Z', cutoff)).toBe(
+      true,
+    );
+    expect(mergedAtOrBeforeCutoff('2026-01-31T23:59:59Z', cutoff)).toBe(true);
+    expect(mergedAtOrBeforeCutoff('2026-02-01T00:00:01Z', cutoff)).toBe(false);
+  });
+
   it('pins the canonical schema JSON', () =>
     expect(schema).toEqual(ARBITER_REPORT_V2_JSON_SCHEMA));
 

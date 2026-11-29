@@ -498,6 +498,23 @@ const VALUE_TOLERANCE = 1e-9;
 /** Timestamps compare as instants: '…00Z' and '…00.000Z' are the same time. */
 const at = (iso: string): number => Date.parse(iso);
 
+/** The fixed flag rule: a PR is flagged when its score is at or above the threshold. */
+export const isFlaggedAtThreshold = (
+  score: number,
+  threshold: { value: number },
+): boolean => score >= threshold.value;
+
+/**
+ * True when a PR merged at or before a label cutoff, so the labels a head or
+ * calibration saw could include what happened after that merge. Such a PR is
+ * never evaluated. An unreadable timestamp is not "at or before": callers that
+ * must fail closed check for it separately.
+ */
+export const mergedAtOrBeforeCutoff = (
+  mergedAt: string,
+  labelsObservedBy: string,
+): boolean => at(mergedAt) <= at(labelsObservedBy);
+
 function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
   const errors: HokusaiFieldError[] = [];
   const add: InvariantAdd = (code, path) =>
@@ -617,7 +634,7 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
         p.status === 'scored' &&
         p.score !== null &&
         cal.threshold &&
-        p.flagged !== p.score >= cal.threshold.value
+        p.flagged !== isFlaggedAtThreshold(p.score, cal.threshold)
       )
         add('flag_threshold_mismatch', pp);
       if (p.status !== 'excluded') {
@@ -626,13 +643,13 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
         if (
           h &&
           h.training.split === 'time_split' &&
-          at(pr.merged_at) <= at(h.training.labels_observed_by)
+          mergedAtOrBeforeCutoff(pr.merged_at, h.training.labels_observed_by)
         )
           add('prediction_before_split', pp);
         if (
           cal.kind === 'repo_calibrated' &&
           cal.fit &&
-          at(pr.merged_at) <= at(cal.fit.labels_observed_by)
+          mergedAtOrBeforeCutoff(pr.merged_at, cal.fit.labels_observed_by)
         )
           add('calibration_rows_overlap', pp);
       }

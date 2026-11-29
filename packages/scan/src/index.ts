@@ -199,6 +199,7 @@ export { enumerateWindow, type EnumerateWindowOptions, type EnumerateWindowResul
 export { resolveIntegrationBranch, IntegrationBranchError, type IntegrationBranchEvidence } from './orchestrate/integration-branch.js';
 export { runReportScan, type RunReportScanOptions, type ScanReportDeps, type ScanReportTarget } from './orchestrate/scan-report.js';
 export type { MergeEvidenceResult, MergeEvidenceRow, MissingEvidenceReason } from './orchestrate/merge-evidence.js';
+export { loadRetrospectiveScorer, scoreRetrospective, FIXTURE_LINEAR_RUNTIME, HEAD_ARTIFACT_SCHEMA, SPLIT_MANIFEST_SCHEMA, SCORER_FEATURE_CONTRACT, SCORER_PREPROCESSING, SCORER_LOAD_CHECKS, type LoadedRetrospectiveScorer, type PrScoring, type RetrospectiveScorerInput, type RetrospectiveScoring, type RetrospectiveScoringOk, type RetrospectiveScoringUnavailable, type ScorablePr, type ScorerLoadCheck, type ScorerRuntime } from './retrospective/scorer.js';
 export { createOfflineScanGitHubClient, type ScanGitHubClient, type ScanPullRequest, type ScanRepository, type CheckConclusion } from './orchestrate/github.js';
 
 export { readScanState, writeScanState, scanConfigHash, type ScanStateHeader, type ScanStateRow, type ScanStateSnapshot, type ScanStateVersions } from './orchestrate/state.js';
