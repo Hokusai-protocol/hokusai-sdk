@@ -410,6 +410,8 @@ export {
   RETROSPECTIVE_UNAVAILABLE_REASONS,
   TARGET_NOT_EVALUABLE_REASONS,
   deriveRetrospectiveCounts,
+  isFlaggedAtThreshold,
+  mergedAtOrBeforeCutoff,
   validateArbiterReportV2,
   type ArbiterReportV2,
   type ArbiterReportV2InvariantCode,

@@ -199,13 +199,15 @@ export { enumerateWindow, type EnumerateWindowOptions, type EnumerateWindowResul
 export { resolveIntegrationBranch, IntegrationBranchError, type IntegrationBranchEvidence } from './orchestrate/integration-branch.js';
 export { runReportScan, type RunReportScanOptions, type ScanReportDeps, type ScanReportTarget } from './orchestrate/scan-report.js';
 export type { MergeEvidenceResult, MergeEvidenceRow, MissingEvidenceReason } from './orchestrate/merge-evidence.js';
+export { loadRetrospectiveScorer, scoreRetrospective, FIXTURE_LINEAR_RUNTIME, HEAD_ARTIFACT_SCHEMA, SPLIT_MANIFEST_SCHEMA, SCORER_FEATURE_CONTRACT, SCORER_PREPROCESSING, SCORER_LOAD_CHECKS, type LoadedRetrospectiveScorer, type PrScoring, type RetrospectiveScorerInput, type RetrospectiveScoring, type RetrospectiveScoringOk, type RetrospectiveScoringUnavailable, type ScorablePr, type ScorerLoadCheck, type ScorerRuntime } from './retrospective/scorer.js';
 export { createOfflineScanGitHubClient, type ScanGitHubClient, type ScanPullRequest, type ScanRepository, type CheckConclusion } from './orchestrate/github.js';
 
 export { readScanState, writeScanState, scanConfigHash, type ScanStateHeader, type ScanStateRow, type ScanStateSnapshot, type ScanStateVersions } from './orchestrate/state.js';
 export { enumerateCorpusRepo, type CorpusEnumerateDeps, type CorpusEnumerateTarget, type CorpusEnumerationStats, type CorpusPrRecord, type GraphqlRunner, type LandedBy } from './corpus/enumerate.js';
 export { extractCorpusPrNumbers } from './corpus/pr-refs.js';
 export { parseCohortManifest, runnableRepos, RUNNABLE_STATUSES, type CohortManifest, type CohortRepo, type CohortStatus } from './corpus/manifest.js';
-export { decideExample, hashRepo, parseExampleManifest, repoKey, TrainingExclusion, EXAMPLE_SELECTION_VERSION, EXCLUDED_REASON, type ExampleCandidate, type ExampleDecision, type ExampleManifest, type ExampleProbeInput, type ExampleProbeMetrics, type ExampleThresholds } from './example-reports/select.js';
+export { hashRepo, hashRepoId, isRepoDatabaseId, repoKey } from './repo-identity.js';
+export { decideExample, parseExampleManifest, TrainingExclusion, EXAMPLE_SELECTION_VERSION, EXCLUDED_REASON, type ExampleCandidate, type ExampleDecision, type ExampleManifest, type ExampleProbeInput, type ExampleProbeMetrics, type ExampleThresholds } from './example-reports/select.js';
 export { checkCopy, htmlToText, reviewExampleReport, EXAMPLE_REVIEW_VERSION, type CopyFinding, type ExampleReviewInput, type ExampleReviewResult, type ReviewCheck, type ReviewCheckCode } from './example-reports/review.js';
 export { runExampleBatch, repoSlug, EXAMPLE_BATCH_VERSION, type BatchDeps, type BatchOptions, type BatchState, type RepoState } from './example-reports/batch.js';
 export { SCAN_VERSION } from './version.js';

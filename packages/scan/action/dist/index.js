@@ -17199,70 +17199,12 @@ import { join as join11 } from "node:path";
 // src/example-reports/review.ts
 import { isDeepStrictEqual } from "node:util";
 
-// src/example-reports/select.ts
+// src/repo-identity.ts
 import { createHash as createHash10 } from "node:crypto";
 var repoKey = (repo) => repo.trim().toLowerCase();
 function hashRepo(salt, repo) {
   return createHash10("sha256").update(salt).update("\0").update(repoKey(repo)).digest("hex");
 }
-var REPO2 = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-function parseExampleManifest(value, minReworked) {
-  const m = value;
-  const fail2 = (why) => {
-    throw new Error(`example manifest: ${why}`);
-  };
-  if (!m || typeof m !== "object") fail2("not an object");
-  if (typeof m.manifest_version !== "string") fail2("manifest_version missing");
-  if (!Array.isArray(m.exclude_corpus_manifests) || m.exclude_corpus_manifests.length === 0)
-    fail2("exclude_corpus_manifests must list at least one corpus manifest");
-  if (!Number.isInteger(m.window_days) || m.window_days < 90) fail2("window_days must be an integer \u2265 90");
-  if (!Number.isInteger(m.horizon_days) || m.horizon_days < 1) fail2("horizon_days must be a positive integer");
-  const t = m.thresholds;
-  if (!t || typeof t !== "object") fail2("thresholds missing");
-  for (const key of ["min_merged_prs_per_year", "min_revert_prs_per_year"])
-    if (!Number.isFinite(t[key]) || t[key] < 0) fail2(`thresholds.${key} must be a number \u2265 0`);
-  for (const key of ["min_base_is_default_share", "min_pr_mapped_commit_share", "min_agent_share"])
-    if (!Number.isFinite(t[key]) || t[key] < 0 || t[key] > 1) fail2(`thresholds.${key} must be in [0, 1]`);
-  if (t.min_pr_number_in_subject_share !== void 0 && (!Number.isFinite(t.min_pr_number_in_subject_share) || t.min_pr_number_in_subject_share < 0 || t.min_pr_number_in_subject_share > 1))
-    fail2("thresholds.min_pr_number_in_subject_share must be in [0, 1]");
-  if (t.min_revert_prs_per_year < minReworked)
-    fail2(`thresholds.min_revert_prs_per_year ${t.min_revert_prs_per_year} is below the report's retrospective floor ${minReworked}`);
-  if (!Array.isArray(t.supported_conventions) || t.supported_conventions.length === 0) fail2("thresholds.supported_conventions missing");
-  if (!Array.isArray(m.candidates) || m.candidates.length === 0) fail2("candidates missing");
-  const seen = /* @__PURE__ */ new Set();
-  for (const c of m.candidates) {
-    if (typeof c?.repo !== "string" || !REPO2.test(c.repo)) fail2(`bad candidate repo ${JSON.stringify(c?.repo)}`);
-    if (seen.has(repoKey(c.repo))) fail2(`duplicate candidate ${c.repo}`);
-    seen.add(repoKey(c.repo));
-    if (typeof c.batch !== "string" || !c.batch) fail2(`candidate ${c.repo} has no batch`);
-    if (!["primary", "swap", "dry_run"].includes(c.role)) fail2(`candidate ${c.repo} has bad role ${JSON.stringify(c.role)}`);
-  }
-  return m;
-}
-var TrainingExclusion = class {
-  repos = /* @__PURE__ */ new Set();
-  hashes = /* @__PURE__ */ new Set();
-  salt = null;
-  addCorpusManifest(manifest) {
-    for (const entry2 of [...manifest.repos ?? [], ...manifest.alternates ?? []]) this.repos.add(repoKey(entry2.repo));
-    return this;
-  }
-  /** A private list: `{ salt, sha256: [...] }` built with `hashRepo`. */
-  addHashedList(list) {
-    if (typeof list?.salt !== "string" || !list.salt || !Array.isArray(list.sha256)) throw new Error("hashed exclusion list needs salt and sha256[]");
-    if (this.salt !== null && this.salt !== list.salt) throw new Error("hashed exclusion lists must share one salt");
-    this.salt = list.salt;
-    for (const h of list.sha256) this.hashes.add(String(h).toLowerCase());
-    return this;
-  }
-  get size() {
-    return this.repos.size + this.hashes.size;
-  }
-  has(repo) {
-    if (this.repos.has(repoKey(repo))) return true;
-    return this.salt !== null && this.hashes.has(hashRepo(this.salt, repo));
-  }
-};
 
 // src/example-reports/review.ts
 var EXAMPLE_REVIEW_VERSION = "0.2.0";
@@ -17493,6 +17435,66 @@ function waitForRateLimit(deps, minRemaining) {
   deps.log(`rate limit: ${limit.remaining} left, waiting ${Math.ceil(waitMs / 1e3)}s for the reset`);
   deps.sleep(waitMs);
 }
+
+// src/example-reports/select.ts
+var REPO2 = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+function parseExampleManifest(value, minReworked) {
+  const m = value;
+  const fail2 = (why) => {
+    throw new Error(`example manifest: ${why}`);
+  };
+  if (!m || typeof m !== "object") fail2("not an object");
+  if (typeof m.manifest_version !== "string") fail2("manifest_version missing");
+  if (!Array.isArray(m.exclude_corpus_manifests) || m.exclude_corpus_manifests.length === 0)
+    fail2("exclude_corpus_manifests must list at least one corpus manifest");
+  if (!Number.isInteger(m.window_days) || m.window_days < 90) fail2("window_days must be an integer \u2265 90");
+  if (!Number.isInteger(m.horizon_days) || m.horizon_days < 1) fail2("horizon_days must be a positive integer");
+  const t = m.thresholds;
+  if (!t || typeof t !== "object") fail2("thresholds missing");
+  for (const key of ["min_merged_prs_per_year", "min_revert_prs_per_year"])
+    if (!Number.isFinite(t[key]) || t[key] < 0) fail2(`thresholds.${key} must be a number \u2265 0`);
+  for (const key of ["min_base_is_default_share", "min_pr_mapped_commit_share", "min_agent_share"])
+    if (!Number.isFinite(t[key]) || t[key] < 0 || t[key] > 1) fail2(`thresholds.${key} must be in [0, 1]`);
+  if (t.min_pr_number_in_subject_share !== void 0 && (!Number.isFinite(t.min_pr_number_in_subject_share) || t.min_pr_number_in_subject_share < 0 || t.min_pr_number_in_subject_share > 1))
+    fail2("thresholds.min_pr_number_in_subject_share must be in [0, 1]");
+  if (t.min_revert_prs_per_year < minReworked)
+    fail2(`thresholds.min_revert_prs_per_year ${t.min_revert_prs_per_year} is below the report's retrospective floor ${minReworked}`);
+  if (!Array.isArray(t.supported_conventions) || t.supported_conventions.length === 0) fail2("thresholds.supported_conventions missing");
+  if (!Array.isArray(m.candidates) || m.candidates.length === 0) fail2("candidates missing");
+  const seen = /* @__PURE__ */ new Set();
+  for (const c of m.candidates) {
+    if (typeof c?.repo !== "string" || !REPO2.test(c.repo)) fail2(`bad candidate repo ${JSON.stringify(c?.repo)}`);
+    if (seen.has(repoKey(c.repo))) fail2(`duplicate candidate ${c.repo}`);
+    seen.add(repoKey(c.repo));
+    if (typeof c.batch !== "string" || !c.batch) fail2(`candidate ${c.repo} has no batch`);
+    if (!["primary", "swap", "dry_run"].includes(c.role)) fail2(`candidate ${c.repo} has bad role ${JSON.stringify(c.role)}`);
+  }
+  return m;
+}
+var TrainingExclusion = class {
+  repos = /* @__PURE__ */ new Set();
+  hashes = /* @__PURE__ */ new Set();
+  salt = null;
+  addCorpusManifest(manifest) {
+    for (const entry2 of [...manifest.repos ?? [], ...manifest.alternates ?? []]) this.repos.add(repoKey(entry2.repo));
+    return this;
+  }
+  /** A private list: `{ salt, sha256: [...] }` built with `hashRepo`. */
+  addHashedList(list) {
+    if (typeof list?.salt !== "string" || !list.salt || !Array.isArray(list.sha256)) throw new Error("hashed exclusion list needs salt and sha256[]");
+    if (this.salt !== null && this.salt !== list.salt) throw new Error("hashed exclusion lists must share one salt");
+    this.salt = list.salt;
+    for (const h of list.sha256) this.hashes.add(String(h).toLowerCase());
+    return this;
+  }
+  get size() {
+    return this.repos.size + this.hashes.size;
+  }
+  has(repo) {
+    if (this.repos.has(repoKey(repo))) return true;
+    return this.salt !== null && this.hashes.has(hashRepo(this.salt, repo));
+  }
+};
 
 // src/example-reports/cli.ts
 var SCAN_TIMEOUT_MS = 4 * 60 * 60 * 1e3;

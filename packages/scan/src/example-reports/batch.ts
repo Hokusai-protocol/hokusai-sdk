@@ -19,7 +19,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { reviewExampleReport, type ExampleReviewResult } from './review.js';
-import { repoKey, type ExampleManifest, type TrainingExclusion } from './select.js';
+import { repoKey } from '../repo-identity.js';
+import type { ExampleManifest, TrainingExclusion } from './select.js';
 
 export const EXAMPLE_BATCH_VERSION = '0.1.0';
 
