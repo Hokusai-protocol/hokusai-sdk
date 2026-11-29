@@ -44,6 +44,27 @@ describe('arbiter_report/v2 (proposed)', () => {
   it('pins the canonical schema JSON', () =>
     expect(schema).toEqual(ARBITER_REPORT_V2_JSON_SCHEMA));
 
+  it('accepts a fixture whose object keys arrive in another order', () => {
+    // Canonical serialization sorts keys; that must not read as different counts.
+    const sortKeys = (value: unknown): unknown =>
+      Array.isArray(value)
+        ? value.map(sortKeys)
+        : value && typeof value === 'object'
+          ? Object.fromEntries(
+              Object.keys(value)
+                .sort()
+                .map((key) => [
+                  key,
+                  sortKeys((value as Record<string, unknown>)[key]),
+                ]),
+            )
+          : value;
+    for (const name of VALID) {
+      const result = validateArbiterReportV2(sortKeys(read(`${name}.v2.json`)));
+      expect(result.ok ? [] : result.errors, name).toEqual([]);
+    }
+  });
+
   it('accepts every generated fixture under both validators', () => {
     for (const name of VALID) {
       const payload: unknown = read(`${name}.v2.json`);

@@ -1,6 +1,10 @@
 import type { ScanUpstreamError } from '../default-deps.js';
 import type { GraphqlRunner } from '../corpus/enumerate.js';
-export interface ScanRepository { defaultBranch: string; private: boolean }
+export interface ScanRepository {
+  defaultBranch: string; private: boolean;
+  /** GitHub's stable repository ID (`databaseId`); survives renames and transfers. Absent or null when unknown. */
+  databaseId?: number | null;
+}
 export interface ScanPullRequest { number: number; title: string; body: string | null; authorLogin: string | null; authorType: string | null; headRef: string; headSha: string; labels: string[]; mergedAt: string }
 export type CheckConclusion = 'success' | 'failure' | 'neutral' | 'none' | null;
 export interface ScanGitHubClient {

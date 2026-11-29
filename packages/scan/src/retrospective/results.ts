@@ -8,7 +8,8 @@
  *
  * Nothing here defines an outcome or a count:
  * - labels come from the existing corrective-rework deriver and its S2
- *   linkage (`deriveCorrectiveRows`), for the definition the head declares;
+ *   linkage (`deriveCorrectiveRowsFromBases`), for the definition the head
+ *   declares;
  * - every count comes from `deriveRetrospectiveCounts`, the same function the
  *   v2 validator recomputes with.
  *
@@ -19,6 +20,7 @@ import {
   REPORT_SUPPRESSION_REASONS,
   RETROSPECTIVE_SEGMENTS,
   deriveRetrospectiveCounts,
+  projectSurvivalLabel,
   type ArbiterReportV1,
   type ArbiterReportV2,
   type ArbiterSurvivalLabelV1,
@@ -33,8 +35,9 @@ import {
   type RetrospectiveResultV2,
   type RetrospectiveUnavailableReason,
   type SuppressionReason,
+  type SurvivalLabelProjectionV1,
 } from '@hokusai/core';
-import { deriveCorrectiveRows } from '../corpus/corrective.js';
+import { deriveCorrectiveRowsFromBases } from '../corpus/corrective.js';
 import type { MergeEvidenceRow } from '../orchestrate/merge-evidence.js';
 import { wilsonInterval } from '../report/stats.js';
 import type { RetrospectiveScoring, RetrospectiveScoringOk } from './scorer.js';
@@ -48,9 +51,40 @@ export interface RetrospectiveCohortPr {
   merged_at: string;
 }
 
-/** What the existing labellers produced: S2 rows, accepted repair pairs, and the corrective envelope. */
+/**
+ * One PR's S2 survival label, as the scan keeps it: the privacy-safe
+ * projection (outcome and canonical hash) plus the PR's identity.
+ */
+export interface RetrospectiveS2Base {
+  pr_number: number;
+  merge_sha: string;
+  /** The PR's URL, as repair pairs name their original. */
+  pr_url: string;
+  /** When the label was computed. With several rows for one PR, the latest wins. */
+  computed_at: string | null;
+  label: SurvivalLabelProjectionV1;
+}
+
+/** The base for a full S2 row, or null when its PR URL carries no number. */
+export function s2BaseFromLabel(
+  label: ArbiterSurvivalLabelV1,
+): RetrospectiveS2Base | null {
+  const match = /\/pull\/(\d+)$/.exec(label.prUrl);
+  return match
+    ? {
+        pr_number: Number(match[1]),
+        merge_sha: label.envelope.merge_sha,
+        pr_url: label.prUrl,
+        computed_at: label.envelope.computed_at,
+        label: projectSurvivalLabel(label),
+      }
+    : null;
+}
+
+/** What the existing labellers produced: S2 labels, accepted repair pairs, and the corrective envelope. */
 export interface RetrospectiveLabelInputs {
-  s2Labels: readonly ArbiterSurvivalLabelV1[];
+  /** Only PRs that corrective detection covered. A PR with no entry has no outcome. */
+  s2Labels: readonly RetrospectiveS2Base[];
   repairPairs: readonly RepairPairV1[];
   /** The definition is not chosen here: it is always the head's target. */
   envelope: Omit<CorrectiveEnvelope, 'schema_version' | 'definition_version'>;
@@ -94,11 +128,6 @@ const ordered = (reasons: readonly SuppressionReason[]): SuppressionReason[] =>
 
 // ---------------------------------------------------------------- labels
 
-const prNumberOf = (prUrl: string): number | null => {
-  const match = /\/pull\/(\d+)$/.exec(prUrl);
-  return match ? Number(match[1]) : null;
-};
-
 /**
  * One PR's outcome for the head's target and horizon.
  *
@@ -120,36 +149,46 @@ export function deriveRetrospectiveTarget(
 
   // S2 linkage: the label row for this PR number, this landing and this horizon.
   const rows = labels.s2Labels.filter(
-    (label) =>
-      label.horizon_days === horizonDays &&
-      label.envelope.merge_sha === pr.merge_sha &&
-      prNumberOf(label.prUrl) === pr.pr_number,
+    (base) =>
+      base.label.horizon_days === horizonDays &&
+      base.merge_sha === pr.merge_sha &&
+      base.pr_number === pr.pr_number,
   );
   if (!rows.length) return state('missing');
   // The latest computation wins, as in label queries. A tie is ambiguous.
-  const newest = Math.max(
-    ...rows.map((r) => Date.parse(r.envelope.computed_at)),
-  );
-  const latest = rows.filter(
-    (r) => Date.parse(r.envelope.computed_at) === newest,
-  );
-  if (latest.length !== 1) return state('missing');
-  const s2 = latest[0]!;
+  let s2 = rows[0]!;
+  if (rows.length > 1) {
+    const at = (base: RetrospectiveS2Base) =>
+      Date.parse(base.computed_at ?? '');
+    const newest = Math.max(...rows.map(at));
+    const latest = rows.filter((base) => at(base) === newest);
+    if (latest.length !== 1) return state('missing');
+    s2 = latest[0]!;
+  }
 
   const pairs = labels.repairPairs.filter(
-    (pair) => pair.original.pr_url === s2.prUrl,
+    (pair) => pair.original.pr_url === s2.pr_url,
   );
   // A repair pair filed against another landing of this PR cannot be attributed to this one.
   if (pairs.some((pair) => pair.original.merge_sha !== pr.merge_sha))
     return state('missing');
 
-  const [row] = deriveCorrectiveRows([s2], pairs, {
-    ...labels.envelope,
-    definition_version: target,
-  });
+  // The existing deriver, on the existing S2 link: the label's canonical hash and whether it is present.
+  const [row] = deriveCorrectiveRowsFromBases(
+    [
+      {
+        prUrl: s2.pr_url,
+        horizon_days: horizonDays,
+        base_label_hash: s2.label.label_hash,
+        base_label_present: s2.label.outcome.report_outcome !== null,
+      },
+    ],
+    pairs,
+    { ...labels.envelope, definition_version: target },
+  );
   if (!row || row.corrective === null)
     return state(
-      s2.outcome.reason_codes.includes('missing_horizon')
+      s2.label.outcome.reason_codes.includes('missing_horizon')
         ? 'immature'
         : 'missing',
     );

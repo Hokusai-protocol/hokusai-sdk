@@ -21,10 +21,12 @@ import {
   buildRetrospective,
   composeReportV2,
   deriveRetrospectiveTarget,
+  s2BaseFromLabel,
   type BuildRetrospectiveInput,
   type RetrospectiveBuild,
   type RetrospectiveCohortPr,
   type RetrospectiveLabelInputs,
+  type RetrospectiveS2Base,
 } from './results.js';
 import {
   fixtureBundle,
@@ -59,8 +61,17 @@ function s2Label(
   n: number,
   outcome: 'present' | 'missing_horizon' | 'inaccessible_history',
   computedAt = '2026-10-01T00:00:00Z',
-): ArbiterSurvivalLabelV1 {
+): RetrospectiveS2Base {
   const present = outcome === 'present';
+  // Built as a full S2 row, then reduced to what the scan keeps.
+  return s2BaseFromLabel(fullS2Label(n, present, outcome, computedAt))!;
+}
+function fullS2Label(
+  n: number,
+  present: boolean,
+  outcome: 'present' | 'missing_horizon' | 'inaccessible_history',
+  computedAt: string,
+): ArbiterSurvivalLabelV1 {
   return buildArbiterSurvivalLabel({
     prUrl: prUrl(n),
     horizon_days: 30,
@@ -72,7 +83,7 @@ function s2Label(
       reverted: present ? false : null,
       undone_by: null,
       followup: present ? false : null,
-      reason_codes: [present ? 'no_evidence' : outcome],
+      reason_codes: [outcome === 'present' ? 'no_evidence' : outcome],
     },
     envelope: {
       labeller_version: '0.1.0',
@@ -113,7 +124,7 @@ function scenario(
 ): Scenario {
   const prs: RetrospectiveCohortPr[] = [];
   const evidence: MergeEvidenceRow[] = [];
-  const s2Labels: ArbiterSurvivalLabelV1[] = [];
+  const s2Labels: RetrospectiveS2Base[] = [];
   const repairPairs: RepairPairV1[] = [];
   specs.forEach((spec, i) => {
     const n = i + 1;
@@ -388,14 +399,12 @@ describe('retrospective results: labels', () => {
     const other = s2Label(8, 'present');
     const otherLanding = {
       ...s2Label(7, 'present'),
-      envelope: {
-        ...s2Label(7, 'present').envelope,
-        merge_sha: 'e'.repeat(40),
-      },
+      merge_sha: 'e'.repeat(40),
     };
+    const base = s2Label(7, 'present');
     const otherHorizon = {
-      ...s2Label(7, 'present'),
-      horizon_days: 60 as const,
+      ...base,
+      label: { ...base.label, horizon_days: 60 as const },
     };
     expect(
       target(labels({ s2Labels: [other, otherLanding, otherHorizon] })).status,

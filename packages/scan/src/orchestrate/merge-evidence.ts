@@ -29,7 +29,7 @@ const TEXT_DESCRIPTOR_FIELDS = 3;
 const DAY_MS = 86_400_000;
 // Corpus search uses an exclusive whole-day upper bound. Include the scan day;
 // report PR identities are still restricted to the pinned scan window.
-const corpusUntil = (to: Date) => new Date(Math.floor(to.getTime() / DAY_MS) * DAY_MS + DAY_MS);
+export const corpusUntil = (to: Date) => new Date(Math.floor(to.getTime() / DAY_MS) * DAY_MS + DAY_MS);
 
 export function unavailableMergeEvidence(prs: readonly { pr_number: number; merge_sha: string }[]): MergeEvidenceResult {
   return { rows: prs.map((pr) => ({ ...pr, agent_at_merge: 'unknown', text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry) => [entry.name, null])) })),

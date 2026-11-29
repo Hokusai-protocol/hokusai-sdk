@@ -281,9 +281,10 @@ export function createDefaultScanGitHubClient(
     },
     async getRepo() {
       await Promise.resolve();
-      const repo = parse<{ default_branch?: string; private?: boolean }>(api(`repos/${target.owner}/${target.repo}`));
+      // REST `id` is the repository's databaseId.
+      const repo = parse<{ id?: unknown; default_branch?: string; private?: boolean }>(api(`repos/${target.owner}/${target.repo}`));
       if (!repo?.default_branch) throw new ScanUpstreamError('GitHub repository metadata is unavailable');
-      return { defaultBranch: repo.default_branch, private: repo.private === true };
+      return { defaultBranch: repo.default_branch, private: repo.private === true, databaseId: typeof repo.id === 'number' && Number.isSafeInteger(repo.id) && repo.id > 0 ? repo.id : null };
     },
     async getPullRequest(number: number): Promise<ScanPullRequest | null> {
       await Promise.resolve();

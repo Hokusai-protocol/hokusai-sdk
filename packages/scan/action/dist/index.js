@@ -505,17 +505,17 @@ function normalizeText(text) {
 }
 function classifyTaskFamily(input) {
   const haystack = [input.text, ...input.hints ?? []].join("\n");
-  const matches = /* @__PURE__ */ new Set();
+  const matches2 = /* @__PURE__ */ new Set();
   for (const entry2 of FAMILY_KEYWORDS) {
     if (entry2.patterns.some((pattern) => pattern.test(haystack))) {
-      matches.add(entry2.family === "bug" ? "bugfix" : entry2.family);
+      matches2.add(entry2.family === "bug" ? "bugfix" : entry2.family);
     }
   }
-  if (matches.size > 1) {
+  if (matches2.size > 1) {
     return "mixed";
   }
-  if (matches.size === 1) {
-    return [...matches][0];
+  if (matches2.size === 1) {
+    return [...matches2][0];
   }
   if (INVESTIGATION_PATTERNS.some((pattern) => pattern.test(haystack))) {
     return "investigation";
@@ -2722,9 +2722,9 @@ function validateEvidenceAsOf(events17, asOf) {
   const errors = [];
   events17.forEach((event17, index) => {
     const path4 = `events[${index}]`;
-    const at2 = Date.parse(event17.at);
-    if (!Number.isFinite(at2)) errors.push({ path: path4, code: "invalid_event_timestamp", message: `${event17.source} has no readable timestamp.` });
-    else if (at2 > cutoff) errors.push({ path: path4, code: "event_after_as_of", message: `${event17.source} at ${event17.at} is after as_of ${asOf}.` });
+    const at3 = Date.parse(event17.at);
+    if (!Number.isFinite(at3)) errors.push({ path: path4, code: "invalid_event_timestamp", message: `${event17.source} has no readable timestamp.` });
+    else if (at3 > cutoff) errors.push({ path: path4, code: "event_after_as_of", message: `${event17.source} at ${event17.at} is after as_of ${asOf}.` });
   });
   return errors;
 }
@@ -3581,6 +3581,241 @@ var ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
   }),
   $defs: v1.$defs
 });
+var tally = (order, seen) => order.flatMap((reason) => {
+  const count = seen.filter((s) => s === reason).length;
+  return count ? [{ reason, count }] : [];
+});
+function deriveRetrospectiveCounts(prs, key) {
+  const rows = prs.filter(
+    (pr2) => key.segment === "all" || pr2.agent_at_merge === "agent"
+  );
+  const c = {
+    eligible: 0,
+    scored: 0,
+    evaluable: 0,
+    flagged: 0,
+    positive: 0,
+    tp: 0,
+    fp: 0,
+    fn: 0,
+    tn: 0
+  };
+  const excluded = [];
+  const notScored = [];
+  const notEvaluable = [];
+  for (const pr2 of rows) {
+    const p = pr2.predictions.find(
+      (x) => x.calibration_ref === key.calibration_ref
+    );
+    if (!p) continue;
+    if (p.status === "excluded") {
+      excluded.push(p.reason);
+      continue;
+    }
+    c.eligible++;
+    if (p.status === "not_scored") {
+      notScored.push(
+        p.reason
+      );
+      continue;
+    }
+    c.scored++;
+    if (p.flagged) c.flagged++;
+    const t = pr2.targets.find(
+      (x) => x.target === key.target && x.horizon_days === key.horizon_days
+    );
+    if (!t || t.status !== "mature" || t.positive === null) {
+      notEvaluable.push(
+        t?.status === "immature" ? "horizon_not_mature" : "label_missing"
+      );
+      continue;
+    }
+    c.evaluable++;
+    if (t.positive) c.positive++;
+    if (p.flagged && t.positive) c.tp++;
+    else if (p.flagged) c.fp++;
+    else if (t.positive) c.fn++;
+    else c.tn++;
+  }
+  const ratio3 = (num2, den) => ({
+    n: den,
+    value: den ? num2 / den : null
+  });
+  return {
+    counts: c,
+    excluded: tally(PREDICTION_EXCLUSION_REASONS, excluded),
+    not_scored: tally(PREDICTION_NOT_SCORED_REASONS, notScored),
+    not_evaluable: tally(TARGET_NOT_EVALUABLE_REASONS, notEvaluable),
+    precision: ratio3(c.tp, c.tp + c.fp),
+    recall: ratio3(c.tp, c.tp + c.fn),
+    flag_rate: ratio3(c.flagged, c.scored)
+  };
+}
+function sortedJson(value) {
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const object2 = value;
+    return `{${Object.keys(object2).sort().map((key) => `${JSON.stringify(key)}:${sortedJson(object2[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+var VALUE_TOLERANCE = 1e-9;
+var at = (iso) => Date.parse(iso);
+var isFlaggedAtThreshold = (score, threshold) => score >= threshold.value;
+var mergedAtOrBeforeCutoff = (mergedAt, labelsObservedBy) => at(mergedAt) <= at(labelsObservedBy);
+function invariantV2(report) {
+  const errors = [];
+  const add2 = (code, path4) => errors.push({ code: "invalid_value", path: path4, message: code });
+  const retro = report.retrospective;
+  const hasProvenance = retro.status === "available" && retro.heads.length > 0;
+  const { checkCell } = descriptiveInvariants(report, hasProvenance, add2);
+  if (retro.status === "available" ? retro.unavailable_reasons.length > 0 || !retro.heads.length || !retro.calibrations.length || !retro.results.length : !retro.unavailable_reasons.length || retro.results.length > 0)
+    add2("retrospective_status_mismatch", "retrospective");
+  const heads = /* @__PURE__ */ new Map();
+  retro.heads.forEach((h, i) => {
+    if (heads.has(h.head_ref))
+      add2("reference_duplicate", `retrospective.heads[${i}].head_ref`);
+    heads.set(h.head_ref, h);
+    const t = h.training;
+    if (t.split === "leave_repo_out" && t.repo_membership === "included")
+      add2("split_membership_conflict", `retrospective.heads[${i}].training`);
+    if (at(t.rows_merged_before) > at(t.labels_observed_by) || at(t.labels_observed_by) > at(h.trained_at))
+      add2(
+        "training_cutoffs_out_of_order",
+        `retrospective.heads[${i}].training`
+      );
+    if (!report.scan.horizons_days.includes(h.horizon_days))
+      add2("horizon_not_declared", `retrospective.heads[${i}].horizon_days`);
+  });
+  const calibrations = /* @__PURE__ */ new Map();
+  retro.calibrations.forEach((c, i) => {
+    const path4 = `retrospective.calibrations[${i}]`;
+    if (calibrations.has(c.calibration_ref))
+      add2("reference_duplicate", `${path4}.calibration_ref`);
+    calibrations.set(c.calibration_ref, c);
+    if (!heads.has(c.head_ref)) add2("reference_unknown", `${path4}.head_ref`);
+    const available = c.status === "available";
+    const stateOk = available ? !c.unavailable_reasons.length && c.threshold !== null && c.version !== null && (c.kind === "portable" || c.fit !== null) : c.unavailable_reasons.length > 0 && c.threshold === null;
+    if (!stateOk) add2("calibration_state_inconsistent", path4);
+    if (c.kind === "repo_calibrated" && available && c.fit) {
+      const min = report.policy.min_local_calibration_labels;
+      if (min === null || c.fit.n_rows < min)
+        add2("local_calibration_below_minimum", `${path4}.fit`);
+      if (at(c.fit.rows_merged_before) > at(c.fit.labels_observed_by))
+        add2("training_cutoffs_out_of_order", `${path4}.fit`);
+    }
+  });
+  const usedTargets = new Set(
+    retro.results.map((r) => `${r.target}@${r.horizon_days}`)
+  );
+  report.prs.forEach((pr2, i) => {
+    const path4 = `prs[${i}]`;
+    if (!hasProvenance && pr2.predictions.length)
+      add2("prediction_without_provenance", `${path4}.predictions`);
+    const targetKeys = pr2.targets.map((t) => `${t.target}@${t.horizon_days}`);
+    if (new Set(targetKeys).size !== targetKeys.length || [...usedTargets].some((key) => !targetKeys.includes(key)))
+      add2("target_label_inconsistent", `${path4}.targets`);
+    pr2.targets.forEach((t, j) => {
+      if (t.status === "mature" !== (t.positive !== null))
+        add2("target_label_inconsistent", `${path4}.targets[${j}]`);
+      if (!report.scan.horizons_days.includes(t.horizon_days))
+        add2("horizon_not_declared", `${path4}.targets[${j}].horizon_days`);
+    });
+    const refs = pr2.predictions.map((p) => p.calibration_ref);
+    const expectedRefs = retro.calibrations.filter((c) => c.status === "available").map((c) => c.calibration_ref);
+    if (new Set(refs).size !== refs.length || refs.length !== expectedRefs.length || expectedRefs.some((ref3) => !refs.includes(ref3)))
+      add2("prediction_coverage_mismatch", `${path4}.predictions`);
+    pr2.predictions.forEach((p, j) => {
+      const pp = `${path4}.predictions[${j}]`;
+      const cal = calibrations.get(p.calibration_ref);
+      if (!cal) {
+        add2("reference_unknown", `${pp}.calibration_ref`);
+        return;
+      }
+      const reasonOk = p.status === "scored" ? p.reason === null : p.status === "excluded" ? PREDICTION_EXCLUSION_REASONS.includes(
+        p.reason ?? ""
+      ) : PREDICTION_NOT_SCORED_REASONS.includes(
+        p.reason ?? ""
+      );
+      const valuesOk = p.status === "scored" ? p.score !== null && p.flagged !== null : p.score === null && p.flagged === null;
+      if (!reasonOk || !valuesOk || cal.status !== "available")
+        add2("prediction_state_inconsistent", pp);
+      if (p.status === "scored" && p.score !== null && cal.threshold && p.flagged !== isFlaggedAtThreshold(p.score, cal.threshold))
+        add2("flag_threshold_mismatch", pp);
+      if (p.status !== "excluded") {
+        const h = heads.get(cal.head_ref);
+        if (h && h.training.split === "time_split" && mergedAtOrBeforeCutoff(pr2.merged_at, h.training.labels_observed_by))
+          add2("prediction_before_split", pp);
+        if (cal.kind === "repo_calibrated" && cal.fit && mergedAtOrBeforeCutoff(pr2.merged_at, cal.fit.labels_observed_by))
+          add2("calibration_rows_overlap", pp);
+      }
+    });
+  });
+  const keys = /* @__PURE__ */ new Set();
+  retro.results.forEach((r, i) => {
+    const path4 = `retrospective.results[${i}]`;
+    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}`;
+    if (keys.has(key)) add2("result_key_duplicate", path4);
+    keys.add(key);
+    if (!report.scan.horizons_days.includes(r.horizon_days))
+      add2("horizon_not_declared", `${path4}.horizon_days`);
+    const cal = calibrations.get(r.calibration_ref);
+    if (!cal) {
+      add2("reference_unknown", `${path4}.calibration_ref`);
+      return;
+    }
+    const h = heads.get(cal.head_ref);
+    if (h && (h.target !== r.target || h.horizon_days !== r.horizon_days))
+      add2("target_mismatch", path4);
+    if (cal.status !== "available") add2("calibration_state_inconsistent", path4);
+    if (r.status === "suppressed" && !r.suppression_reasons.length)
+      add2("section_status_mismatch", path4);
+    if (r.status === "shown" && r.suppression_reasons.length)
+      add2("section_status_mismatch", path4);
+    if (r.status === "shown" && !report.eligibility.retrospective)
+      add2("model_table_ineligible_but_shown", path4);
+    const d = deriveRetrospectiveCounts(report.prs, r);
+    const same = (a, b) => sortedJson(a) === sortedJson(b);
+    if (!same(d.counts, r.counts) || !same(d.excluded, r.excluded) || !same(d.not_scored, r.not_scored) || !same(d.not_evaluable, r.not_evaluable))
+      add2("result_counts_not_reproducible", `${path4}.counts`);
+    for (const m of ["precision", "recall", "flag_rate"]) {
+      const cell3 = r[m];
+      checkCell(cell3, `${path4}.${m}`, "out_of_sample_prediction");
+      if (r.status === "suppressed" && !cell3.suppressed)
+        add2("section_status_mismatch", `${path4}.${m}`);
+      if (cell3.n !== d[m].n) add2("result_metric_mismatch", `${path4}.${m}`);
+      if (!cell3.suppressed) {
+        if (d[m].value === null) add2("zero_denominator_shown", `${path4}.${m}`);
+        else if (cell3.value === null || Math.abs(cell3.value - d[m].value) > VALUE_TOLERANCE)
+          add2("result_metric_mismatch", `${path4}.${m}`);
+      }
+    }
+  });
+  return errors;
+}
+function validateArbiterReportV2(input) {
+  try {
+    const errors = [];
+    structural(
+      ARBITER_REPORT_V2_JSON_SCHEMA,
+      input,
+      "",
+      errors,
+      ARBITER_REPORT_V2_JSON_SCHEMA
+    );
+    if (errors.length) return { ok: false, errors };
+    const report = input;
+    errors.push(...invariantV2(report));
+    return errors.length ? { ok: false, errors } : { ok: true, value: report };
+  } catch {
+    return {
+      ok: false,
+      errors: [
+        { path: "$", code: "invalid_value", message: "Malformed report." }
+      ]
+    };
+  }
+}
 
 // ../core/src/arbiter-shadow-record.ts
 var ARBITER_SHADOW_SCORE_SCHEMA_VERSION = "arbiter_shadow_score/v1";
@@ -8107,7 +8342,7 @@ var wavemillParityFixture = {
 function mint(n) {
   return `019a3c00-0000-7000-8000-${n.toString(16).padStart(12, "0")}`;
 }
-function at(seconds) {
+function at2(seconds) {
   const date2 = new Date(Date.UTC(2026, 9, 31, 12, 0, 0) + seconds * 1e3);
   return date2.toISOString().replace(".000Z", "Z");
 }
@@ -8119,7 +8354,7 @@ function attempt(input) {
   return {
     schema_version: "task_attempt/v1",
     record_type: "attempt",
-    observed_at: at(input.t),
+    observed_at: at2(input.t),
     kind: input.kind,
     id: input.id,
     task_id: input.task ?? TASK,
@@ -8143,7 +8378,7 @@ function outcome(writeId, attemptRef, value, t) {
   return {
     schema_version: "task_attempt/v1",
     record_type: "control",
-    observed_at: at(t),
+    observed_at: at2(t),
     write_id: writeId,
     attempt: attemptRef,
     action: "outcome",
@@ -8154,7 +8389,7 @@ function control(writeId, attemptRef, action, value, t) {
   return {
     schema_version: "task_attempt/v1",
     record_type: "control",
-    observed_at: at(t),
+    observed_at: at2(t),
     write_id: writeId,
     attempt: attemptRef,
     action,
@@ -8165,7 +8400,7 @@ function evidence(writeId, attemptRef, kind, version, t, payload = {}) {
   return {
     schema_version: "task_attempt/v1",
     record_type: "evidence",
-    observed_at: at(t),
+    observed_at: at2(t),
     write_id: writeId,
     attempt: attemptRef,
     evidence_kind: kind,
@@ -8177,7 +8412,7 @@ function derivedResult(derivedId, inputs, t, supersedes) {
   return {
     schema_version: "task_attempt/v1",
     record_type: "derived",
-    observed_at: at(t),
+    observed_at: at2(t),
     derived_id: derivedId,
     derived_kind: "challenge_comparison",
     inputs,
@@ -8668,7 +8903,7 @@ function agent(executed, intended = executed, harness = "claude-code") {
 }
 function qe(input) {
   const { t, ...rest } = input;
-  return { schema_version: "queue_lifecycle_event/v1", observed_at: at(t), ...rest };
+  return { schema_version: "queue_lifecycle_event/v1", observed_at: at2(t), ...rest };
 }
 function pr(attempt2, prNumber, headSha) {
   return { attempt: attempt2, pr_number: prNumber, head_sha: headSha };
@@ -8747,8 +8982,8 @@ var cleanMerge = (() => {
     trigger: "merge_group",
     run_attempt: 1,
     conclusion: "success",
-    started_at: at(30),
-    completed_at: at(90)
+    started_at: at2(30),
+    completed_at: at2(90)
   });
   const merged = qe({
     event_id: mint(1104),
@@ -8809,8 +9044,8 @@ var flakeRerun = (() => {
     trigger: "merge_group",
     run_attempt: 1,
     conclusion: "success",
-    started_at: at(25),
-    completed_at: at(80)
+    started_at: at2(25),
+    completed_at: at2(80)
   });
   const e2eFailed = qe({
     event_id: mint(2104),
@@ -8824,8 +9059,8 @@ var flakeRerun = (() => {
     trigger: "merge_group",
     run_attempt: 1,
     conclusion: "failure",
-    started_at: at(25),
-    completed_at: at(120)
+    started_at: at2(25),
+    completed_at: at2(120)
   });
   const decision2 = qe({
     event_id: mint(2105),
@@ -8835,7 +9070,7 @@ var flakeRerun = (() => {
     ...scope,
     policy: { name: "merge-lane-recovery", version: "1.0.0" },
     context: {
-      as_of: at(121),
+      as_of: at2(121),
       event_ids: [e2eFailed.event_id],
       failing_check_keys: ["ci-e2e"],
       attempt_number: 1,
@@ -8874,8 +9109,8 @@ var flakeRerun = (() => {
     trigger: "merge_group",
     run_attempt: 2,
     conclusion: "success",
-    started_at: at(130),
-    completed_at: at(230)
+    started_at: at2(130),
+    completed_at: at2(230)
   });
   const merged = qe({
     event_id: mint(2108),
@@ -8936,7 +9171,7 @@ var baseDriftRebase = (() => {
     actor: TEND,
     ...pr(runRef, 103, sha(1)),
     policy: { name: "merge-lane-recovery", version: "1.0.0" },
-    context: { as_of: at(60), event_ids: [ejected.event_id], attempt_number: 1, base_moved_since_candidate: true },
+    context: { as_of: at2(60), event_ids: [ejected.event_id], attempt_number: 1, base_moved_since_candidate: true },
     available_actions: ["retry", "rebase", "escalate"],
     chosen_action: "rebase",
     propensity_source: "deterministic",
@@ -8987,7 +9222,7 @@ var baseDriftRebase = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "success",
-    completed_at: at(140)
+    completed_at: at2(140)
   });
   const merged = qe({
     event_id: mint(3109),
@@ -9045,8 +9280,8 @@ var realFailureRepair = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "failure",
-    started_at: at(30),
-    completed_at: at(90)
+    started_at: at2(30),
+    completed_at: at2(90)
   });
   const ejected = qe({
     event_id: mint(4104),
@@ -9066,7 +9301,7 @@ var realFailureRepair = (() => {
     ...pr(runRef, 104, sha(1)),
     policy: { name: "merge-lane-recovery", version: "1.0.0" },
     context: {
-      as_of: at(92),
+      as_of: at2(92),
       event_ids: [failed.event_id, ejected.event_id],
       failing_check_keys: ["ci-unit"],
       failure_class: { label: "test-assertion", labeler_version: "mq-0.2.0" },
@@ -9128,8 +9363,8 @@ var realFailureRepair = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "success",
-    started_at: at(330),
-    completed_at: at(390)
+    started_at: at2(330),
+    completed_at: at2(390)
   });
   const merged = qe({
     event_id: mint(4110),
@@ -9201,7 +9436,7 @@ var cumulativePredecessorEjects = (() => {
     trigger: "merge_group",
     run_attempt: 1,
     conclusion: "failure",
-    completed_at: at(90)
+    completed_at: at2(90)
   });
   const ejectA = qe({
     event_id: mint(5105),
@@ -9236,7 +9471,7 @@ var cumulativePredecessorEjects = (() => {
     trigger: "merge_group",
     run_attempt: 1,
     conclusion: "success",
-    completed_at: at(94)
+    completed_at: at2(94)
   });
   const c2 = mint(5202);
   const alone = qe({
@@ -9263,7 +9498,7 @@ var cumulativePredecessorEjects = (() => {
     trigger: "merge_group",
     run_attempt: 1,
     conclusion: "success",
-    completed_at: at(170)
+    completed_at: at2(170)
   });
   const staleMerge = qe({
     event_id: mint(5110),
@@ -9329,7 +9564,7 @@ var operatorManualCommit = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "failure",
-    completed_at: at(60)
+    completed_at: at2(60)
   });
   const dequeued = qe({
     event_id: mint(6103),
@@ -9346,7 +9581,7 @@ var operatorManualCommit = (() => {
     actor: WATCHDOG,
     ...pr(runRef, 107, sha(1)),
     policy: { name: "ready-watchdog", version: "3.2.0" },
-    context: { as_of: at(62), event_ids: [failed.event_id, dequeued.event_id], failing_check_keys: ["ci-typecheck"], attempt_number: 3 },
+    context: { as_of: at2(62), event_ids: [failed.event_id, dequeued.event_id], failing_check_keys: ["ci-typecheck"], attempt_number: 3 },
     available_actions: ["retry", "fix", "escalate"],
     chosen_action: "escalate",
     propensity_source: "deterministic",
@@ -9378,7 +9613,7 @@ var operatorManualCommit = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "success",
-    completed_at: at(960)
+    completed_at: at2(960)
   });
   const merged = qe({
     event_id: mint(6108),
@@ -9433,7 +9668,7 @@ var crashResumeDuplicate = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "success",
-    completed_at: at(80)
+    completed_at: at2(80)
   });
   const replayEnqueued = { ...enqueued };
   const replayCandidate = JSON.parse(JSON.stringify(candidate));
@@ -9467,7 +9702,7 @@ var crashResumeDuplicate = (() => {
     trigger: "pull_request",
     run_attempt: 1,
     conclusion: "success",
-    completed_at: at(79)
+    completed_at: at2(79)
   });
   const enqueued2 = qe({ event_id: mint(7106), event_type: "enqueued", t: 200, actor: TEND, ...pr(ref22, 108, sha(9)) });
   const merged2 = qe({
@@ -10125,8 +10360,8 @@ function defaultDiagnostic(message) {
 }
 function countTscErrors(output) {
   if (!output) return 0;
-  const matches = output.match(/\berror TS\d+/g);
-  return matches ? matches.length : 0;
+  const matches2 = output.match(/\berror TS\d+/g);
+  return matches2 ? matches2.length : 0;
 }
 function sumEslintErrors(jsonText) {
   if (!jsonText) return null;
@@ -10167,8 +10402,8 @@ function fileComplexity(source, extension) {
   ];
   let branches = 0;
   for (const pattern of patterns) {
-    const matches = stripped.match(pattern);
-    if (matches) branches += matches.length;
+    const matches2 = stripped.match(pattern);
+    if (matches2) branches += matches2.length;
   }
   return 1 + branches;
 }
@@ -11678,7 +11913,7 @@ function createDefaultScanGitHubClient(target2, options = {}) {
       await Promise.resolve();
       const repo = parse(api(`repos/${target2.owner}/${target2.repo}`));
       if (!repo?.default_branch) throw new ScanUpstreamError("GitHub repository metadata is unavailable");
-      return { defaultBranch: repo.default_branch, private: repo.private === true };
+      return { defaultBranch: repo.default_branch, private: repo.private === true, databaseId: typeof repo.id === "number" && Number.isSafeInteger(repo.id) && repo.id > 0 ? repo.id : null };
     },
     async getPullRequest(number) {
       await Promise.resolve();
@@ -12945,8 +13180,8 @@ var MANIFEST_COLUMNS = REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => entr
 var CI_FAILED_STATES = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR"];
 var sha2562 = (text) => createHash3("sha256").update(text).digest("hex");
 var hours = (ms2) => Number((ms2 / 36e5).toFixed(4));
-function ms(at2) {
-  return Date.parse(at2);
+function ms(at3) {
+  return Date.parse(at3);
 }
 function byTime(events17) {
   return events17.map((event17, index) => ({ event: event17, index })).sort((a, b) => ms(a.event.at) - ms(b.event.at) || a.index - b.index).map(({ event: event17 }) => event17);
@@ -13668,19 +13903,19 @@ ${event17.body}`;
     if (FIX_TITLE.test(event17.title)) signals.push(evidence2("fix_title_prefix"));
     for (const label2 of event17.labels) if (FIX_LABEL.test(label2)) signals.push(evidence2("fix_label", label2));
     const cited = /* @__PURE__ */ new Map();
-    const cite = (original, item, at2) => {
-      if (!REGRESSION_CONTEXT.test(text.slice(Math.max(0, at2 - 60), at2))) return;
+    const cite = (original, item, at3) => {
+      if (!REGRESSION_CONTEXT.test(text.slice(Math.max(0, at3 - 60), at3))) return;
       const items = cited.get(original) ?? [];
       items.push(item, evidence2("regression_in_marker"));
       cited.set(original, items);
     };
-    for (const { n, index: at2 } of citedNumbers(text, input.repo)) {
+    for (const { n, index: at3 } of citedNumbers(text, input.repo)) {
       const original = index.byNumber.get(n);
-      if (original) cite(original, evidence2("cites_original_pr", original.pr_url), at2);
+      if (original) cite(original, evidence2("cites_original_pr", original.pr_url), at3);
     }
-    for (const { token, index: at2 } of shaTokens(text)) {
+    for (const { token, index: at3 } of shaTokens(text)) {
       const hit = index.bySha(token);
-      if (hit) cite(hit.pr, evidence2("cites_original_sha", hit.sha), at2);
+      if (hit) cite(hit.pr, evidence2("cites_original_sha", hit.sha), at3);
     }
     const fixShaped = signals.length > 0;
     for (const issue of fixShaped ? event17.closingIssues : []) {
@@ -13944,6 +14179,11 @@ function diffLines(runGit3, from, to, side, paths) {
   return out;
 }
 function deriveCorrectiveRows(s2Rows, pairs, envelope) {
+  const bases = [];
+  for (const row of s2Rows) bases.push({ prUrl: row.prUrl, horizon_days: row.horizon_days, base_label_hash: canonicalHash(row), base_label_present: row.outcome.report_outcome !== null });
+  return deriveCorrectiveRowsFromBases(bases, pairs, envelope);
+}
+function deriveCorrectiveRowsFromBases(bases, pairs, envelope) {
   const byOriginal = /* @__PURE__ */ new Map();
   for (const pair of pairs) {
     const list = byOriginal.get(pair.original.pr_url) ?? [];
@@ -13951,14 +14191,14 @@ function deriveCorrectiveRows(s2Rows, pairs, envelope) {
     byOriginal.set(pair.original.pr_url, list);
   }
   const out = [];
-  for (const row of s2Rows) {
+  for (const base of bases) {
     out.push(
       deriveCorrectiveLabel({
-        prUrl: row.prUrl,
-        horizon_days: row.horizon_days,
-        base_label_hash: canonicalHash(row),
-        base_label_present: row.outcome.report_outcome !== null,
-        repair_pairs: byOriginal.get(row.prUrl) ?? [],
+        prUrl: base.prUrl,
+        horizon_days: base.horizon_days,
+        base_label_hash: base.base_label_hash,
+        base_label_present: base.base_label_present,
+        repair_pairs: byOriginal.get(base.prUrl) ?? [],
         envelope
       })
     );
@@ -14518,7 +14758,7 @@ function insideGitWorkTree(path4) {
     if (dirname2(dir) === dir) return false;
   }
 }
-var shift = (at2, ms2) => new Date(Date.parse(at2) + ms2).toISOString();
+var shift = (at3, ms2) => new Date(Date.parse(at3) + ms2).toISOString();
 function truncateCiAt(ci2, asOf) {
   if (!ci2) return null;
   const cutoff = Date.parse(asOf);
@@ -14534,7 +14774,7 @@ function withPostMergeActivity(evidence3, asOf) {
     ...evidence3.reviews.flatMap((review) => review.submitted_at ? [Date.parse(review.submitted_at)] : [])
   );
   const after = new Date(latest + SECOND).toISOString();
-  const later = new Date(latest + 30 * 86400 * SECOND).toISOString();
+  const later2 = new Date(latest + 30 * 86400 * SECOND).toISOString();
   const labels = labelsAt(evidence3, asOf) ?? [];
   const lastTitle = evidence3.renames.length ? evidence3.renames.at(-1).to : evidence3.title;
   return {
@@ -14545,7 +14785,7 @@ function withPostMergeActivity(evidence3, asOf) {
       // Existing reviews, dismissed after the merge.
       ...evidence3.reviews.map((review) => review.state === "DISMISSED" ? review : { ...review, state: "DISMISSED" }),
       { id: "canary-approve", state: "APPROVED", submitted_at: after, author: "canary-reviewer" },
-      { id: "canary-changes", state: "CHANGES_REQUESTED", submitted_at: later, author: "canary-reviewer-2" }
+      { id: "canary-changes", state: "CHANGES_REQUESTED", submitted_at: later2, author: "canary-reviewer-2" }
     ],
     dismissals: [
       ...evidence3.dismissals,
@@ -14554,7 +14794,7 @@ function withPostMergeActivity(evidence3, asOf) {
     label_events: [
       ...evidence3.label_events,
       { at: after, action: "added", label: "canary-label" },
-      ...labels.map((label2) => ({ at: later, action: "removed", label: label2 }))
+      ...labels.map((label2) => ({ at: later2, action: "removed", label: label2 }))
     ],
     renames: [...evidence3.renames, { at: after, from: lastTitle, to: "CANARY TITLE" }],
     body_edits: [
@@ -14573,8 +14813,8 @@ function withPostMergeRecord(record) {
   return { ...record, relanded_merge_shas: ["f".repeat(40)], labels: ["canary-label"], closing_issues: [999999999], title: "CANARY TITLE", body: "CANARY BODY" };
 }
 function withPreMergeReview(evidence3, asOf) {
-  const at2 = Date.parse(asOf) - SECOND >= Date.parse(evidence3.created_at) ? shift(asOf, -SECOND) : asOf;
-  return { ...evidence3, reviews: [...evidence3.reviews, { id: "control-review", state: "APPROVED", submitted_at: at2, author: "control-reviewer" }] };
+  const at3 = Date.parse(asOf) - SECOND >= Date.parse(evidence3.created_at) ? shift(asOf, -SECOND) : asOf;
+  return { ...evidence3, reviews: [...evidence3.reviews, { id: "control-review", state: "APPROVED", submitted_at: at3, author: "control-reviewer" }] };
 }
 function differingColumns(a, b) {
   const out = [];
@@ -14662,19 +14902,19 @@ function replayRepo(input) {
     for (const record of sample) {
       const { evidence: evidence3, ci: ci2 } = load(record.pr_number);
       const asOf = record.merged_at;
-      const tally = emptyTally();
-      tally.sampled = 1;
+      const tally2 = emptyTally();
+      tally2.sampled = 1;
       const baseline = row(full, record, evidence3, ci2);
       const replay = differingColumns(baseline, row(cut, blankPostMergeRecord(record), evidence3 ? truncateEvidenceAt(evidence3, asOf) : null, truncateCiAt(ci2, asOf)));
       const perturbed = evidence3 ? differingColumns(baseline, row(full, withPostMergeRecord(record), withPostMergeActivity(evidence3, asOf), withPostMergeCi(ci2, record.pr_number, asOf))) : differingColumns(baseline, row(full, withPostMergeRecord(record), null, ci2));
       const controlChanged = evidence3 ? differingColumns(baseline, row(full, record, withPreMergeReview(evidence3, asOf), ci2)).length > 0 : false;
       const leaky = evidence3 ? evidence3.reviews.length !== reviewsAt(evidence3, asOf).length || JSON.stringify([...record.labels].sort()) !== JSON.stringify(labelsAt(evidence3, asOf)) : false;
-      if (replay.length === 0) tally.replay_identical = 1;
-      if (perturbed.length === 0) tally.perturbed_identical = 1;
-      if (controlChanged) tally.control_changed = 1;
-      if (leaky) tally.leaky_reading_differs = 1;
-      add(result2.totals, tally);
-      add(result2.by_landed_by[record.landed_by] ??= emptyTally(), tally);
+      if (replay.length === 0) tally2.replay_identical = 1;
+      if (perturbed.length === 0) tally2.perturbed_identical = 1;
+      if (controlChanged) tally2.control_changed = 1;
+      if (leaky) tally2.leaky_reading_differs = 1;
+      add(result2.totals, tally2);
+      add(result2.by_landed_by[record.landed_by] ??= emptyTally(), tally2);
       result2.items.push({ pr_number: record.pr_number, landed_by: record.landed_by, cut_sha: cutSha, replay, perturbed, control_changed: controlChanged, leaky_reading_differs: leaky });
     }
   });
@@ -14710,7 +14950,7 @@ function runFeatureReplay(input) {
       writeFileSync4(join9(input.outDir, `replay-${position + 1}.json`), `${JSON.stringify(result2, null, 2)}
 `);
       add(totals, result2.totals);
-      for (const [type, tally] of Object.entries(result2.by_landed_by)) add(byLandedBy[type] ??= emptyTally(), tally);
+      for (const [type, tally2] of Object.entries(result2.by_landed_by)) add(byLandedBy[type] ??= emptyTally(), tally2);
     } catch (error) {
       failures++;
       log(`error: ${label2}: ${error.message.slice(0, 200)}`);
@@ -14793,8 +15033,8 @@ function nearestRankQuartiles(sorted) {
       throw new RangeError("nearestRankQuartiles requires finite ascending values");
     }
   }
-  const at2 = (q) => sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)];
-  return [at2(0.25), at2(0.5), at2(0.75)];
+  const at3 = (q) => sorted[Math.max(0, Math.ceil(q * sorted.length) - 1)];
+  return [at3(0.25), at3(0.5), at3(0.75)];
 }
 function quartileOf(value, cuts) {
   if (!Number.isFinite(value) || cuts.some((n, i) => !Number.isFinite(n) || i > 0 && n < cuts[i - 1])) {
@@ -15017,30 +15257,30 @@ function renderLabelSheet(items, related = /* @__PURE__ */ new Map(), filled = /
 function parseCsv(text) {
   const rows = [];
   let row = [];
-  let cell2 = "";
+  let cell3 = "";
   let quoted = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (quoted) {
       if (ch === '"' && text[i + 1] === '"') {
-        cell2 += '"';
+        cell3 += '"';
         i++;
       } else if (ch === '"') quoted = false;
-      else cell2 += ch;
+      else cell3 += ch;
     } else if (ch === '"') quoted = true;
     else if (ch === ",") {
-      row.push(cell2);
-      cell2 = "";
+      row.push(cell3);
+      cell3 = "";
     } else if (ch === "\n" || ch === "\r") {
       if (ch === "\r" && text[i + 1] === "\n") i++;
-      row.push(cell2);
+      row.push(cell3);
       rows.push(row);
       row = [];
-      cell2 = "";
-    } else cell2 += ch;
+      cell3 = "";
+    } else cell3 += ch;
   }
-  if (cell2 || row.length) {
-    row.push(cell2);
+  if (cell3 || row.length) {
+    row.push(cell3);
     rows.push(row);
   }
   return rows.filter((r) => r.some((c) => c.trim()));
@@ -15190,8 +15430,8 @@ function bootstrap(rows, estimator, relevant, seed, resamples) {
   const cells = /* @__PURE__ */ new Map();
   for (const r of rows) {
     const key = `${r.item.repo}\0${r.item.stratum}`;
-    const cell2 = cells.get(key);
-    if (cell2) cell2.push(r);
+    const cell3 = cells.get(key);
+    if (cell3) cell3.push(r);
     else cells.set(key, [r]);
   }
   const groups = [...cells.values()];
@@ -15204,8 +15444,8 @@ function bootstrap(rows, estimator, relevant, seed, resamples) {
     if (v !== null) values.push(v);
   }
   values.sort((x, y) => x - y);
-  const at2 = (q) => values[Math.min(values.length - 1, Math.max(0, Math.floor(q * values.length)))];
-  return { estimate: round43(estimate), ci95: values.length ? { low: round43(at2(0.025)), high: round43(at2(0.975)) } : null, n };
+  const at3 = (q) => values[Math.min(values.length - 1, Math.max(0, Math.floor(q * values.length)))];
+  return { estimate: round43(estimate), ci95: values.length ? { low: round43(at3(0.025)), high: round43(at3(0.975)) } : null, n };
 }
 function scoreCalibration(input) {
   const { plan, items, sheetA, sheetB, seed } = input;
@@ -15470,8 +15710,8 @@ function buildItemEvidence(item, context, runGit3) {
   if (searched.length) {
     const log = git(runGit3, ["log", "--first-parent", "--format=%H %cI", `--since=${since.toISOString()}`, `--until=${until.toISOString()}`, context.branch, "--", ...searched]);
     const seen = /* @__PURE__ */ new Set([pr2.pr_url, ...fixUrls]);
-    const later = log.split("\n").filter(Boolean).map((line) => context.bySha.get(line.split(" ")[0])).filter((r) => !!r && r.merged_at > pr2.merged_at).sort((a, b) => a.merged_at.localeCompare(b.merged_at));
-    for (const r of later) {
+    const later2 = log.split("\n").filter(Boolean).map((line) => context.bySha.get(line.split(" ")[0])).filter((r) => !!r && r.merged_at > pr2.merged_at).sort((a, b) => a.merged_at.localeCompare(b.merged_at));
+    for (const r of later2) {
       if (seen.has(r.pr_url) || related.length >= EVIDENCE_RELATED_MAX) continue;
       seen.add(r.pr_url);
       related.push({ url: r.pr_url, title: r.title, merged_at: r.merged_at });
@@ -15529,8 +15769,8 @@ function insertGoldRows(sheet, hidden, seed) {
     if (urls.has(g.pr_url)) throw new Error(`${g.item_id}: its PR is a sample item`);
   }
   for (const g of hidden) {
-    const at2 = Number.parseInt(createHash8("sha256").update(`${seed}\0gold\0${g.item_id}`).digest("hex").slice(0, 8), 16) % (rows.length + 1);
-    rows.splice(at2, 0, blankRow(g));
+    const at3 = Number.parseInt(createHash8("sha256").update(`${seed}\0gold\0${g.item_id}`).digest("hex").slice(0, 8), 16) % (rows.length + 1);
+    rows.splice(at3, 0, blankRow(g));
   }
   return renderRows(rows);
 }
@@ -15979,7 +16219,7 @@ function blamedLines(candidate) {
 }
 function summarizeCorpusRepo(input) {
   const horizons = /* @__PURE__ */ new Map();
-  const at2 = (h) => {
+  const at3 = (h) => {
     let s = horizons.get(h);
     if (!s) {
       s = {
@@ -16001,9 +16241,9 @@ function summarizeCorpusRepo(input) {
     }
     return s;
   };
-  for (const h of HORIZONS) at2(h);
+  for (const h of HORIZONS) at3(h);
   for (const row of input.s2Rows) {
-    const s = at2(row.horizon_days);
+    const s = at3(row.horizon_days);
     s.prs++;
     bump(s.s2_outcomes, row.outcome.report_outcome ?? "missing");
   }
@@ -16031,7 +16271,7 @@ function summarizeCorpusRepo(input) {
   const highPrecision = /* @__PURE__ */ new Map();
   const szzMin = /* @__PURE__ */ new Map();
   for (const row of input.correctiveRows) {
-    const s = at2(row.horizon_days);
+    const s = at3(row.horizon_days);
     if (row.corrective === null) {
       s.corrective.null++;
       continue;
@@ -16043,9 +16283,9 @@ function summarizeCorpusRepo(input) {
     s.corrective.true++;
     const proxies = row.reason_codes.filter((c) => ADMITTED_PROXIES.includes(c));
     for (const p of proxies) {
-      const cell2 = s.proxy_contribution[p];
-      cell2.rows++;
-      if (proxies.length === 1) cell2.sole++;
+      const cell3 = s.proxy_contribution[p];
+      cell3.rows++;
+      if (proxies.length === 1) cell3.sole++;
     }
     if (proxies.some((p) => HIGH_PRECISION.includes(p))) highPrecision.set(row.horizon_days, (highPrecision.get(row.horizon_days) ?? 0) + 1);
     const pairs = row.repair_pair_ids.map((id2) => accepted2.get(id2)).filter((c) => c !== void 0);
@@ -16060,7 +16300,7 @@ function summarizeCorpusRepo(input) {
     s.corrective_rate_szz_min_lines = ratio2(szzMin.get(s.horizon_days) ?? 0, n);
     s.candidates.rejection_rate = ratio2(s.candidates.rejected, s.candidates.total);
     s.linkage_error.rate = ratio2(s.linkage_error.rejected, s.candidates.total);
-    for (const cell2 of Object.values(s.rejections_by_proxy)) cell2.rejection_rate = ratio2(cell2.rejected, cell2.total);
+    for (const cell3 of Object.values(s.rejections_by_proxy)) cell3.rejection_rate = ratio2(cell3.rejected, cell3.total);
     s.s2_outcomes = sortKeys(s.s2_outcomes);
     s.rejections_by_reason = sortKeys(s.rejections_by_reason);
     s.rejections_by_proxy = sortKeys(s.rejections_by_proxy);
@@ -16668,7 +16908,7 @@ function runCorrectiveDerive(entries, cacheRoot, definition, io, log) {
 }
 var REPORT_INPUTS = ["s2.jsonl.gz", "candidates.jsonl.gz", "repair_pairs.jsonl.gz", "corrective.jsonl.gz"];
 function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, log) {
-  const sha2564 = (bytes) => createHash9("sha256").update(bytes).digest("hex");
+  const sha2565 = (bytes) => createHash9("sha256").update(bytes).digest("hex");
   const repos = [];
   const inputs = [];
   const versions = { s2: /* @__PURE__ */ new Set(), corrective: /* @__PURE__ */ new Set() };
@@ -16682,7 +16922,7 @@ function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, l
       const counted2 = (file, onRow) => {
         const path4 = join10(repoDir, file);
         const bytes = readFileSync7(path4);
-        const record = { repo: entry2.repo, file, sha256: sha2564(bytes), bytes: bytes.length, rows: 0 };
+        const record = { repo: entry2.repo, file, sha256: sha2565(bytes), bytes: bytes.length, rows: 0 };
         inputs.push(record);
         return (function* () {
           for (const row of readGzipJsonlMembers(path4)) {
@@ -16719,11 +16959,11 @@ function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, l
   const manifest = {
     report_version: CORPUS_REPORT_VERSION,
     as_of: asOf.toISOString(),
-    cohort_manifest_sha256: sha2564(manifestBytes),
+    cohort_manifest_sha256: sha2565(manifestBytes),
     label_versions: { s2: [...versions.s2].sort(), corrective: [...versions.corrective].sort() },
     inputs
   };
-  const run_id = sha2564(Buffer.from(JSON.stringify(manifest))).slice(0, 16);
+  const run_id = sha2565(Buffer.from(JSON.stringify(manifest))).slice(0, 16);
   mkdirSync5(outDir, { recursive: true });
   writeFileSync5(join10(outDir, "run-manifest.json"), `${JSON.stringify({ run_id, ...manifest, flags: flags.map(({ code, repos: r, merge_convention, resolution }) => ({ code, repos: r, merge_convention, resolution })), convention_findings: findings }, null, 2)}
 `);
@@ -16736,7 +16976,7 @@ function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, l
   return { exitCode: unresolved ? 1 : 0 };
 }
 function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slicePath, outDir, seedArg, io, log, excludeSamplePaths = []) {
-  const sha2564 = (bytes2) => createHash9("sha256").update(bytes2).digest("hex");
+  const sha2565 = (bytes2) => createHash9("sha256").update(bytes2).digest("hex");
   const excludedUrls = /* @__PURE__ */ new Set();
   const excludedSamples = [];
   let plan;
@@ -16757,7 +16997,7 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
       const prior = JSON.parse(bytes2.toString("utf8"));
       if (!Array.isArray(prior.items) || !prior.items.length) throw new Error(`--exclude-sample ${path4} has no items`);
       for (const item of prior.items) excludedUrls.add(item.pr_url);
-      excludedSamples.push({ sample_sha256: sha2564(bytes2), items: prior.items.length });
+      excludedSamples.push({ sample_sha256: sha2565(bytes2), items: prior.items.length });
     }
   } catch (error) {
     io.writeStderr(`error: ${error.message}
@@ -16777,7 +17017,7 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
       for (const file2 of files) {
         const path4 = join10(repoDir, file2);
         if (!existsSync7(path4)) throw new Error(`missing ${file2}; run corpus-corrective first`);
-        inputs.push({ repo: entry2.repo, file: file2, sha256: sha2564(readFileSync7(path4)) });
+        inputs.push({ repo: entry2.repo, file: file2, sha256: sha2565(readFileSync7(path4)) });
       }
       units.push(
         ...classifyCalibrationRepo({
@@ -16805,9 +17045,9 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
     procedure: "hok-3269-calibration-sample",
     sampler_version: CALIBRATION_SAMPLER_VERSION,
     plan,
-    plan_sha256: sha2564(planBytes),
-    cohort_manifest_sha256: sha2564(manifestBytes),
-    excluded_slice_sha256: sha2564(sliceBytes),
+    plan_sha256: sha2565(planBytes),
+    cohort_manifest_sha256: sha2565(manifestBytes),
+    excluded_slice_sha256: sha2565(sliceBytes),
     seed,
     inputs,
     cells: sample.cells,
@@ -16821,7 +17061,7 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
   writeFileSync5(join10(outDir, "sample.json"), bytes, { mode: 384, flag: "wx" });
   const strata = Object.fromEntries(CALIBRATION_STRATA.map((s) => [s, sample.items.filter((i) => i.stratum === s).length]));
   io.writeStdout(
-    `${JSON.stringify({ sample_sha256: sha2564(bytes), items: sample.items.length, double: sample.items.filter((i) => i.double).length, audit: sample.items.filter((i) => i.audit).length, repos, strata, shortfalls: sample.shortfalls })}
+    `${JSON.stringify({ sample_sha256: sha2565(bytes), items: sample.items.length, double: sample.items.filter((i) => i.double).length, audit: sample.items.filter((i) => i.audit).length, repos, strata, shortfalls: sample.shortfalls })}
 `
   );
   return { exitCode: 0 };
@@ -16915,7 +17155,7 @@ function appendSheetRows(sheet, extra) {
 var TOPUP_PLAN_FIELDS = /* @__PURE__ */ new Set(["plan_version", "human_audit_share_by_stratum", "pick_needs_human_precision"]);
 function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
   try {
-    const sha2564 = (bytes2) => createHash9("sha256").update(bytes2).digest("hex");
+    const sha2565 = (bytes2) => createHash9("sha256").update(bytes2).digest("hex");
     const samplePath = join10(sampleDir, "sample.json");
     const sample = JSON.parse(readFileSync7(samplePath, "utf8"));
     if (sample.procedure !== "hok-3269-calibration-sample") throw new Error(`${sampleDir}/sample.json is not a calibration sample`);
@@ -16959,7 +17199,7 @@ function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
     const next = {
       ...sample,
       plan,
-      plan_sha256: sha2564(planBytes),
+      plan_sha256: sha2565(planBytes),
       items,
       audit_topups: [...sample.audit_topups ?? [], { plan_version: plan.plan_version, from_plan_version: sample.plan.plan_version, added: added.length, gold_item_ids: hidden.map((g) => g.item_id), at: (/* @__PURE__ */ new Date()).toISOString() }]
     };
@@ -16969,7 +17209,7 @@ function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
     writeFileSync5(priorGoldPath, goldBytes, { mode: 384 });
     const strata = Object.fromEntries(CALIBRATION_STRATA.map((s) => [s, added.filter((i) => i.stratum === s).length]).filter(([, n]) => n > 0));
     io.writeStdout(
-      `${JSON.stringify({ added: added.length, added_by_stratum: strata, hidden: hidden.length, sheet_rows: added.length + hidden.length, sheet: blankPath, sample_sha256: sha2564(bytes), gold_sha256: sha2564(goldBytes) })}
+      `${JSON.stringify({ added: added.length, added_by_stratum: strata, hidden: hidden.length, sheet_rows: added.length + hidden.length, sheet: blankPath, sample_sha256: sha2565(bytes), gold_sha256: sha2565(goldBytes) })}
 `
     );
     return { exitCode: 0 };
@@ -17074,11 +17314,11 @@ var ArbiterReportBuildError = class extends Error {
   errors;
 };
 var ordered = (reasons2) => REPORT_SUPPRESSION_REASONS.filter((r) => reasons2.includes(r));
-function hide(cell2, reasons2) {
-  cell2.suppressed = true;
-  cell2.value = null;
-  cell2.ci = null;
-  cell2.suppression_reasons = ordered([...cell2.suppression_reasons, ...reasons2]);
+function hide(cell3, reasons2) {
+  cell3.suppressed = true;
+  cell3.value = null;
+  cell3.ci = null;
+  cell3.suppression_reasons = ordered([...cell3.suppression_reasons, ...reasons2]);
 }
 function rowsCells(row) {
   return Object.entries(row).filter(
@@ -17121,9 +17361,9 @@ function applyReportSuppression(draft, policy2 = DEFAULT_REPORT_POLICY) {
   for (const [name, section2] of Object.entries(report.aggregates)) {
     const reason = sectionReasons[name];
     for (const row of section2.rows)
-      for (const cell2 of rowsCells(row)) {
-        if (cell2.n < policy2.min_cell_n) hide(cell2, ["n_below_floor"]);
-        if (reason.length) hide(cell2, reason);
+      for (const cell3 of rowsCells(row)) {
+        if (cell3.n < policy2.min_cell_n) hide(cell3, ["n_below_floor"]);
+        if (reason.length) hide(cell3, reason);
       }
     const cells = section2.rows.flatMap(
       rowsCells
@@ -17156,15 +17396,15 @@ function applyReportSuppression(draft, policy2 = DEFAULT_REPORT_POLICY) {
     if (!report.model_provenance) reasons2.push("no_model_provenance");
     if (report.retrospective.n_reworked < policy2.min_reworked_for_retrospective)
       reasons2.push("reworked_below_floor");
-    for (const [name, cell2] of Object.entries({
+    for (const [name, cell3] of Object.entries({
       precision: report.retrospective.precision,
       recall: report.retrospective.recall,
       flagged_share: report.retrospective.flagged_share
     })) {
-      if (cell2.n < policy2.min_cell_n) hide(cell2, ["n_below_floor"]);
-      if (name !== "flagged_share" && cell2.n < policy2.min_reworked_for_retrospective)
-        hide(cell2, ["reworked_below_floor"]);
-      if (reasons2.length) hide(cell2, reasons2);
+      if (cell3.n < policy2.min_cell_n) hide(cell3, ["n_below_floor"]);
+      if (name !== "flagged_share" && cell3.n < policy2.min_reworked_for_retrospective)
+        hide(cell3, ["reworked_below_floor"]);
+      if (reasons2.length) hide(cell3, reasons2);
     }
     report.retrospective.suppressed = !eligibility.retrospective || [
       report.retrospective.precision,
@@ -17204,6 +17444,12 @@ import { createHash as createHash10 } from "node:crypto";
 var repoKey = (repo) => repo.trim().toLowerCase();
 function hashRepo(salt, repo) {
   return createHash10("sha256").update(salt).update("\0").update(repoKey(repo)).digest("hex");
+}
+var isRepoDatabaseId = (id2) => typeof id2 === "number" && Number.isSafeInteger(id2) && id2 > 0;
+function hashRepoId(salt, databaseId) {
+  if (!isRepoDatabaseId(databaseId))
+    throw new TypeError("hashRepoId: not a repository ID");
+  return createHash10("sha256").update(salt).update("\0").update(`github-repo-id:${databaseId}`).digest("hex");
 }
 
 // src/example-reports/review.ts
@@ -17362,8 +17608,8 @@ function reviewExampleReport(input) {
   if (retro && !retro.suppressed && retro.n_reworked < 1.5 * p.min_reworked_for_retrospective)
     borderline.push(`n_reworked ${retro.n_reworked} is under 1.5\xD7 the floor ${p.min_reworked_for_retrospective}`);
   if (retro) {
-    for (const [name, cell2] of Object.entries({ precision: retro.precision, recall: retro.recall, flagged_share: retro.flagged_share }))
-      if (!cell2.suppressed && cell2.n < 2 * p.min_cell_n) borderline.push(`retrospective ${name} n ${cell2.n} is under 2\xD7 the cell floor ${p.min_cell_n}`);
+    for (const [name, cell3] of Object.entries({ precision: retro.precision, recall: retro.recall, flagged_share: retro.flagged_share }))
+      if (!cell3.suppressed && cell3.n < 2 * p.min_cell_n) borderline.push(`retrospective ${name} n ${cell3.n} is under 2\xD7 the cell floor ${p.min_cell_n}`);
   }
   const agentRate = r.coverage.attribution.agent.rate;
   if (agentRate >= p.min_agent_coverage && agentRate < p.min_agent_coverage + 0.1)
@@ -17613,8 +17859,8 @@ function runExampleCli(command, argv, io) {
     {
       // Example repos merge PRs into the default branch (the probe's base_is_default bar), so the scan runs in direct mode.
       // One large scan can spend most of an hour's REST budget, so scans wait out rate limits rather than lose their work.
-      runScan: (repo, at2, outPath) => {
-        const r = spawnSync2(process.execPath, [cliPath, "report", repo, "--integration-mode", "direct", "--as-of", at2, "--out", outPath, "--no-state", "--wait-on-rate-limit"], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
+      runScan: (repo, at3, outPath) => {
+        const r = spawnSync2(process.execPath, [cliPath, "report", repo, "--integration-mode", "direct", "--as-of", at3, "--out", outPath, "--no-state", "--wait-on-rate-limit"], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
         if (r.error) return { exitCode: 1, stderrTail: `scan did not finish: ${r.error.message}` };
         return { exitCode: r.status ?? 1, stderrTail: (r.stderr ?? "").split("\n").slice(-5).join("\n") };
       },
@@ -17715,6 +17961,271 @@ function resolveIntegrationBranch(evidence3) {
 import * as fs3 from "node:fs";
 import * as os from "node:os";
 import * as path3 from "node:path";
+
+// src/retrospective/results.ts
+var DAY_MS3 = 864e5;
+var keyOf = (pr2) => `${pr2.pr_number}:${pr2.merge_sha}`;
+var ordered2 = (reasons2) => REPORT_SUPPRESSION_REASONS.filter((reason) => reasons2.includes(reason));
+function deriveRetrospectiveTarget(pr2, target2, horizonDays, labels) {
+  const state2 = (status, positive = null) => ({ target: target2, horizon_days: horizonDays, status, positive });
+  const rows = labels.s2Labels.filter(
+    (base) => base.label.horizon_days === horizonDays && base.merge_sha === pr2.merge_sha && base.pr_number === pr2.pr_number
+  );
+  if (!rows.length) return state2("missing");
+  let s2 = rows[0];
+  if (rows.length > 1) {
+    const at3 = (base) => Date.parse(base.computed_at ?? "");
+    const newest = Math.max(...rows.map(at3));
+    const latest = rows.filter((base) => at3(base) === newest);
+    if (latest.length !== 1) return state2("missing");
+    s2 = latest[0];
+  }
+  const pairs = labels.repairPairs.filter(
+    (pair) => pair.original.pr_url === s2.pr_url
+  );
+  if (pairs.some((pair) => pair.original.merge_sha !== pr2.merge_sha))
+    return state2("missing");
+  const [row] = deriveCorrectiveRowsFromBases(
+    [
+      {
+        prUrl: s2.pr_url,
+        horizon_days: horizonDays,
+        base_label_hash: s2.label.label_hash,
+        base_label_present: s2.label.outcome.report_outcome !== null
+      }
+    ],
+    pairs,
+    { ...labels.envelope, definition_version: target2 }
+  );
+  if (!row || row.corrective === null)
+    return state2(
+      s2.label.outcome.reason_codes.includes("missing_horizon") ? "immature" : "missing"
+    );
+  const merged = Date.parse(pr2.merged_at);
+  const asOf = Date.parse(labels.envelope.as_of);
+  if (!Number.isFinite(merged) || !Number.isFinite(asOf))
+    return state2("missing");
+  if (merged + horizonDays * DAY_MS3 > asOf) return state2("immature");
+  return state2("mature", row.corrective);
+}
+function cell2(n, value, k, reasons2) {
+  const interval = value === null ? null : wilsonInterval(k, n);
+  if (reasons2.length || value === null || interval === null)
+    return {
+      basis: "out_of_sample_prediction",
+      n,
+      value: null,
+      ci: null,
+      suppressed: true,
+      // A zero denominator has no value to show, whatever the floor is.
+      suppression_reasons: ordered2(
+        reasons2.length ? reasons2 : ["n_below_floor"]
+      )
+    };
+  return {
+    basis: "out_of_sample_prediction",
+    n,
+    value,
+    ci: { ...interval, level: 0.95 },
+    suppressed: false,
+    suppression_reasons: []
+  };
+}
+function buildResult(rows, key, policy2) {
+  const d = deriveRetrospectiveCounts(rows, key);
+  const floor = policy2.min_reworked_for_retrospective;
+  const whole = d.counts.positive < floor ? ["reworked_below_floor"] : [];
+  const reasonsFor = (n, needsPositives) => [
+    ...whole,
+    ...n < policy2.min_cell_n ? ["n_below_floor"] : [],
+    ...needsPositives && n < floor ? ["reworked_below_floor"] : []
+  ];
+  const precision = cell2(
+    d.precision.n,
+    d.precision.value,
+    d.counts.tp,
+    reasonsFor(d.precision.n, true)
+  );
+  const recall = cell2(
+    d.recall.n,
+    d.recall.value,
+    d.counts.tp,
+    reasonsFor(d.recall.n, true)
+  );
+  const flag_rate = cell2(
+    d.flag_rate.n,
+    d.flag_rate.value,
+    d.counts.flagged,
+    reasonsFor(d.flag_rate.n, false)
+  );
+  const cells = [precision, recall, flag_rate];
+  const suppressed = cells.every((c) => c.suppressed);
+  return {
+    ...key,
+    basis: "out_of_sample_prediction",
+    status: suppressed ? "suppressed" : "shown",
+    suppression_reasons: suppressed ? ordered2([...whole, ...cells.flatMap((c) => c.suppression_reasons)]) : [],
+    counts: d.counts,
+    excluded: d.excluded,
+    not_scored: d.not_scored,
+    not_evaluable: d.not_evaluable,
+    precision,
+    recall,
+    flag_rate
+  };
+}
+var SHA256 = /^[0-9a-f]{64}$/;
+function provenanceGap(scoring, input) {
+  const { head: head2, calibrations } = scoring;
+  if (scoring.data_origin !== input.dataOrigin) return "artifact_unverified";
+  if (!input.horizons.includes(head2.horizon_days))
+    return "target_not_supported";
+  const t = head2.training;
+  const available = calibrations.filter((c) => c.status === "available");
+  const complete = SHA256.test(head2.artifact_sha256) && SHA256.test(t.split_manifest_sha256) && Number.isFinite(Date.parse(t.rows_merged_before)) && Number.isFinite(Date.parse(t.labels_observed_by)) && Number.isFinite(Date.parse(head2.trained_at)) && available.length > 0 && new Set(calibrations.map((c) => c.calibration_ref)).size === calibrations.length && calibrations.every((c) => c.head_ref === head2.head_ref) && available.every((c) => c.threshold !== null && c.version !== null);
+  return complete ? null : "provenance_invalid";
+}
+function buildRetrospective(input) {
+  const { scoring, policy: policy2 } = input;
+  const agentAt = /* @__PURE__ */ new Map();
+  for (const row of input.evidence)
+    agentAt.set(
+      keyOf(row),
+      agentAt.has(keyOf(row)) ? void 0 : row.agent_at_merge
+    );
+  const seen = /* @__PURE__ */ new Set();
+  for (const pr2 of input.prs) {
+    if (seen.has(keyOf(pr2)))
+      throw new TypeError("Retrospective results: duplicate PR");
+    seen.add(keyOf(pr2));
+  }
+  const bare = (pr2) => ({
+    pr_number: pr2.pr_number,
+    merge_sha: pr2.merge_sha,
+    agent_at_merge: agentAt.get(keyOf(pr2)) ?? "unknown",
+    targets: [],
+    predictions: []
+  });
+  const unavailable3 = (reasons2) => ({
+    retrospective: {
+      status: "unavailable",
+      unavailable_reasons: reasons2,
+      heads: [],
+      calibrations: [],
+      results: []
+    },
+    prs: input.prs.map(bare),
+    eligibility: { retrospective: false, reasons: ["no_model_provenance"] }
+  });
+  if (scoring.status !== "ok") return unavailable3([...scoring.reasons]);
+  const gap = provenanceGap(scoring, input);
+  if (gap) return unavailable3([gap]);
+  const { head: head2 } = scoring;
+  const predictions = /* @__PURE__ */ new Map();
+  for (const scored of scoring.prs) {
+    if (predictions.has(keyOf(scored)))
+      throw new TypeError("Retrospective results: PR scored twice");
+    predictions.set(keyOf(scored), scored.predictions);
+  }
+  if (predictions.size !== input.prs.length || input.prs.some((pr2) => !predictions.has(keyOf(pr2))))
+    throw new TypeError(
+      "Retrospective results: predictions do not match the cohort"
+    );
+  const prs = input.prs.map(
+    (pr2) => ({
+      ...bare(pr2),
+      targets: [
+        deriveRetrospectiveTarget(
+          pr2,
+          head2.target,
+          head2.horizon_days,
+          input.labels
+        )
+      ],
+      predictions: predictions.get(keyOf(pr2)).map((p) => ({ ...p }))
+    })
+  );
+  const results = scoring.calibrations.filter((c) => c.status === "available").flatMap(
+    (c) => RETROSPECTIVE_SEGMENTS.map(
+      (segment) => buildResult(
+        prs,
+        {
+          target: head2.target,
+          horizon_days: head2.horizon_days,
+          calibration_ref: c.calibration_ref,
+          segment
+        },
+        policy2
+      )
+    )
+  );
+  const shown = results.some((r) => r.status === "shown");
+  return {
+    retrospective: {
+      status: "available",
+      unavailable_reasons: [],
+      heads: [structuredClone(head2)],
+      calibrations: structuredClone(scoring.calibrations),
+      results
+    },
+    prs,
+    eligibility: {
+      retrospective: shown,
+      reasons: shown ? [] : ordered2(results.flatMap((r) => r.suppression_reasons))
+    }
+  };
+}
+var RETROSPECTIVE_REASONS = [
+  "reworked_below_floor",
+  "no_model_provenance"
+];
+function composeReportV2(v12, build) {
+  const {
+    retrospective: _retrospective,
+    model_provenance: _provenance,
+    ...core
+  } = structuredClone(v12);
+  void _retrospective;
+  void _provenance;
+  const byNumber = /* @__PURE__ */ new Map();
+  for (const row of build.prs)
+    byNumber.set(row.pr_number, byNumber.has(row.pr_number) ? void 0 : row);
+  if (build.prs.length !== v12.prs.length)
+    throw new TypeError(
+      "Retrospective results: cohort is not the report\u2019s PRs"
+    );
+  return {
+    ...core,
+    schema_version: ARBITER_REPORT_V2_SCHEMA_VERSION,
+    policy: { ...core.policy, min_local_calibration_labels: null },
+    prs: core.prs.map((pr2) => {
+      const { prediction: _prediction, ...row } = pr2;
+      void _prediction;
+      const built = byNumber.get(pr2.pr_number);
+      if (!built)
+        throw new TypeError(
+          "Retrospective results: cohort is not the report\u2019s PRs"
+        );
+      return {
+        ...row,
+        agent_at_merge: built.agent_at_merge,
+        targets: built.targets,
+        predictions: built.predictions
+      };
+    }),
+    eligibility: {
+      ...core.eligibility,
+      retrospective: build.eligibility.retrospective,
+      reasons: ordered2([
+        ...core.eligibility.reasons.filter(
+          (reason) => !RETROSPECTIVE_REASONS.includes(reason)
+        ),
+        ...build.eligibility.reasons
+      ])
+    },
+    retrospective: build.retrospective
+  };
+}
 
 // src/report/aggregate.ts
 var OUTCOMES = ["survived", "followup", "substantially_rewritten", "reverted"];
@@ -17860,6 +18371,14 @@ function emitReport(draft, policy2 = DEFAULT_REPORT_POLICY) {
   const report = applyReportSuppression(draft, policy2);
   const validation = validateArbiterReportV1(report);
   if (!validation.ok) throw new Error(`Invalid arbiter_report/v1: ${validation.errors.map((error) => `${error.path}: ${error.message}`).join("; ")}`);
+  return `${JSON.stringify(JSON.parse(canonicalJson(report)), null, 2)}
+`;
+}
+function emitReportV2(draft, retrospective, policy2 = DEFAULT_REPORT_POLICY) {
+  const v12 = applyReportSuppression(draft, policy2);
+  const report = composeReportV2({ ...v12, data_origin: retrospective.dataOrigin === "fixture" ? "fixture" : v12.data_origin }, retrospective.build);
+  const validation = validateArbiterReportV2(report);
+  if (!validation.ok) throw new Error(`Invalid arbiter_report/v2: ${validation.errors.map((error) => `${error.path}: ${error.message}`).join("; ")}`);
   return `${JSON.stringify(JSON.parse(canonicalJson(report)), null, 2)}
 `;
 }
@@ -18220,8 +18739,8 @@ import { tmpdir as tmpdir2 } from "node:os";
 import { join as join13 } from "node:path";
 import { spawnSync as spawnSync3 } from "node:child_process";
 var TEXT_DESCRIPTOR_FIELDS = 3;
-var DAY_MS3 = 864e5;
-var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS3) * DAY_MS3 + DAY_MS3);
+var DAY_MS4 = 864e5;
+var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS4) * DAY_MS4 + DAY_MS4);
 function unavailableMergeEvidence(prs) {
   return {
     rows: prs.map((pr2) => ({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) })),
@@ -18355,7 +18874,526 @@ ${body}` : void 0;
   }
 }
 
+// src/orchestrate/corrective-labels.ts
+function collectCorrectiveLabels(input) {
+  const { target: target2, runGit: runGit3, graphql } = input;
+  const repo = `${target2.owner}/${target2.repo}`;
+  const {
+    schema_version: _schema,
+    definition_version: _definition,
+    ...envelope
+  } = correctiveEnvelope(input.branchName, input.to, input.to);
+  void _schema;
+  void _definition;
+  const records = enumerateCorpusRepo(
+    {
+      repo,
+      branch: target2.integrationBranch,
+      defaultBranchNames: [input.branchName],
+      from: input.from,
+      until: corpusUntil(input.to)
+    },
+    { runGit: runGit3, graphql }
+  ).records;
+  const wanted = new Set(
+    input.prs.map((pr2) => `${pr2.pr_number}:${pr2.merge_sha}`)
+  );
+  const keyOf2 = (record) => `${record.pr_number}:${record.merge_sha}`;
+  const originals = records.filter((record) => wanted.has(keyOf2(record)));
+  const laterPrs = records.filter((record) => !wanted.has(keyOf2(record)));
+  const crossReferences = prefetchCrossReferences(
+    repo,
+    originals.map((record) => record.pr_number),
+    graphql
+  );
+  const issues = prefetchIssueMeta(
+    repo,
+    records.flatMap((record) => record.closing_issues),
+    graphql
+  );
+  const result2 = correctiveCorpusRepo(
+    {
+      repo,
+      branch: target2.integrationBranch,
+      originals,
+      laterPrs,
+      from: input.from,
+      asOf: input.to,
+      crossReferences,
+      issues,
+      szz: input.szz,
+      s2Rows: []
+    },
+    // The scan's pinned clock, so a re-scan gives the same envelope.
+    {
+      runGit: runGit3,
+      now: () => input.to,
+      ...input.onDiagnostic ? { onDiagnostic: input.onDiagnostic } : {}
+    }
+  );
+  const covered = new Map(
+    originals.map((record) => [keyOf2(record), record.pr_url])
+  );
+  const failed = new Set(result2.failedPairs);
+  const unmeasured = new Set(
+    result2.candidates.filter((candidate) => failed.has(candidate.candidate_id)).map((candidate) => candidate.original.pr_url)
+  );
+  for (const [key, url] of covered)
+    if (unmeasured.has(url)) covered.delete(key);
+  if (result2.szz.failed > 0) covered.clear();
+  return { repairPairs: result2.repairPairs, covered, envelope };
+}
+
+// src/retrospective/scorer.ts
+import { createHash as createHash13 } from "node:crypto";
+var HEAD_ARTIFACT_SCHEMA = "hokusai-head-artifact/fixture-1";
+var SPLIT_MANIFEST_SCHEMA = "hokusai-split-manifest/fixture-1";
+var [CONTRACT_ID, CONTRACT_VERSION] = REWORK_RISK_FEATURE_MANIFEST_VERSION.split("/");
+var SCORER_FEATURE_CONTRACT = Object.freeze({
+  id: CONTRACT_ID,
+  version: CONTRACT_VERSION
+});
+var SCORER_PREPROCESSING = Object.freeze({
+  id: "numeric-impute",
+  version: "1.0.0"
+});
+var SUPPORTED_KINDS = ["integer", "number", "boolean"];
+var PORTABLE_CALIBRATION_REF = "portable";
+var REPO_CALIBRATION_REF = "repo";
+var HEAD_REF = "head-1";
+var DEPENDENCY_BOT_COLUMN = "segment.author.dependency_bot";
+var SCORER_LOAD_CHECKS = {
+  artifact_missing: "no_artifact",
+  digest_mismatch: "artifact_unverified",
+  artifact_malformed: "artifact_unverified",
+  runtime_unsupported: "artifact_unverified",
+  feature_contract_mismatch: "artifact_unverified",
+  preprocessing_mismatch: "artifact_unverified",
+  score_direction_mismatch: "artifact_unverified",
+  model_invalid: "artifact_unverified",
+  target_mismatch: "target_not_supported",
+  horizon_mismatch: "target_not_supported",
+  training_provenance_invalid: "provenance_invalid",
+  threshold_provenance_invalid: "provenance_invalid",
+  split_manifest_missing: "provenance_invalid",
+  split_manifest_digest_mismatch: "provenance_invalid",
+  split_manifest_malformed: "provenance_invalid",
+  split_manifest_inconsistent: "provenance_invalid",
+  repo_identity_missing: "provenance_invalid",
+  split_unsupported: "provenance_invalid"
+};
+var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var hasExactly = (value, keys) => isObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+var FIXTURE_LINEAR_RUNTIME = Object.freeze({
+  artifact_format: "fixture-linear",
+  data_origins: ["fixture"],
+  compile(model, width) {
+    if (!hasExactly(model, ["intercept", "weights"])) return null;
+    const { intercept, weights } = model;
+    if (typeof intercept !== "number" || !Number.isFinite(intercept))
+      return null;
+    if (!Array.isArray(weights) || weights.length !== width) return null;
+    const w = [];
+    for (const weight of weights) {
+      if (typeof weight !== "number" || !Number.isFinite(weight)) return null;
+      w.push(weight);
+    }
+    return (vector) => {
+      let z = intercept;
+      for (let i = 0; i < w.length; i++) z += w[i] * vector[i];
+      return 1 / (1 + Math.exp(-z));
+    };
+  }
+});
+var ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+var SEMVER = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
+var SHA2562 = /^[0-9a-f]{64}$/;
+var TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+var SPLITS = ["leave_repo_out", "time_split"];
+var MAX_INPUTS = 64;
+var matches = (pattern, value) => typeof value === "string" && pattern.test(value);
+var isTimestamp = (value) => matches(TIMESTAMP, value) && Number.isFinite(Date.parse(value));
+var sha2564 = (bytes) => createHash13("sha256").update(bytes).digest("hex");
+var later = (a, b) => Date.parse(a) >= Date.parse(b) ? a : b;
+function parseJson(bytes) {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    return void 0;
+  }
+}
+var versioned = (value) => hasExactly(value, ["id", "version"]) && typeof value.id === "string" && typeof value.version === "string" ? { id: value.id, version: value.version } : null;
+function parseEnvelope(value) {
+  if (!hasExactly(value, [
+    "artifact_schema",
+    "data_origin",
+    "head_id",
+    "head_version",
+    "artifact_format",
+    "feature_contract",
+    "inputs",
+    "preprocessing",
+    "target",
+    "horizon_days",
+    "score_direction",
+    "cohort",
+    "training",
+    "calibration",
+    "trained_at",
+    "model"
+  ]))
+    return null;
+  const featureContract = versioned(value.feature_contract);
+  const preprocessing = versioned(value.preprocessing);
+  const cohort = value.cohort;
+  if (value.artifact_schema !== HEAD_ARTIFACT_SCHEMA || value.data_origin !== "fixture" && value.data_origin !== "scan" || !matches(ID, value.head_id) || !matches(SEMVER, value.head_version) || !matches(ID, value.artifact_format) || !featureContract || !preprocessing || typeof value.target !== "string" || typeof value.horizon_days !== "number" || typeof value.score_direction !== "string" || !hasExactly(cohort, ["dependency_bots"]) || cohort.dependency_bots !== "excluded" && cohort.dependency_bots !== "included" || !Array.isArray(value.inputs) || value.inputs.length === 0 || value.inputs.length > MAX_INPUTS)
+    return null;
+  const inputs = [];
+  for (const input of value.inputs) {
+    if (!hasExactly(input, ["name", "kind", "impute"]) || typeof input.name !== "string" || typeof input.kind !== "string" || !(input.impute === null || typeof input.impute === "number" && Number.isFinite(input.impute)))
+      return null;
+    inputs.push({ name: input.name, kind: input.kind, impute: input.impute });
+  }
+  return {
+    data_origin: value.data_origin,
+    head_id: value.head_id,
+    head_version: value.head_version,
+    artifact_format: value.artifact_format,
+    feature_contract: featureContract,
+    inputs,
+    preprocessing,
+    target: value.target,
+    horizon_days: value.horizon_days,
+    score_direction: value.score_direction,
+    dependency_bots: cohort.dependency_bots,
+    training: value.training,
+    calibration: value.calibration,
+    trained_at: value.trained_at,
+    model: value.model
+  };
+}
+var DAY_MS5 = 864e5;
+var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS5 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
+function parseTraining(value, trainedAt, horizonDays) {
+  if (!hasExactly(value, [
+    "corpus_id",
+    "dataset_version",
+    "repo_count",
+    "supported_splits",
+    "split_manifest_sha256",
+    "rows_merged_before",
+    "labels_observed_by"
+  ]) || !matches(ID, value.corpus_id) || !matches(SEMVER, value.dataset_version) || typeof value.repo_count !== "number" || !Number.isInteger(value.repo_count) || value.repo_count < 1 || !Array.isArray(value.supported_splits) || !value.supported_splits.every(
+    (split) => SPLITS.includes(split)
+  ) || !matches(SHA2562, value.split_manifest_sha256) || !isTimestamp(value.rows_merged_before) || !isTimestamp(value.labels_observed_by) || !isTimestamp(trainedAt) || !cutoffsMature(
+    value.rows_merged_before,
+    value.labels_observed_by,
+    trainedAt,
+    horizonDays
+  ))
+    return null;
+  return {
+    corpus_id: value.corpus_id,
+    dataset_version: value.dataset_version,
+    repo_count: value.repo_count,
+    supported_splits: value.supported_splits,
+    split_manifest_sha256: value.split_manifest_sha256,
+    rows_merged_before: value.rows_merged_before,
+    labels_observed_by: value.labels_observed_by,
+    trained_at: trainedAt
+  };
+}
+function parseCalibration(value, training, horizonDays) {
+  if (!hasExactly(value, ["kind", "version", "threshold", "fit"]) || value.kind !== "portable" || !matches(SEMVER, value.version))
+    return null;
+  const { threshold, fit } = value;
+  if (!hasExactly(threshold, ["value", "comparison"]) || threshold.comparison !== "gte" || typeof threshold.value !== "number" || !(threshold.value >= 0 && threshold.value <= 1))
+    return null;
+  if (!hasExactly(fit, [
+    "split_manifest_sha256",
+    "rows_merged_before",
+    "labels_observed_by"
+  ]) || fit.split_manifest_sha256 !== training.split_manifest_sha256 || !isTimestamp(fit.rows_merged_before) || !isTimestamp(fit.labels_observed_by) || !cutoffsMature(
+    fit.rows_merged_before,
+    fit.labels_observed_by,
+    training.trained_at,
+    horizonDays
+  ))
+    return null;
+  return {
+    version: value.version,
+    threshold: threshold.value,
+    rows_merged_before: fit.rows_merged_before,
+    labels_observed_by: fit.labels_observed_by
+  };
+}
+var SPLIT_SETS = ["training", "tuning", "calibration"];
+function readSplitManifest(bytes, training) {
+  const value = parseJson(bytes);
+  if (!hasExactly(value, [
+    "split_manifest_schema",
+    "corpus_id",
+    "dataset_version",
+    "repo_hash_salt",
+    "repos",
+    "rows_merged_before",
+    "labels_observed_by"
+  ]) || value.split_manifest_schema !== SPLIT_MANIFEST_SCHEMA || typeof value.repo_hash_salt !== "string" || value.repo_hash_salt.length === 0 || !hasExactly(value.repos, SPLIT_SETS) || !isTimestamp(value.rows_merged_before) || !isTimestamp(value.labels_observed_by))
+    return "split_manifest_malformed";
+  const members = /* @__PURE__ */ new Set();
+  for (const set of SPLIT_SETS) {
+    const hashes = value.repos[set];
+    if (!Array.isArray(hashes)) return "split_manifest_malformed";
+    for (const hash of hashes) {
+      if (!matches(SHA2562, hash)) return "split_manifest_malformed";
+      members.add(hash);
+    }
+  }
+  if (value.corpus_id !== training.corpus_id || value.dataset_version !== training.dataset_version || members.size !== training.repo_count || Date.parse(value.rows_merged_before) !== Date.parse(training.rows_merged_before) || Date.parse(value.labels_observed_by) !== Date.parse(training.labels_observed_by))
+    return "split_manifest_inconsistent";
+  return { salt: value.repo_hash_salt, members };
+}
+var MANIFEST_ENTRIES = new Map(
+  REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, entry2])
+);
+function inputsMatchContract(env) {
+  if (env.feature_contract.id !== SCORER_FEATURE_CONTRACT.id || env.feature_contract.version !== SCORER_FEATURE_CONTRACT.version)
+    return false;
+  const names = new Set(env.inputs.map((input) => input.name));
+  return names.size === env.inputs.length && env.inputs.every((input) => {
+    const entry2 = MANIFEST_ENTRIES.get(input.name);
+    return entry2 !== void 0 && !entry2.segment && entry2.kind === input.kind;
+  });
+}
+var unavailable2 = (checks) => {
+  const failed = [...new Set(checks)];
+  return {
+    status: "unavailable",
+    reasons: [...new Set(failed.map((check) => SCORER_LOAD_CHECKS[check]))],
+    failed_checks: failed
+  };
+};
+function deepFreeze(value) {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
+}
+function loadRetrospectiveScorer(input) {
+  if (input.artifact === null) return unavailable2(["artifact_missing"]);
+  if (!matches(SHA2562, input.expected.artifact_sha256) || sha2564(input.artifact) !== input.expected.artifact_sha256)
+    return unavailable2(["digest_mismatch"]);
+  const env = parseEnvelope(parseJson(input.artifact));
+  if (!env) return unavailable2(["artifact_malformed"]);
+  const failed = [];
+  const runtime = (input.runtimes ?? [FIXTURE_LINEAR_RUNTIME]).find(
+    (candidate) => candidate.artifact_format === env.artifact_format
+  );
+  if (!runtime || !runtime.data_origins.includes(env.data_origin))
+    failed.push("runtime_unsupported");
+  if (!inputsMatchContract(env)) failed.push("feature_contract_mismatch");
+  if (env.preprocessing.id !== SCORER_PREPROCESSING.id || env.preprocessing.version !== SCORER_PREPROCESSING.version || env.inputs.some(
+    (item) => !SUPPORTED_KINDS.includes(item.kind)
+  ))
+    failed.push("preprocessing_mismatch");
+  if (env.score_direction !== "higher_is_riskier")
+    failed.push("score_direction_mismatch");
+  const scoreVector = runtime?.compile(env.model, env.inputs.length) ?? null;
+  if (runtime && !scoreVector) failed.push("model_invalid");
+  if (env.target !== input.expected.target || !RETROSPECTIVE_TARGETS.includes(env.target))
+    failed.push("target_mismatch");
+  if (env.horizon_days !== input.expected.horizon_days || ![14, 30, 60].includes(env.horizon_days))
+    failed.push("horizon_mismatch");
+  const training = parseTraining(
+    env.training,
+    env.trained_at,
+    env.horizon_days
+  );
+  if (!training) failed.push("training_provenance_invalid");
+  const calibration2 = training ? parseCalibration(env.calibration, training, env.horizon_days) : null;
+  if (training && !calibration2) failed.push("threshold_provenance_invalid");
+  let split = null;
+  const repoId = input.repo?.database_id;
+  if (!isRepoDatabaseId(repoId)) failed.push("repo_identity_missing");
+  if (input.splitManifest === null) failed.push("split_manifest_missing");
+  else if (training) {
+    if (sha2564(input.splitManifest) !== training.split_manifest_sha256)
+      failed.push("split_manifest_digest_mismatch");
+    else {
+      const manifest = readSplitManifest(input.splitManifest, training);
+      if (typeof manifest === "string") failed.push(manifest);
+      else if (isRepoDatabaseId(repoId)) {
+        const member = manifest.members.has(hashRepoId(manifest.salt, repoId));
+        split = member ? "time_split" : "leave_repo_out";
+        if (!training.supported_splits.includes(split))
+          failed.push("split_unsupported");
+      }
+    }
+  }
+  if (failed.length || !runtime || !scoreVector || !training || !calibration2 || !split)
+    return unavailable2(failed);
+  const head2 = deepFreeze({
+    head_ref: HEAD_REF,
+    head_id: env.head_id,
+    head_version: env.head_version,
+    artifact_sha256: input.expected.artifact_sha256,
+    artifact_format: env.artifact_format,
+    feature_contract: { ...env.feature_contract },
+    target: env.target,
+    horizon_days: env.horizon_days,
+    score_direction: "higher_is_riskier",
+    training: {
+      corpus_id: training.corpus_id,
+      dataset_version: training.dataset_version,
+      repo_count: training.repo_count,
+      repo_membership: split === "time_split" ? "included" : "excluded",
+      split,
+      split_manifest_sha256: training.split_manifest_sha256,
+      // The cutoffs cover everything the head saw: its training rows and the rows its threshold was fitted on.
+      rows_merged_before: later(
+        training.rows_merged_before,
+        calibration2.rows_merged_before
+      ),
+      labels_observed_by: later(
+        training.labels_observed_by,
+        calibration2.labels_observed_by
+      )
+    },
+    trained_at: training.trained_at
+  });
+  const threshold = Object.freeze({
+    value: calibration2.threshold,
+    comparison: "gte"
+  });
+  const calibrations = deepFreeze([
+    {
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      head_ref: HEAD_REF,
+      kind: "portable",
+      version: calibration2.version,
+      status: "available",
+      unavailable_reasons: [],
+      threshold,
+      fit: null
+    },
+    // N is undefined until HOK-2824, so the repo-calibrated variant is never produced here.
+    {
+      calibration_ref: REPO_CALIBRATION_REF,
+      head_ref: HEAD_REF,
+      kind: "repo_calibrated",
+      version: null,
+      status: "unavailable",
+      unavailable_reasons: ["local_calibration_undefined"],
+      threshold: null,
+      fit: null
+    }
+  ]);
+  const inputs = env.inputs;
+  const excludeBots = env.dependency_bots === "excluded";
+  const none = (status, reason) => ({
+    calibration_ref: PORTABLE_CALIBRATION_REF,
+    status,
+    reason,
+    score: null,
+    flagged: null
+  });
+  function predict(pr2, row) {
+    if (!isTimestamp(pr2.merged_at))
+      return none("not_scored", "unsupported_input");
+    if (split === "time_split" && mergedAtOrBeforeCutoff(pr2.merged_at, head2.training.labels_observed_by))
+      return none("excluded", "merged_before_split");
+    if (!row) return none("not_scored", "missing_merge_time_inputs");
+    if (excludeBots) {
+      const bot = row.values[DEPENDENCY_BOT_COLUMN] ?? null;
+      if (bot === true) return none("excluded", "dependency_bot");
+      if (bot === null) return none("not_scored", "missing_merge_time_inputs");
+      if (bot !== false) return none("not_scored", "unsupported_input");
+    }
+    const vector = [];
+    let missing = false;
+    for (const item of inputs) {
+      const value = row.values[item.name] ?? null;
+      if (value === null) {
+        if (item.impute === null) missing = true;
+        vector.push(item.impute ?? 0);
+      } else if (item.kind === "boolean") {
+        if (typeof value !== "boolean")
+          return none("not_scored", "unsupported_input");
+        vector.push(value ? 1 : 0);
+      } else {
+        if (typeof value !== "number" || !Number.isFinite(value) || item.kind === "integer" && !Number.isInteger(value))
+          return none("not_scored", "unsupported_input");
+        vector.push(value);
+      }
+    }
+    if (missing) return none("not_scored", "missing_merge_time_inputs");
+    const score = Math.round(scoreVector(vector) * 1e12) / 1e12;
+    if (!(score >= 0 && score <= 1))
+      return none("not_scored", "unsupported_input");
+    return {
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      status: "scored",
+      reason: null,
+      score,
+      flagged: isFlaggedAtThreshold(score, threshold)
+    };
+  }
+  const key = (pr2) => `${pr2.pr_number}:${pr2.merge_sha}`;
+  return Object.freeze({
+    status: "ok",
+    data_origin: env.data_origin,
+    head: head2,
+    calibrations,
+    score(prs, evidence3) {
+      const rows = /* @__PURE__ */ new Map();
+      for (const row of evidence3)
+        rows.set(key(row), rows.has(key(row)) ? void 0 : row);
+      const seen = /* @__PURE__ */ new Set();
+      return {
+        status: "ok",
+        data_origin: env.data_origin,
+        head: head2,
+        calibrations: [...calibrations],
+        prs: prs.map((pr2) => {
+          if (seen.has(key(pr2)))
+            throw new TypeError("Retrospective scoring: duplicate PR");
+          seen.add(key(pr2));
+          return {
+            pr_number: pr2.pr_number,
+            merge_sha: pr2.merge_sha,
+            predictions: [predict(pr2, rows.get(key(pr2)))]
+          };
+        })
+      };
+    }
+  });
+}
+
 // src/orchestrate/scan-report.ts
+var RetrospectiveUnavailableError = class extends Error {
+  constructor(reasons2, failedChecks) {
+    super(`The pinned retrospective artifact cannot be used: ${failedChecks.join(", ")}`);
+    this.reasons = reasons2;
+    this.failedChecks = failedChecks;
+    this.name = "RetrospectiveUnavailableError";
+  }
+  reasons;
+  failedChecks;
+};
+function retrospectiveStateConfig(head2) {
+  return {
+    results: "retrospective-results/1",
+    artifact_sha256: head2.artifact_sha256,
+    feature_contract: `${head2.feature_contract.id}/${head2.feature_contract.version}`,
+    target: head2.target,
+    horizon_days: head2.horizon_days,
+    split: head2.training.split,
+    split_manifest_sha256: head2.training.split_manifest_sha256,
+    dataset_version: head2.training.dataset_version,
+    corrective_labeller: CORRECTIVE_LABELLER_VERSION
+  };
+}
 var ScanStageFailureError = class extends Error {
   constructor() {
     super("STAGE_FAILURE_THRESHOLD");
@@ -18370,6 +19408,20 @@ async function runReportScan(target2, deps, options) {
   if (requested > maxLookback) deps.onDiagnostic?.(`warn: lookback clamped to ${maxLookback} days`);
   const maxPrs = options.maxPrs ?? 500;
   const from = new Date(now.getTime() - lookbackDays * 864e5);
+  let scorer = null;
+  const pin = options.retrospective?.pin ?? null;
+  if (pin) {
+    const repository = await deps.github.getRepo();
+    const loaded = loadRetrospectiveScorer({
+      artifact: pin.artifact,
+      splitManifest: pin.splitManifest,
+      expected: { artifact_sha256: pin.artifact_sha256, target: pin.target, horizon_days: pin.horizon_days },
+      repo: { database_id: repository.databaseId ?? null }
+    });
+    if (loaded.status !== "ok") throw new RetrospectiveUnavailableError(loaded.reasons, loaded.failed_checks);
+    if (!(options.horizons ?? [14, 30, 60]).includes(loaded.head.horizon_days)) throw new RetrospectiveUnavailableError(["target_not_supported"], ["horizon_mismatch"]);
+    scorer = loaded;
+  }
   let evidenceTarget = target2;
   const bySha = /* @__PURE__ */ new Map();
   const byPr = /* @__PURE__ */ new Map();
@@ -18395,7 +19447,7 @@ async function runReportScan(target2, deps, options) {
     if (merge.prNumber !== null && byPr.has(merge.prNumber) && byPr.get(merge.prNumber) !== merge.mergeSha) return { ...merge, prNumber: null };
     return merge;
   };
-  const stateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target2.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? "off", features: ["candidate_features/v1", "historical-evidence/v1"] } };
+  const stateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target2.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? "off", features: ["candidate_features/v1", "historical-evidence/v1"], ...scorer ? { retrospective: retrospectiveStateConfig(scorer.head) } : {} } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha2) => isAncestor(deps.runGit, sha2, target2.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.("info: incremental cache invalidated; performing a full rescan");
   const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
@@ -18537,14 +19589,57 @@ ${pr2.body ?? ""}` }
   }
   if (attemptedPrs > 0 && failedPrs / attemptedPrs > 0.1) throw new ScanStageFailureError();
   const rows = [...reportRows.values()];
+  let evidence3 = unavailableMergeEvidence([]);
   if (rows.length || options.onMergeEvidence) {
     try {
       const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
-      const evidence3 = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs }) : unavailableMergeEvidence(prs);
+      evidence3 = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...deps.evidenceCapture ?? {} }) : unavailableMergeEvidence(prs);
       options.onMergeEvidence?.(evidence3);
     } catch {
       throw new Error("Unable to reconstruct historical evidence");
     }
+  }
+  if (options.retrospective) {
+    const cohort = [...reportRows.entries()].map(([merge_sha, row]) => ({ pr_number: row.pr_number, merge_sha, merged_at: row.merged_at }));
+    let scoring = { status: "unavailable", reasons: ["no_artifact"], failed_checks: ["artifact_missing"] };
+    let labels = { s2Labels: [], repairPairs: [], envelope: { labeller_version: CORRECTIVE_LABELLER_VERSION, integration_branch: target2.integrationBranch, as_of: now.toISOString(), computed_at: now.toISOString() } };
+    if (scorer) {
+      const head2 = scorer.head;
+      if (deps.github.graphql && cohort.length) {
+        try {
+          const detected = collectCorrectiveLabels({
+            target: evidenceTarget,
+            branchName: target2.integrationBranch,
+            runGit: deps.runGit,
+            graphql: deps.github.graphql,
+            from,
+            to: now,
+            prs: cohort,
+            szz: admittedProxiesFor(head2.target).includes("szz")
+          });
+          const s2Labels = [...reportRows.entries()].flatMap(([merge_sha, row]) => {
+            const prUrl = detected.covered.get(`${row.pr_number}:${merge_sha}`);
+            const label3 = row.labels.find((item) => item.horizon_days === head2.horizon_days);
+            return prUrl && label3 ? [{ pr_number: row.pr_number, merge_sha, pr_url: prUrl, computed_at: null, label: label3 }] : [];
+          });
+          labels = { s2Labels, repairPairs: detected.repairPairs, envelope: detected.envelope };
+        } catch {
+          throw new Error("Unable to derive corrective-rework labels");
+        }
+      }
+      scoring = scorer.score(cohort, evidence3.rows);
+    }
+    const build = buildRetrospective({
+      scoring,
+      prs: cohort,
+      evidence: evidence3.rows,
+      labels,
+      policy: options.policy ?? DEFAULT_REPORT_POLICY,
+      // A fixture artifact marks the whole report as fixture data.
+      dataOrigin: scoring.status === "ok" ? scoring.data_origin : "scan",
+      horizons
+    });
+    options.retrospective.onResult({ build, dataOrigin: scoring.status === "ok" ? scoring.data_origin : "scan" });
   }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
@@ -18642,6 +19737,12 @@ report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          [--integration-mode promotion|direct]
          [--lookback-days <n>] [--max-prs <n>] [--horizons 14,30,60]
          [--state-dir <path>] [--contribute [--dry-run]] [--wait-on-rate-limit]
+         [--report-v2 [--retrospective-artifact <path> --retrospective-split-manifest <path>
+                       --retrospective-artifact-sha256 <hex> --retrospective-target <cr-x.y.z>
+                       --retrospective-horizon 14|30|60]]
+         (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
+          The --retrospective-* options pin a head artifact and must be given together.
+          See docs/arbiter/retrospective-scan.md)
 
 shadow-score     --data-dir <path> --integration-branch <name> [--repo <path>]
                  [--github-repo <owner/name>] [--threshold 0.5]
@@ -18708,6 +19809,12 @@ var OPTION_SPEC = {
   "state-dir": { type: "string" },
   "no-state": { type: "boolean" },
   "wait-on-rate-limit": { type: "boolean" },
+  "report-v2": { type: "boolean" },
+  "retrospective-artifact": { type: "string" },
+  "retrospective-split-manifest": { type: "string" },
+  "retrospective-artifact-sha256": { type: "string" },
+  "retrospective-target": { type: "string" },
+  "retrospective-horizon": { type: "string" },
   "attribution-config": { type: "string" },
   "contribute": { type: "boolean" },
   "dry-run": { type: "boolean" },
@@ -18837,6 +19944,25 @@ function runScanCli(argv, io) {
     return { exitCode: EXIT_INTERNAL, rowCount: 0, outputPath: null, summaryLines: [] };
   }
 }
+var RETROSPECTIVE_PIN_OPTIONS = ["retrospective-artifact", "retrospective-split-manifest", "retrospective-artifact-sha256", "retrospective-target", "retrospective-horizon"];
+function parseRetrospectivePin(values, reportV2) {
+  const given = RETROSPECTIVE_PIN_OPTIONS.filter((name) => values[name] !== void 0);
+  if (!given.length) return null;
+  if (!reportV2) throw new ScanInputError("the --retrospective-* options require --report-v2");
+  if (given.length !== RETROSPECTIVE_PIN_OPTIONS.length) throw new ScanInputError(`pinning an artifact needs all of: ${RETROSPECTIVE_PIN_OPTIONS.map((name) => `--${name}`).join(", ")}`);
+  const sha2 = values["retrospective-artifact-sha256"];
+  if (!/^[0-9a-f]{64}$/.test(sha2)) throw new ScanInputError("--retrospective-artifact-sha256 must be 64 lowercase hex characters");
+  const horizon3 = Number(values["retrospective-horizon"]);
+  if (![14, 30, 60].includes(horizon3)) throw new ScanInputError("--retrospective-horizon must be 14, 30 or 60");
+  const read = (name) => {
+    try {
+      return new Uint8Array(readFileSync11(resolve7(values[name])));
+    } catch {
+      throw new ScanInputError(`--${name} must point to a readable file`);
+    }
+  };
+  return { artifact: read("retrospective-artifact"), splitManifest: read("retrospective-split-manifest"), artifact_sha256: sha2, target: values["retrospective-target"], horizon_days: horizon3 };
+}
 async function runScanCliAsync(argv, io) {
   if (argv[0] !== "report") return runScanCli(argv, io);
   return runReportCli(argv.slice(1), io);
@@ -18940,6 +20066,10 @@ async function runReportCli(argv, io) {
       throw error;
     }
     const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join15(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
+    const reportV2 = values["report-v2"] === true;
+    const pin = parseRetrospectivePin(values, reportV2);
+    if (reportV2 && values.contribute === true) throw new ScanInputError("--contribute sends arbiter_report/v1 and cannot be combined with --report-v2");
+    let retrospective;
     let saveState;
     const draft = await runReportScan({ ...resolvedGithub, repoDir, integrationBranch, integrationMode }, {
       runGit: reportDeps.deps.runGit,
@@ -18950,8 +20080,10 @@ async function runReportCli(argv, io) {
 `)
     }, { lookbackDays: lookback, maxLookbackDays: maxLookback, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => {
       saveState = save;
-    }, ...stateDir ? { stateDir } : {} });
-    const output = emitReport(draft);
+    }, ...stateDir ? { stateDir } : {}, ...reportV2 ? { retrospective: { pin, onResult: (result2) => {
+      retrospective = result2;
+    } } } : {} });
+    const output = reportV2 && retrospective ? emitReportV2(draft, retrospective) : emitReport(draft);
     const outSpec = values.out ?? "-";
     const outputPath = outSpec === "-" ? null : resolve7(outSpec);
     if (values.contribute === true) {
@@ -18986,7 +20118,7 @@ async function runReportCli(argv, io) {
     context.summaryLines.push(`report ${resolvedGithub.owner}/${resolvedGithub.repo}`, `PRs ${draft.prs.length}`, `lookback ${draft.scan.lookback_days} days`);
     return { exitCode: EXIT_OK, rowCount: draft.prs.length, outputPath, summaryLines: context.summaryLines };
   } catch (error) {
-    if (error instanceof ScanInputError || error instanceof IntegrationBranchError) {
+    if (error instanceof ScanInputError || error instanceof IntegrationBranchError || error instanceof RetrospectiveUnavailableError) {
       diag.error(error.message);
       return { exitCode: EXIT_INVALID_INPUT, rowCount: 0, outputPath: null, summaryLines: [] };
     }

@@ -500,6 +500,19 @@ export function deriveRetrospectiveCounts(
 
 // ---------------------------------------------------------------- invariants
 
+/** JSON with object keys sorted at every level; array order is kept. */
+function sortedJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${sortedJson(object[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 const VALUE_TOLERANCE = 1e-9;
 /** Timestamps compare as instants: '…00Z' and '…00.000Z' are the same time. */
 const at = (iso: string): number => Date.parse(iso);
@@ -688,8 +701,8 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
       add('model_table_ineligible_but_shown', path);
 
     const d = deriveRetrospectiveCounts(report.prs, r);
-    const same = (a: unknown, b: unknown) =>
-      JSON.stringify(a) === JSON.stringify(b);
+    // Key order is not part of a JSON value: a report re-read from sorted-key JSON must still match.
+    const same = (a: unknown, b: unknown) => sortedJson(a) === sortedJson(b);
     if (
       !same(d.counts, r.counts) ||
       !same(d.excluded, r.excluded) ||

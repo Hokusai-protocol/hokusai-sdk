@@ -16,8 +16,8 @@ artifacts and made-up outcomes. No scanner calls it, emission stays
 `deriveRetrospectiveTarget` produces one `targets[]` entry per PR, for the
 head's target and horizon. It adds no definition of rework:
 
-- The outcome comes from `deriveCorrectiveRows`, the existing corrective-rework
-  deriver, with `definition_version` set to the head's target. The proxies
+- The outcome comes from `deriveCorrectiveRowsFromBases`, the existing
+  corrective-rework deriver, with `definition_version` set to the head's target. The proxies
   that count are the ones `CORRECTIVE_REWORK_DEFINITIONS` lists for it.
 - The S2 link is the deriver's own: the corrective row is derived from the
   PR's S2 survival label and its accepted repair pairs.
@@ -93,6 +93,5 @@ repo keeps its coverage and aggregates while its results are suppressed.
 ## Not here
 
 - Repo calibration is step 5 and waits on HOK-2824.
-- Wiring into `runReportScan`, the CLI and v2 emission is step 6. That
-  includes running corrective detection on a customer repo to produce the
-  repair pairs this step takes as input.
+- Wiring into `runReportScan` and the CLI is in
+  [retrospective-scan.md](retrospective-scan.md).
