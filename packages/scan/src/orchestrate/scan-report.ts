@@ -1,10 +1,10 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { projectSurvivalLabel, type ArbiterReportV1, type HorizonDays, type ReportPolicy } from '@hokusai/core';
+import { admittedProxiesFor, projectSurvivalLabel, type ArbiterReportV1, type HorizonDays, type ReportPolicy, type RetrospectiveHeadV2, type RetrospectiveUnavailableReason } from '@hokusai/core';
 import { buildReportDraft } from '../report/build.js';
 import { attributePullRequest, resolveAttributionConfig, toReportAttribution, type AttributionConfig } from '../attribution/engine.js';
-import { enumerateWindow } from './enumerate.js';
+import { enumerateWindow, type WindowMerge } from './enumerate.js';
 import type { ScanGitHubClient } from './github.js';
 import type { GitRunner, SurvivalLabellerDeps, SurvivalLabellerTarget } from '../survival-labeller.js';
 import { labelMergedPr, type MergedPrRef } from '../survival-labeller.js';
@@ -14,6 +14,13 @@ import { isAncestor } from '../shadow/discover.js';
 import { SCAN_CONTRACT } from '../contract.js';
 import { ScanUpstreamError } from '../default-deps.js';
 import { readScanState, writeScanState, type ScanStateVersions } from './state.js';
+import { collectMergeEvidence, discoverMergeAssociations, unavailableMergeEvidence, type MergeEvidenceResult } from './merge-evidence.js';
+import { collectCorrectiveLabels } from './corrective-labels.js';
+import type { CiEvidence, PrEvidence } from '../corpus/features.js';
+import { CORRECTIVE_LABELLER_VERSION } from '../corpus/corrective.js';
+import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
+import { buildRetrospective, type RetrospectiveBuild, type RetrospectiveLabelInputs } from '../retrospective/results.js';
+import { loadRetrospectiveScorer, type LoadedRetrospectiveScorer, type RetrospectiveScoring, type ScorerLoadCheck } from '../retrospective/scorer.js';
 
 export interface ScanReportDeps {
   runGit: GitRunner; github: ScanGitHubClient; labeller: SurvivalLabellerDeps; now: () => Date;
@@ -21,12 +28,66 @@ export interface ScanReportDeps {
   /** Test seam for extraction; production creates and removes a detached checkout per merge. */
   extract?: (merge: { mergeSha: string; parentSha: string; prNumber: number }, contract: { taskText: string }) => CandidateFeaturesV1;
   label?: (target: SurvivalLabellerTarget, deps: SurvivalLabellerDeps, ref: MergedPrRef, options: { horizons: HorizonDays[]; allMergedPrs: MergedPrRef[] }) => ReturnType<typeof labelMergedPr>;
+  /** Fixture seams for historical evidence; production always uses the capture readers. */
+  evidenceCapture?: { capture: (number: number) => PrEvidence | null; captureCi: (number: number, sha: string) => CiEvidence | null };
+}
+
+/** The head artifact a scan is pinned to. The artifact must match all of it, or the scan fails. */
+export interface RetrospectivePin {
+  artifact: Uint8Array;
+  /** The split manifest the artifact names by hash. */
+  splitManifest: Uint8Array;
+  artifact_sha256: string;
+  target: string;
+  horizon_days: number;
+}
+export interface RetrospectiveScanResult {
+  build: RetrospectiveBuild;
+  /** `fixture` when the artifact is synthetic: the report it goes into must say so. */
+  dataOrigin: 'scan' | 'fixture';
+}
+export interface RetrospectiveScanOptions {
+  /** Null: no artifact. The retrospective is then `unavailable: no_artifact`. */
+  pin: RetrospectivePin | null;
+  /** Receives the retrospective. The scan's return value stays the `arbiter_report/v1` draft. */
+  onResult: (result: RetrospectiveScanResult) => void;
+}
+
+/** A pinned artifact failed a load check. The scan stops: no report is produced from it. */
+export class RetrospectiveUnavailableError extends Error {
+  constructor(readonly reasons: readonly RetrospectiveUnavailableReason[], readonly failedChecks: readonly ScorerLoadCheck[]) {
+    super(`The pinned retrospective artifact cannot be used: ${failedChecks.join(', ')}`);
+    this.name = 'RetrospectiveUnavailableError';
+  }
+}
+
+/**
+ * What a cached scan depends on when an artifact is pinned. It goes into the
+ * scan-state config hash, so changing the artifact, its feature contract, its
+ * target or horizon, or its split invalidates the cache.
+ */
+export function retrospectiveStateConfig(head: RetrospectiveHeadV2) {
+  return {
+    results: 'retrospective-results/1',
+    artifact_sha256: head.artifact_sha256,
+    feature_contract: `${head.feature_contract.id}/${head.feature_contract.version}`,
+    target: head.target,
+    horizon_days: head.horizon_days,
+    split: head.training.split,
+    split_manifest_sha256: head.training.split_manifest_sha256,
+    dataset_version: head.training.dataset_version,
+    corrective_labeller: CORRECTIVE_LABELLER_VERSION,
+  };
 }
 export interface RunReportScanOptions {
   lookbackDays?: number; maxLookbackDays?: number; maxPrs?: number; horizons?: HorizonDays[];
   attributionConfig?: AttributionConfig; staticAnalysis?: 'off' | 'committed'; policy?: ReportPolicy; scannerVersion: string; stateDir?: string;
   /** Allows the CLI to checkpoint only after it has successfully emitted the report. */
   onStateSave?: (save: () => void) => void;
+  /** Internal evidence sink; never added to the report or persisted to checkpoints. */
+  onMergeEvidence?: (evidence: MergeEvidenceResult) => void;
+  /** Score the report's PRs with a pinned head artifact (HOK-2826). Absent: the scan is unchanged. */
+  retrospective?: RetrospectiveScanOptions;
 }
 export type ScanReportTarget = SurvivalLabellerTarget;
 
@@ -44,13 +105,50 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   if (requested > maxLookback) deps.onDiagnostic?.(`warn: lookback clamped to ${maxLookback} days`);
   const maxPrs = options.maxPrs ?? 500;
   const from = new Date(now.getTime() - lookbackDays * 86_400_000);
-  const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1'] } };
+  // A pinned artifact is verified before any scan work, so a bad pin fails fast.
+  let scorer: LoadedRetrospectiveScorer | null = null;
+  const pin = options.retrospective?.pin ?? null;
+  if (pin) {
+    const repository = await deps.github.getRepo();
+    const loaded = loadRetrospectiveScorer({
+      artifact: pin.artifact, splitManifest: pin.splitManifest,
+      expected: { artifact_sha256: pin.artifact_sha256, target: pin.target, horizon_days: pin.horizon_days },
+      repo: { database_id: repository.databaseId ?? null },
+    });
+    if (loaded.status !== 'ok') throw new RetrospectiveUnavailableError(loaded.reasons, loaded.failed_checks);
+    if (!(options.horizons ?? [14, 30, 60]).includes(loaded.head.horizon_days)) throw new RetrospectiveUnavailableError(['target_not_supported'], ['horizon_mismatch']);
+    scorer = loaded;
+  }
+  let evidenceTarget = target;
+  const bySha = new Map<string, number>();
+  const byPr = new Map<number, string>();
+  const ambiguous = new Set<string>();
+  if (deps.github.graphql) {
+    try {
+      const tip = deps.runGit(['rev-parse', '--verify', `${target.integrationBranch}^{commit}`]);
+      const sha = tip.stdout.trim();
+      if (tip.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(sha)) throw new Error();
+      evidenceTarget = { ...target, integrationBranch: sha };
+      for (const item of discoverMergeAssociations({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now })) {
+        if (bySha.has(item.mergeSha) && bySha.get(item.mergeSha) !== item.prNumber) ambiguous.add(item.mergeSha);
+        else bySha.set(item.mergeSha, item.prNumber);
+        byPr.set(item.prNumber, item.mergeSha);
+      }
+    } catch { throw new Error('Unable to discover historical PR landings'); }
+  }
+  const associate = (merge: WindowMerge): WindowMerge => {
+    const mapped = ambiguous.has(merge.mergeSha) ? undefined : bySha.get(merge.mergeSha);
+    if (mapped !== undefined) return { ...merge, prNumber: mapped };
+    if (merge.prNumber !== null && byPr.has(merge.prNumber) && byPr.get(merge.prNumber) !== merge.mergeSha) return { ...merge, prNumber: null };
+    return merge;
+  };
+  const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head) } : {}) } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha) => isAncestor(deps.runGit, sha, target.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.('info: incremental cache invalidated; performing a full rescan');
-  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: target.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
-  let merges = enumerated.merges;
+  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
+  let merges = enumerated.merges.map(associate);
   if (merges.length > maxPrs) { merges = merges.slice(-maxPrs); deps.onDiagnostic?.(`warn: capped report at newest ${maxPrs} PRs`); }
-  const allLocal = enumerateWindow({ runGit: deps.runGit, branch: target.integrationBranch, from: new Date(0), to: now }).merges;
+  const allLocal = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from: new Date(0), to: now }).merges.map(associate);
   const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(now.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
   merges = merges.filter((merge) => reportMergeShas.has(merge.mergeSha));
   const config = resolveAttributionConfig(options.attributionConfig);
@@ -167,13 +265,56 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     stateBySha.set(previous.merge_sha, { ...previous, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) });
   }
   if (attemptedPrs > 0 && failedPrs / attemptedPrs > 0.1) throw new ScanStageFailureError();
+  const rows = [...reportRows.values()];
+  let evidence: MergeEvidenceResult = unavailableMergeEvidence([]);
+  if (rows.length || options.onMergeEvidence) {
+    try {
+      const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
+      evidence = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...(deps.evidenceCapture ?? {}) }) : unavailableMergeEvidence(prs);
+      options.onMergeEvidence?.(evidence);
+    } catch {
+      throw new Error('Unable to reconstruct historical evidence');
+    }
+  }
+  if (options.retrospective) {
+    // Recomputed on every scan from the pinned inputs. Only the S2 label projections come from the checkpoint.
+    const cohort = [...reportRows.entries()].map(([merge_sha, row]) => ({ pr_number: row.pr_number, merge_sha, merged_at: row.merged_at }));
+    let scoring: RetrospectiveScoring = { status: 'unavailable', reasons: ['no_artifact'], failed_checks: ['artifact_missing'] };
+    let labels: RetrospectiveLabelInputs = { s2Labels: [], repairPairs: [], envelope: { labeller_version: CORRECTIVE_LABELLER_VERSION, integration_branch: target.integrationBranch, as_of: now.toISOString(), computed_at: now.toISOString() } };
+    if (scorer) {
+      const head = scorer.head;
+      // Without detection there are no outcomes: every label stays missing, never negative.
+      if (deps.github.graphql && cohort.length) {
+        try {
+          const detected = collectCorrectiveLabels({
+            target: evidenceTarget, branchName: target.integrationBranch, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs: cohort,
+            szz: admittedProxiesFor(head.target).includes('szz'),
+          });
+          const s2Labels = [...reportRows.entries()].flatMap(([merge_sha, row]) => {
+            const prUrl = detected.covered.get(`${row.pr_number}:${merge_sha}`);
+            const label = row.labels.find((item) => item.horizon_days === head.horizon_days);
+            return prUrl && label ? [{ pr_number: row.pr_number, merge_sha, pr_url: prUrl, computed_at: null, label }] : [];
+          });
+          labels = { s2Labels, repairPairs: detected.repairPairs, envelope: detected.envelope };
+        } catch {
+          throw new Error('Unable to derive corrective-rework labels');
+        }
+      }
+      scoring = scorer.score(cohort, evidence.rows);
+    }
+    const build = buildRetrospective({
+      scoring, prs: cohort, evidence: evidence.rows, labels, policy: options.policy ?? DEFAULT_REPORT_POLICY,
+      // A fixture artifact marks the whole report as fixture data.
+      dataOrigin: scoring.status === 'ok' ? scoring.data_origin : 'scan', horizons,
+    });
+    options.retrospective.onResult({ build, dataOrigin: scoring.status === 'ok' ? scoring.data_origin : 'scan' });
+  }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
     const save = () => writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]);
     if (options.onStateSave) options.onStateSave(save);
     else save();
   }
-  const rows = [...reportRows.values()];
   const dates = rows.map((pr) => pr.merged_at).sort();
   return buildReportDraft({
     owner: target.owner, repo: target.repo, integrationBranch: target.integrationBranch,

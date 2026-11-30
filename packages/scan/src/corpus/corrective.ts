@@ -612,9 +612,33 @@ function diffLines(runGit: GitRunner, from: string, to: string, side: '+' | '-',
 
 // ── Corrective rows ────────────────────────────────────────────────────────
 
+/** The S2 side of a corrective row: which label it derives from, and whether that label is present. */
+export interface CorrectiveBase {
+  prUrl: string;
+  horizon_days: ArbiterSurvivalLabelV1['horizon_days'];
+  /** S2 `canonicalHash` of the survival label. */
+  base_label_hash: string;
+  /** False when the S2 label's report_outcome is null. */
+  base_label_present: boolean;
+}
+
 /** One corrective row per S2 row, derived only from accepted repair pairs. */
 export function deriveCorrectiveRows(
   s2Rows: Iterable<ArbiterSurvivalLabelV1>,
+  pairs: readonly RepairPairV1[],
+  envelope: Omit<CorrectiveEnvelope, 'schema_version'>,
+): CorrectiveReworkLabelV1[] {
+  const bases: CorrectiveBase[] = [];
+  for (const row of s2Rows) bases.push({ prUrl: row.prUrl, horizon_days: row.horizon_days, base_label_hash: canonicalHash(row), base_label_present: row.outcome.report_outcome !== null });
+  return deriveCorrectiveRowsFromBases(bases, pairs, envelope);
+}
+
+/**
+ * The same derivation from the S2 link alone, for callers that hold a label's
+ * projection (its hash and outcome) and not the full row.
+ */
+export function deriveCorrectiveRowsFromBases(
+  bases: Iterable<CorrectiveBase>,
   pairs: readonly RepairPairV1[],
   envelope: Omit<CorrectiveEnvelope, 'schema_version'>,
 ): CorrectiveReworkLabelV1[] {
@@ -625,14 +649,14 @@ export function deriveCorrectiveRows(
     byOriginal.set(pair.original.pr_url, list);
   }
   const out: CorrectiveReworkLabelV1[] = [];
-  for (const row of s2Rows) {
+  for (const base of bases) {
     out.push(
       deriveCorrectiveLabel({
-        prUrl: row.prUrl,
-        horizon_days: row.horizon_days,
-        base_label_hash: canonicalHash(row),
-        base_label_present: row.outcome.report_outcome !== null,
-        repair_pairs: byOriginal.get(row.prUrl) ?? [],
+        prUrl: base.prUrl,
+        horizon_days: base.horizon_days,
+        base_label_hash: base.base_label_hash,
+        base_label_present: base.base_label_present,
+        repair_pairs: byOriginal.get(base.prUrl) ?? [],
         envelope,
       }),
     );
