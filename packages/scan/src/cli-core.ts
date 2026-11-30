@@ -62,9 +62,9 @@ import { SCAN_VERSION } from './version.js';
 import { runExampleCli } from './example-reports/cli.js';
 import { createOfflineScanGitHubClient } from './orchestrate/github.js';
 import { IntegrationBranchError, resolveIntegrationBranch } from './orchestrate/integration-branch.js';
-import { runReportScan } from './orchestrate/scan-report.js';
+import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult } from './orchestrate/scan-report.js';
 import { AttributionConfigError, resolveAttributionConfig } from './attribution/engine.js';
-import { emitReport } from './report/build.js';
+import { emitReport, emitReportV2 } from './report/build.js';
 import { buildContributionPayload, submitReport } from './report/contribute.js';
 import type { FetchTransport } from '@hokusai/core';
 
@@ -103,6 +103,12 @@ report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          [--integration-mode promotion|direct]
          [--lookback-days <n>] [--max-prs <n>] [--horizons 14,30,60]
          [--state-dir <path>] [--contribute [--dry-run]] [--wait-on-rate-limit]
+         [--report-v2 [--retrospective-artifact <path> --retrospective-split-manifest <path>
+                       --retrospective-artifact-sha256 <hex> --retrospective-target <cr-x.y.z>
+                       --retrospective-horizon 14|30|60]]
+         (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
+          The --retrospective-* options pin a head artifact and must be given together.
+          See docs/arbiter/retrospective-scan.md)
 
 shadow-score     --data-dir <path> --integration-branch <name> [--repo <path>]
                  [--github-repo <owner/name>] [--threshold 0.5]
@@ -170,6 +176,12 @@ const OPTION_SPEC = {
   'state-dir': { type: 'string' },
   'no-state': { type: 'boolean' },
   'wait-on-rate-limit': { type: 'boolean' },
+  'report-v2': { type: 'boolean' },
+  'retrospective-artifact': { type: 'string' },
+  'retrospective-split-manifest': { type: 'string' },
+  'retrospective-artifact-sha256': { type: 'string' },
+  'retrospective-target': { type: 'string' },
+  'retrospective-horizon': { type: 'string' },
   'attribution-config': { type: 'string' },
   'contribute': { type: 'boolean' },
   'dry-run': { type: 'boolean' },
@@ -314,6 +326,25 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
   }
 }
 
+const RETROSPECTIVE_PIN_OPTIONS = ['retrospective-artifact', 'retrospective-split-manifest', 'retrospective-artifact-sha256', 'retrospective-target', 'retrospective-horizon'] as const;
+
+/** The pinned artifact, or null when none is named. The five options are all-or-none and need --report-v2. */
+function parseRetrospectivePin(values: Record<string, string | boolean | undefined>, reportV2: boolean): RetrospectivePin | null {
+  const given = RETROSPECTIVE_PIN_OPTIONS.filter((name) => values[name] !== undefined);
+  if (!given.length) return null;
+  if (!reportV2) throw new ScanInputError('the --retrospective-* options require --report-v2');
+  if (given.length !== RETROSPECTIVE_PIN_OPTIONS.length) throw new ScanInputError(`pinning an artifact needs all of: ${RETROSPECTIVE_PIN_OPTIONS.map((name) => `--${name}`).join(', ')}`);
+  const sha = values['retrospective-artifact-sha256'] as string;
+  if (!/^[0-9a-f]{64}$/.test(sha)) throw new ScanInputError('--retrospective-artifact-sha256 must be 64 lowercase hex characters');
+  const horizon = Number(values['retrospective-horizon']);
+  if (![14, 30, 60].includes(horizon)) throw new ScanInputError('--retrospective-horizon must be 14, 30 or 60');
+  const read = (name: 'retrospective-artifact' | 'retrospective-split-manifest'): Uint8Array => {
+    try { return new Uint8Array(readFileSync(resolve(values[name] as string))); }
+    catch { throw new ScanInputError(`--${name} must point to a readable file`); }
+  };
+  return { artifact: read('retrospective-artifact'), splitManifest: read('retrospective-split-manifest'), artifact_sha256: sha, target: values['retrospective-target'] as string, horizon_days: horizon };
+}
+
 /** Async entry point for report scans; existing commands keep their synchronous API. */
 export async function runScanCliAsync(argv: readonly string[], io: CliIo): Promise<CliRunResult> {
   if (argv[0] !== 'report') return runScanCli(argv, io);
@@ -396,12 +427,16 @@ async function runReportCli(argv: readonly string[], io: CliIo): Promise<CliRunR
     try { resolveAttributionConfig(attributionConfig); }
     catch (error) { if (error instanceof AttributionConfigError) throw new ScanInputError(error.message); throw error; }
     const stateDir = (values['state-dir'] as string | undefined) ?? (values['no-state'] === true ? undefined : join(repoDir, '.git', 'hokusai-scan', `${resolvedGithub.owner}__${resolvedGithub.repo}`));
+    const reportV2 = values['report-v2'] === true;
+    const pin = parseRetrospectivePin(values, reportV2);
+    if (reportV2 && values.contribute === true) throw new ScanInputError('--contribute sends arbiter_report/v1 and cannot be combined with --report-v2');
+    let retrospective: RetrospectiveScanResult | undefined;
     let saveState: (() => void) | undefined;
     const draft = await runReportScan({ ...resolvedGithub, repoDir, integrationBranch, integrationMode }, {
       runGit: reportDeps.deps.runGit, labeller: reportDeps.deps, github: scanGithub, now: () => asOf,
       onDiagnostic: (line) => io.writeStderr(`${line.startsWith('info:') || line.startsWith('warn:') || line.startsWith('error:') ? '' : 'info: '}${line}\n`),
-    }, { lookbackDays: lookback, maxLookbackDays: maxLookback, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => { saveState = save; }, ...(stateDir ? { stateDir } : {}) });
-    const output = emitReport(draft);
+    }, { lookbackDays: lookback, maxLookbackDays: maxLookback, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => { saveState = save; }, ...(stateDir ? { stateDir } : {}), ...(reportV2 ? { retrospective: { pin, onResult: (result: RetrospectiveScanResult) => { retrospective = result; } } } : {}) });
+    const output = reportV2 && retrospective ? emitReportV2(draft, retrospective) : emitReport(draft);
     const outSpec = (values.out as string | undefined) ?? '-';
     const outputPath = outSpec === '-' ? null : resolve(outSpec);
     if (values.contribute === true) {
@@ -422,7 +457,7 @@ async function runReportCli(argv: readonly string[], io: CliIo): Promise<CliRunR
     context.summaryLines.push(`report ${resolvedGithub.owner}/${resolvedGithub.repo}`, `PRs ${draft.prs.length}`, `lookback ${draft.scan.lookback_days} days`);
     return { exitCode: EXIT_OK, rowCount: draft.prs.length, outputPath, summaryLines: context.summaryLines };
   } catch (error) {
-    if (error instanceof ScanInputError || error instanceof IntegrationBranchError) { diag.error(error.message); return { exitCode: EXIT_INVALID_INPUT, rowCount: 0, outputPath: null, summaryLines: [] }; }
+    if (error instanceof ScanInputError || error instanceof IntegrationBranchError || error instanceof RetrospectiveUnavailableError) { diag.error(error.message); return { exitCode: EXIT_INVALID_INPUT, rowCount: 0, outputPath: null, summaryLines: [] }; }
     if (error instanceof ScanUpstreamError) { diag.error(error.message); return { exitCode: EXIT_UPSTREAM, rowCount: 0, outputPath: null, summaryLines: [] }; }
     diag.error(`unexpected: ${(error as Error).message}`);
     return { exitCode: EXIT_INTERNAL, rowCount: 0, outputPath: null, summaryLines: [] };

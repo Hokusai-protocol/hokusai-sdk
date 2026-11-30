@@ -1,4 +1,5 @@
-import { validateArbiterReportV1, type ArbiterReportV1, type HorizonDays, type ReportPolicy } from '@hokusai/core';
+import { validateArbiterReportV1, validateArbiterReportV2, type ArbiterReportV1, type HorizonDays, type ReportPolicy } from '@hokusai/core';
+import { composeReportV2, type RetrospectiveBuild } from '../retrospective/results.js';
 import { SCAN_CONTRACT } from '../contract.js';
 import { DEFAULT_REPORT_POLICY, applyReportSuppression, type ArbiterReportDraftV1 } from './suppression.js';
 import { buildAggregates, buildCoverage } from './aggregate.js';
@@ -27,7 +28,8 @@ export function buildReportDraft(input: BuildReportDraftInput): ArbiterReportDra
     eligibility: { exact_model_table: false, harness_table: false, cost_adjusted_by_model: false, retrospective: false, model_routing_cta: false, reasons: [] },
   };
 }
-function canonicalJson(value: unknown): string {
+/** Compact JSON with object keys sorted at every level: equal values give equal bytes. */
+export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
     const object = value as Record<string, unknown>;
@@ -40,5 +42,19 @@ export function emitReport(draft: ArbiterReportDraftV1, policy: ReportPolicy = D
   const report = applyReportSuppression(draft, policy);
   const validation = validateArbiterReportV1(report);
   if (!validation.ok) throw new Error(`Invalid arbiter_report/v1: ${validation.errors.map((error) => `${error.path}: ${error.message}`).join('; ')}`);
+  return `${JSON.stringify(JSON.parse(canonicalJson(report)), null, 2)}\n`;
+}
+
+/**
+ * Emit the proposed `arbiter_report/v2`: the suppressed v1 report plus a
+ * retrospective build. Off by default; the scanner's emitted version stays v1
+ * until the site and the store accept v2. A fixture artifact marks the whole
+ * report `data_origin: fixture`, so it can never be read as a claim about real data.
+ */
+export function emitReportV2(draft: ArbiterReportDraftV1, retrospective: { build: RetrospectiveBuild; dataOrigin: 'scan' | 'fixture' }, policy: ReportPolicy = DEFAULT_REPORT_POLICY): string {
+  const v1 = applyReportSuppression(draft, policy);
+  const report = composeReportV2({ ...v1, data_origin: retrospective.dataOrigin === 'fixture' ? 'fixture' : v1.data_origin }, retrospective.build);
+  const validation = validateArbiterReportV2(report);
+  if (!validation.ok) throw new Error(`Invalid arbiter_report/v2: ${validation.errors.map((error) => `${error.path}: ${error.message}`).join('; ')}`);
   return `${JSON.stringify(JSON.parse(canonicalJson(report)), null, 2)}\n`;
 }

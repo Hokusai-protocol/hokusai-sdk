@@ -81,6 +81,19 @@ remains experimental until the pipeline endpoint is available. Attribution is
 ported into `packages/scan/src/attribution/`; wavemill can retire its copy in a
 follow-up.
 
+Report scans can pass an `onMergeEvidence` callback to receive merge-time
+derived values, bounded missing counts, and `agent_at_merge` separately from
+the v1 report. The callback receives no raw source, text, paths, or author
+identifiers; this evidence is not included in the report or its checkpoint.
+The adapter uses the corpus enumerator's landing and base for squash, rebase,
+and merge commits. Batch diffs are marked uncertain. When original rebase
+commits are available locally, their patch IDs are compared with the claimed
+landing range; a mismatch leaves the git inputs unavailable and marks the
+landing uncertain. When the original objects are unavailable, the adapter uses
+the corpus enumeration rule without a patch-ID comparison.
+Author-specific prior-commit counts also remain unavailable when the PR author's
+historical commit-email mapping cannot be established from immutable evidence.
+
 ## Where things are
 
 - Contract modules: `packages/core/src/{candidate-features,arbiter-survival-label,arbiter-report}.ts`

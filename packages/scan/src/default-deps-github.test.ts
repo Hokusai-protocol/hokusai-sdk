@@ -121,6 +121,20 @@ describe('createDefaultScanGitHubClient', () => {
     ]);
   });
 
+  it('returns the stable repository ID from getRepo, or null when GitHub gives none', async () => {
+    const withBody = (body: object) =>
+      createDefaultScanGitHubClient(target, {
+        runGh: () => ok(JSON.stringify(body)),
+      }).getRepo();
+    expect(
+      await withBody({ id: 778899, default_branch: 'main', private: false }),
+    ).toEqual({ defaultBranch: 'main', private: false, databaseId: 778899 });
+    for (const id of [undefined, null, '778899', 0, -1, 1.5])
+      expect(
+        (await withBody({ id, default_branch: 'main' })).databaseId,
+      ).toBeNull();
+  });
+
   it('still throws on other REST failures and returns null on 404', async () => {
     const client = createDefaultScanGitHubClient(target, {
       runGh: (args) =>
