@@ -175,10 +175,12 @@ describe('checkCopy', () => {
     expect(hard('Rework Risk evaluates agent code.')).toEqual(['model_action_verb']);
   });
 
-  it('rejects defect claims but allows the approved lower-confidence annotation', () => {
+  it('rejects defect claims but allows the approved fast-revert annotation', () => {
     expect(hard('These PRs were defective.')).toEqual(['defect_claim']);
     expect(hard('corrective rework')).toEqual(['defect_claim']);
     expect(hard('Revert of #12 · possible defect revert (lower confidence)')).toEqual([]);
+    expect(hard('Revert of #12 · possible defect revert')).toEqual([]);
+    expect(hard('Revert of #12 · defect revert')).toEqual(['defect_claim']);
   });
 
   it('rejects internal names, raw labels, gates and illustrative content', () => {
