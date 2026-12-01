@@ -274,6 +274,12 @@ export function createDefaultScanGitHubClient(
         if (value !== null) args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
       }
       const result = runGh(args);
+      // gh exits 1 on any GraphQL error but still prints the partial response. NOT_FOUND is
+      // per-alias: a commit message that names an issue or a deleted PR. Enumeration reads
+      // those aliases as null, exactly as the corpus runner (createGhGraphql) does.
+      type Partial = { data?: unknown; errors?: { type?: string }[] } | null;
+      const partial = ((): Partial => { try { return result.stdout ? JSON.parse(result.stdout) as Partial : null; } catch { return null; } })();
+      if (partial?.data && partial.errors?.length && partial.errors.every((error) => error.type === 'NOT_FOUND')) return partial.data;
       if (result.exitCode !== 0) return fail(result);
       const response = parse<{ data?: unknown; errors?: unknown[] }>(result.stdout);
       if (!response?.data || response.errors?.length) throw new ScanUpstreamError('GitHub historical evidence is unavailable');

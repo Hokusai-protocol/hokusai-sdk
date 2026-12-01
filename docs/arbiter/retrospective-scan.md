@@ -1,10 +1,12 @@
 # Retrospective in the report scan (HOK-2826 step 6a)
 
-**Status: off by default, fixture-only.** `hokusai-scan report` emits
-`arbiter_report/v1` exactly as before unless `--report-v2` is given. Only
-synthetic `data_origin: fixture` artifacts can be scored, because no head has
-been released (HOK-2825). The site (HOK-2828) and the store (HOK-3217) have
-not accepted v2, so nothing should consume this output yet.
+**Status: off by default.** `hokusai-scan report` emits `arbiter_report/v1`
+exactly as before unless `--report-v2` is given. A pinned head artifact can
+only be a synthetic `data_origin: fixture` one, because no head runs inside
+the scanner (HOK-2825). Real scores come from a pinned scores file instead
+(HOK-3552, [scored-report.md](scored-report.md)). The site (HOK-2828) and the
+store (HOK-3217) have not accepted v2, so nothing should consume this output
+yet.
 
 - Scan wiring: `runReportScan` in `packages/scan/src/orchestrate/scan-report.ts`
 - Detection: `packages/scan/src/orchestrate/corrective-labels.ts`
@@ -24,7 +26,14 @@ not accepted v2, so nothing should consume this output yet.
 | `--retrospective-horizon <days>`        | The horizon the artifact must declare: 14, 30 or 60, and one of `--horizons` |
 
 The five `--retrospective-*` options pin one artifact. They are given
-together or not at all, and they need `--report-v2`. `--contribute` sends v1
+together or not at all, and they need `--report-v2`.
+
+A scores file is pinned instead with `--retrospective-scores <path>`,
+`--retrospective-scores-sha256 <hex>`, `--retrospective-target` and
+`--retrospective-horizon`, plus at least one of `--exclude-corpus-manifest
+<path>` (repeatable) and `--exclude-hashes <file>`. The two kinds of pin can't
+be combined. [scored-report.md](scored-report.md) lists its checks; steps 2 to
+5 below are the same for both. `--contribute` sends v1
 and can't be combined with `--report-v2`.
 
 ```sh
@@ -86,8 +95,9 @@ When an artifact is pinned, the scan-state config hash also covers:
 - the artifact digest;
 - the feature contract;
 - the target and horizon;
-- the split, the split manifest hash and the dataset version;
-- the corrective labeller version.
+- the split, the split manifest hash, and the dataset version and hash;
+- the corrective labeller version;
+- the scores file's digest, when one is pinned.
 
 Changing any of them, or adding or dropping the pin, invalidates the
 checkpoint and forces a full rescan.
@@ -106,4 +116,5 @@ later clock than its checkpoint can therefore differ from a full scan in
 - Repo calibration (step 5, waits on HOK-2824).
 - Making v2 the default, and the consumer fixtures for the site and store
   (the rest of step 6).
-- A real artifact format and runtime (HOK-2825).
+- A head that runs inside the scanner (HOK-2825). `rework-risk/0.2.0` is
+  scored outside it: [scored-report.md](scored-report.md).

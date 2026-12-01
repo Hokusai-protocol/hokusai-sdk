@@ -82,6 +82,13 @@ export const SCORER_LOAD_CHECKS = {
   split_manifest_inconsistent: 'provenance_invalid',
   repo_identity_missing: 'provenance_invalid',
   split_unsupported: 'provenance_invalid',
+  // Precomputed scores (HOK-3552, `precomputed.ts`).
+  scores_incomplete: 'artifact_unverified',
+  scores_flag_mismatch: 'artifact_unverified',
+  scores_repo_mismatch: 'provenance_invalid',
+  scores_after_merge: 'provenance_invalid',
+  repo_in_training_or_holdout: 'provenance_invalid',
+  membership_unverifiable: 'provenance_invalid',
 } as const satisfies Record<string, RetrospectiveUnavailableReason>;
 export type ScorerLoadCheck = keyof typeof SCORER_LOAD_CHECKS;
 

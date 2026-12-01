@@ -145,4 +145,26 @@ describe('createDefaultScanGitHubClient', () => {
       /GitHub request failed/,
     );
   });
+
+  it('keeps a GraphQL response whose only errors are aliases that were not found', () => {
+    const partial = (type: string): R => ({
+      stdout: JSON.stringify({
+        data: { repository: { p1: { number: 1 }, p2: null } },
+        errors: [{ type, message: 'Could not resolve to a PullRequest' }],
+      }),
+      stderr: 'gh: Could not resolve to a PullRequest with the number of 2.',
+      exitCode: 1,
+      failed: false,
+    });
+    const graphql = (type: string) =>
+      createDefaultScanGitHubClient(target, {
+        runGh: () => partial(type),
+      }).graphql!('query{repository{p1:pullRequest(number:1){number}}}', {});
+    // A commit message that names an issue: the other aliases are still read.
+    expect(graphql('NOT_FOUND')).toEqual({
+      repository: { p1: { number: 1 }, p2: null },
+    });
+    // Any other error still fails closed.
+    expect(() => graphql('FORBIDDEN')).toThrow();
+  });
 });

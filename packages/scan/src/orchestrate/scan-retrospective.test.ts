@@ -20,6 +20,11 @@ import {
   fixtureBundle,
   type FixtureBundleOptions,
 } from '../retrospective/scorer-fixtures.js';
+import {
+  membershipOf,
+  scoresFixture,
+  type ScoresFixtureRow,
+} from '../retrospective/precomputed-fixtures.js';
 import type {
   GitRunner,
   MergedPrRef,
@@ -31,6 +36,7 @@ import {
   runReportScan,
   type RetrospectivePin,
   type RetrospectiveScanResult,
+  type RetrospectiveScoresPin,
   type RunReportScanOptions,
   type ScanReportDeps,
 } from './scan-report.js';
@@ -330,7 +336,7 @@ const BASE: RunReportScanOptions = {
 
 /** Scan to `arbiter_report/v2` bytes, as the CLI does with `--report-v2`. */
 async function scanV2(
-  pin: RetrospectivePin | null,
+  pin: RetrospectivePin | RetrospectiveScoresPin | null,
   extra: Partial<RunReportScanOptions> = {},
   scanDeps: ScanReportDeps = deps(),
 ): Promise<string> {
@@ -677,8 +683,226 @@ describe('report scan checkpointing with a pinned artifact', () => {
       hash({}, { split: 'time_split' }),
       hash({}, { split_manifest_sha256: 'd'.repeat(64) }),
       hash({}, { dataset_version: '2.0.0' }),
+      hash({}, { dataset_sha256: 'e'.repeat(64) }),
     ];
     expect(new Set(variants).size).toBe(variants.length);
     expect(hash({})).toBe(variants[0]);
+  });
+});
+
+// Synthetic scores in the data pipeline's `rework_risk_scores` shape (HOK-3552).
+// The repo and its outcomes are the fixture above; no number here is a real result.
+describe('report scan with a pinned scores file (synthetic scores)', () => {
+  const OUTSIDE = membershipOf('corpus/one', 'corpus/two');
+  /** #1 and #3 score high, #4 sits exactly on the threshold, #5 is recent. */
+  const rows = (over: Record<number, Partial<ScoresFixtureRow>> = {}) =>
+    prs.map(
+      (pr): ScoresFixtureRow => ({
+        pr_number: pr.number,
+        merge_sha: pr.sha,
+        as_of: pr.mergedAt,
+        probability: { 1: 0.9, 2: 0.1, 3: 0.7, 4: 0.5, 5: 0.2 }[pr.number]!,
+        ...over[pr.number],
+      }),
+    );
+  const pinOfScores = (
+    over: Record<number, Partial<ScoresFixtureRow>> = {},
+    edit?: Parameters<typeof scoresFixture>[2],
+    membership: RetrospectiveScoresPin['membership'] = OUTSIDE,
+  ): RetrospectiveScoresPin => ({
+    ...scoresFixture('example/repo', rows(over), edit),
+    membership,
+  });
+  const failure = async (pin: RetrospectiveScoresPin) => {
+    try {
+      await scanV2(pin);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+
+  it('goes from a repo and its scores to a valid arbiter_report/v2 with full provenance', async () => {
+    const pin = pinOfScores();
+    const bytes = await scanV2(pin);
+    const report = parse(bytes);
+    const validated = validateArbiterReportV2(report);
+    expect(validated.ok ? [] : validated.errors).toEqual([]);
+    expect(report.data_origin).toBe('scan');
+
+    // The payload names the model, the reader and where the reader's knowledge ends.
+    const head = report.retrospective.heads[0]!;
+    expect(head).toMatchObject({
+      head_id: 'rework-risk',
+      head_version: '0.2.0',
+      reader: { model: 'fixture-reader', knowledge_cutoff: '2026-01-06' },
+      training: { repo_membership: 'excluded', split: 'leave_repo_out' },
+    });
+
+    // Flags follow the stored threshold; a score exactly on it is flagged.
+    const flagged = (n: number) =>
+      report.prs.find((pr) => pr.pr_number === n)!.predictions[0]!.flagged;
+    expect([1, 2, 3, 4, 5].map(flagged)).toEqual([
+      true,
+      false,
+      true,
+      true,
+      false,
+    ]);
+
+    const result = (period: string) =>
+      report.retrospective.results.find(
+        (r) => r.segment === 'all' && r.period === period,
+      )!;
+    // All PRs: #1 was reverted and flagged. #5's outcome is not known yet.
+    expect(result('all').counts).toEqual({
+      eligible: 5,
+      scored: 5,
+      evaluable: 4,
+      flagged: 3,
+      positive: 1,
+      tp: 1,
+      fp: 2,
+      fn: 0,
+      tn: 1,
+    });
+    expect(result('all').precision).toMatchObject({ n: 3, value: 1 / 3 });
+    expect(result('all').recall).toMatchObject({ n: 1, value: 1 });
+    expect(result('all').flag_rate).toMatchObject({ n: 5, value: 3 / 5 });
+    // The base rate: 1 of the 4 PRs with a known outcome was reverted or repaired.
+    expect(result('all').base_rate).toMatchObject({ n: 4, value: 1 / 4 });
+    // After the reader's cutoff (2026-01-06): only #3, #4 and #5. The reverted PR is not among them.
+    expect(result('after_reader_cutoff').counts).toEqual({
+      eligible: 3,
+      scored: 3,
+      evaluable: 2,
+      flagged: 2,
+      positive: 0,
+      tp: 0,
+      fp: 2,
+      fn: 0,
+      tn: 0,
+    });
+    expect(
+      report.retrospective.results.map((r) => [r.segment, r.period]),
+    ).toEqual([
+      ['all', 'all'],
+      ['agent_attributed', 'all'],
+      ['all', 'after_reader_cutoff'],
+      ['agent_attributed', 'after_reader_cutoff'],
+    ]);
+
+    // No title, body, login, path or commit SHA crosses into the payload.
+    for (const secret of [
+      'PRIVATE_TITLE',
+      'PRIVATE_BODY',
+      'PRIVATE_LOGIN',
+      'big.txt',
+      ...prs.map((pr) => pr.sha),
+    ])
+      expect(bytes).not.toContain(secret);
+    // A second scan from the same scores reproduces the report byte for byte.
+    expect(await scanV2(pin)).toBe(bytes);
+  }, 120_000);
+
+  it('emits the suppressed state for a repo under the default floors', async () => {
+    let result: RetrospectiveScanResult | undefined;
+    const draft = await runReportScan(target(), deps(), {
+      ...BASE,
+      policy: DEFAULT_REPORT_POLICY,
+      retrospective: {
+        pin: pinOfScores(),
+        onResult: (value) => (result = value),
+      },
+    });
+    const report = parse(emitReportV2(draft, result!));
+    expect(validateArbiterReportV2(report).ok).toBe(true);
+    expect(report.retrospective.status).toBe('available');
+    expect(report.retrospective.results).toHaveLength(4);
+    for (const r of report.retrospective.results) {
+      expect(r.status).toBe('suppressed');
+      for (const cell of [r.precision, r.recall, r.flag_rate, r.base_rate])
+        expect(cell).toMatchObject({ suppressed: true, value: null });
+    }
+    expect(report.eligibility.retrospective).toBe(false);
+    expect(report.eligibility.reasons).toContain('reworked_below_floor');
+  }, 60_000);
+
+  it('fails the scan on a score built with information from after the merge', async () => {
+    // #2's score claims an as-of one day after #2 merged.
+    const error = await failure(
+      pinOfScores({ 2: { as_of: '2026-01-07T00:00:00Z' } }),
+    );
+    expect(error).toBeInstanceOf(RetrospectiveUnavailableError);
+    expect((error as RetrospectiveUnavailableError).failedChecks).toEqual([
+      'scores_after_merge',
+    ]);
+  }, 60_000);
+
+  it('fails the scan when a training or held-out repo is reported as unseen', async () => {
+    const error = await failure(
+      pinOfScores({}, undefined, membershipOf('example/repo')),
+    );
+    expect(error).toBeInstanceOf(RetrospectiveUnavailableError);
+    expect((error as RetrospectiveUnavailableError).failedChecks).toEqual([
+      'repo_in_training_or_holdout',
+    ]);
+    const unknown = await failure(pinOfScores({}, undefined, null));
+    expect((unknown as RetrospectiveUnavailableError).failedChecks).toEqual([
+      'membership_unverifiable',
+    ]);
+  });
+
+  it('fails the scan on an incomplete scores file or one for another repo', async () => {
+    const incomplete = await failure(
+      pinOfScores({}, (v) => {
+        v.header.complete = false;
+      }),
+    );
+    expect((incomplete as RetrospectiveUnavailableError).failedChecks).toEqual([
+      'scores_incomplete',
+    ]);
+    const other = await failure(
+      pinOfScores({}, (v) => {
+        v.header.repo = 'other/repo';
+      }),
+    );
+    expect((other as RetrospectiveUnavailableError).failedChecks).toEqual([
+      'scores_repo_mismatch',
+    ]);
+  });
+
+  it('leaves a PR with no reader answer unscored, and counts it nowhere else', async () => {
+    const report = parse(
+      await scanV2(pinOfScores({ 3: { model_answer_obtained: false } })),
+    );
+    expect(validateArbiterReportV2(report).ok).toBe(true);
+    expect(report.prs.find((pr) => pr.pr_number === 3)!.predictions[0]).toEqual(
+      {
+        calibration_ref: 'portable',
+        status: 'not_scored',
+        reason: 'missing_merge_time_inputs',
+        score: null,
+        flagged: null,
+      },
+    );
+    const all = report.retrospective.results[0]!;
+    expect(all.counts).toMatchObject({ eligible: 5, scored: 4, flagged: 2 });
+    expect(all.not_scored).toEqual([
+      { reason: 'missing_merge_time_inputs', count: 1 },
+    ]);
+  }, 60_000);
+
+  it('hashes the scores file into the scan state', () => {
+    type Head = Parameters<typeof retrospectiveStateConfig>[0];
+    const head = {
+      feature_contract: { id: 'rr-merge-features', version: '1.0.0' },
+      training: {},
+    } as unknown as Head;
+    const hash = (sha: string | null) =>
+      scanConfigHash(retrospectiveStateConfig(head, sha));
+    expect(
+      new Set([hash(null), hash('a'.repeat(64)), hash('b'.repeat(64))]).size,
+    ).toBe(3);
   });
 });
