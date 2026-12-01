@@ -74,8 +74,12 @@ export interface CopyFinding {
   match: string;
 }
 
-/** The interim display the owner approved for fast reverts (revert-signal study §8). */
-const APPROVED_PHRASES = [/possible defect revert \(lower confidence\)/gi];
+/**
+ * The annotation approved for fast reverts (revert-signal study §8 and §10).
+ * The rule was confirmed on 2026-11-30, so the "(lower confidence)" qualifier
+ * is no longer required. Reports generated before that still carry it.
+ */
+const APPROVED_PHRASES = [/possible defect revert(?: \(lower confidence\))?/gi];
 
 const HARD_COPY_RULES: { rule: string; pattern: RegExp }[] = [
   {

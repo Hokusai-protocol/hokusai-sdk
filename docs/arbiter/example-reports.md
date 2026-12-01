@@ -132,7 +132,8 @@ Copy rules, from the positioning guidance:
   rewritten).
 - No defect claims ("corrective", "defective", "caused by a bug"). The claim
   is "reverted or repaired". The one exception is the approved annotation
-  "possible defect revert (lower confidence)".
+  "possible defect revert", for reverts made within 48 hours. Reports generated
+  before the rule was confirmed carry it with "(lower confidence)".
 - Never a gate: no blocking merges, no auto-merge.
 - "Learns from outcomes" always comes with "across organizations" or
   "owned by".

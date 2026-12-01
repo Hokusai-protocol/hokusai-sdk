@@ -17454,7 +17454,7 @@ function hashRepoId(salt, databaseId) {
 
 // src/example-reports/review.ts
 var EXAMPLE_REVIEW_VERSION = "0.2.0";
-var APPROVED_PHRASES = [/possible defect revert \(lower confidence\)/gi];
+var APPROVED_PHRASES = [/possible defect revert(?: \(lower confidence\))?/gi];
 var HARD_COPY_RULES = [
   {
     // §5.1: never say judge, grade, evaluate or review about what the model does.
