@@ -1,6 +1,6 @@
 # Revert-signal study (HOK-3269 follow-on)
 
-**Status:** `rs-1.0.0` scored 2026-11-19 (§7). Confirmation `rs-1.1.0` FROZEN 2026-11-19, before its draw (§9).
+**Status:** `rs-1.0.0` scored 2026-11-19 (§7). Confirmation `rs-1.1.0` scored 2026-11-30: `fast_revert` is confirmed (§10).
 **Plans:** `fixtures/arbiter/corpus/hok-3269-revert-study-plan.json` (`rs-1.0.0`), `fixtures/arbiter/corpus/hok-3269-revert-confirmation-plan.json` (`rs-1.1.0`).
 **Owner:** Tim Ogilvie
 
@@ -53,7 +53,7 @@ Intervals are reported throughout. With 60 items, a precision near 0.80 carries 
 2. `corpus-calibration-gold --gold gold-rs-1.0.0.json`: the study's own hidden items only, so the auditor sees none twice.
 3. `node scripts/corpus/revert-signals.mjs --sample <dir>` writes `signals.jsonl`. Run it before the sheet comes back, and post its SHA-256.
 4. The model labellers (`label-calibration.mjs --sheet a` and `--sheet b`), and the person's sheet.
-5. `corpus-calibration-score`, then the §4 rules against the person's labels.
+5. `corpus-calibration-score`, then the §4 rules against the person's labels: `python3 scripts/corpus/score-revert-rules.py <sample dir>`.
 
 ## 7. Results
 
@@ -116,8 +116,42 @@ Frozen 2026-11-19, before the draw.
   - A pass whose 95% CI lower bound is under 0.70 is reported as borderline, and the §8 qualifier stays.
 - **Reported alongside:** the unweighted figures and the leave-the-largest-repo-out figures from §7, as diagnostics.
 
-## 10. Change log
+## 10. Confirmation results (`rs-1.1.0`)
+
+Scored 2026-11-30 against the frozen `signals.jsonl` (SHA-256 prefix `8bdf36470bc24983`). The person's returned sheet has SHA-256 prefix `9230c1e933595202`. Two rows carried a stray backtick after `requirement_change`. It was removed before scoring, and the scored copy has prefix `2f57ba282af3db64`. No verdict changed.
+
+**The audit passed.** The person got 6 of 6 hidden items right (5 needed). The person and model A agree at κ = 0.59 on the verdict, just under the 0.6 floor, so the person's labels decide everything below. 77 of the 100 reverts are defect reverts (77% unweighted, 84% weighted). The Kish effective sample size is 72.6.
+
+| Rule                          | Fires on | Weighted precision (95% CI) | Defect reverts kept | Passes §5 |
+| ----------------------------- | -------- | --------------------------- | ------------------- | --------- |
+| `fast_revert` (primary)       | 65       | 87.5% (79.3–94.5)           | 76.3%               | yes       |
+| R2 `any_breakage` (secondary) | 58       | 90.1% (81.0–97.0)           | 58.0%               | yes       |
+| R5 model A (comparison)       | 82       | 90.9% (84.4–96.6)           | 96.8%               | yes       |
+
+**`fast_revert` is confirmed.** Both rules pass, so §9 uses the primary. Its CI lower bound is above 0.70, so the pass is not borderline.
+
+Diagnostics, as in §7. They are not new rules:
+
+| Rule              | Unweighted precision / kept | Weighted, largest repo left out |
+| ----------------- | --------------------------- | ------------------------------- |
+| `fast_revert`     | 83% / 70%                   | 74% / 77%                       |
+| R2 `any_breakage` | 83% / 62%                   | 80% / 53%                       |
+| R5 model A        | 90% / 96%                   | 79% / 90%                       |
+
+Two things to keep in mind when quoting the result:
+
+- **One repo still carries the weighted figure.** It holds 60% of the population weight, now on 35 items instead of 5. Without it, `fast_revert` is at 74%. The unweighted figure, where every item counts the same, is 83%.
+- **The rule adds little over "any revert" on this sample.** 84% of all reverts here are defect reverts by weight, against 72% in `rs-1.0.0`. `fast_revert` raises that to 87.5% and drops about a quarter of the defect reverts. The rules were frozen before the labels, so no other rule is scored or adopted here.
+
+**Consequences, as §8 and §5 set out:**
+
+- The annotation stays on reverts made within 48 hours, and its qualifier is dropped: **"possible defect revert"**, with the fact behind it ("reverted within 48 hours"). Supporting copy may say that in a 100-revert audit about 7 in 8 such reverts undid a defect.
+- Defect reverts join a new definition: `cr-0.3.0` plus reverts made within 48 hours of the merge. It gets its own version and is not implemented here. Per §5 it needs its own check on a later sample before it is reported, so until then the annotation is still never counted into `cr-0.3.0`.
+- The headline number is unchanged: `cr-0.2.0`, "reverted or explicitly repaired within 30 days". Nothing here gates.
+
+## 11. Change log
 
 - 2026-11-13: plan `rs-1.0.0` frozen before the draw. Decided on HOK-3020 after the HOK-3269 top-up audit.
 - 2026-11-13: drawn (60 reverts, 12 repos), with 6 hidden items (3 defect, 3 non-defect reverts; 3 more candidates were dropped as debatable by the blind second labeller). Signals were collected before any label existed. `ci_red_after_merge` is available for only 14 of 60 items, because GitHub no longer returns checks or statuses for most of the older merge commits. The rules that use it are scored on what is available, and the coverage is reported with them.
 - 2026-11-19: `rs-1.0.0` scored (§7). `fast_revert` is the §5 pick, but its pass rests on one repo's 5 items and is reported as borderline. The owner decided the interim display (§8). The confirmation plan `rs-1.1.0` was frozen before its draw (§9). It uses the sampler's new proportional repo allocation.
+- 2026-11-30: `rs-1.1.0` scored (§10). `fast_revert` is confirmed: 87.5% weighted precision (79.3–94.5), 76.3% of defect reverts kept. The annotation's "(lower confidence)" qualifier is dropped. The new definition (defect reverts plus `cr-0.3.0`) is still to be versioned and checked. The rule scorer is now in the repo as `scripts/corpus/score-revert-rules.py`; it reproduces the §7 table.
