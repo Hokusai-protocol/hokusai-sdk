@@ -654,9 +654,11 @@ export function loadRetrospectiveScorer(
     target: env.target,
     horizon_days: env.horizon_days as 14 | 30 | 60,
     score_direction: 'higher_is_riskier' as const,
+    reader: null,
     training: {
       corpus_id: training.corpus_id,
       dataset_version: training.dataset_version,
+      dataset_sha256: null,
       repo_count: training.repo_count,
       repo_membership:
         split === 'time_split' ? ('included' as const) : ('excluded' as const),

@@ -18,6 +18,7 @@
 import {
   ARBITER_REPORT_V2_SCHEMA_VERSION,
   REPORT_SUPPRESSION_REASONS,
+  RETROSPECTIVE_PERIODS,
   RETROSPECTIVE_SEGMENTS,
   deriveRetrospectiveCounts,
   projectSurvivalLabel,
@@ -110,7 +111,7 @@ export interface BuildRetrospectiveInput {
 
 export type RetrospectivePrRow = Pick<
   PrRowV2,
-  'pr_number' | 'agent_at_merge' | 'targets' | 'predictions'
+  'pr_number' | 'merged_at' | 'agent_at_merge' | 'targets' | 'predictions'
 > & { merge_sha: string };
 
 export interface RetrospectiveBuild {
@@ -244,11 +245,12 @@ function buildResult(
   rows: readonly RetrospectivePrRow[],
   key: Pick<
     RetrospectiveResultV2,
-    'target' | 'horizon_days' | 'calibration_ref' | 'segment'
+    'target' | 'horizon_days' | 'calibration_ref' | 'segment' | 'period'
   >,
   policy: ReportPolicy,
+  readerCutoff: string | null,
 ): RetrospectiveResultV2 {
-  const d = deriveRetrospectiveCounts(rows, key);
+  const d = deriveRetrospectiveCounts(rows, key, readerCutoff);
   const floor = policy.min_reworked_for_retrospective;
   const whole: SuppressionReason[] =
     d.counts.positive < floor ? ['reworked_below_floor'] : [];
@@ -275,7 +277,13 @@ function buildResult(
     d.counts.flagged,
     reasonsFor(d.flag_rate.n, false),
   );
-  const cells = [precision, recall, flag_rate];
+  const base_rate = cell(
+    d.base_rate.n,
+    d.base_rate.value,
+    d.counts.positive,
+    reasonsFor(d.base_rate.n, false),
+  );
+  const cells = [precision, recall, flag_rate, base_rate];
   const suppressed = cells.every((c) => c.suppressed);
   return {
     ...key,
@@ -291,6 +299,7 @@ function buildResult(
     precision,
     recall,
     flag_rate,
+    base_rate,
   };
 }
 
@@ -311,7 +320,9 @@ function provenanceGap(
   const available = calibrations.filter((c) => c.status === 'available');
   const complete =
     SHA256.test(head.artifact_sha256) &&
-    SHA256.test(t.split_manifest_sha256) &&
+    (t.split_manifest_sha256 === null ||
+      SHA256.test(t.split_manifest_sha256)) &&
+    (t.dataset_version !== null || SHA256.test(t.dataset_sha256 ?? '')) &&
     Number.isFinite(Date.parse(t.rows_merged_before)) &&
     Number.isFinite(Date.parse(t.labels_observed_by)) &&
     Number.isFinite(Date.parse(head.trained_at)) &&
@@ -351,6 +362,7 @@ export function buildRetrospective(
   const bare = (pr: RetrospectiveCohortPr): RetrospectivePrRow => ({
     pr_number: pr.pr_number,
     merge_sha: pr.merge_sha,
+    merged_at: pr.merged_at,
     agent_at_merge: agentAt.get(keyOf(pr)) ?? 'unknown',
     targets: [],
     predictions: [],
@@ -403,19 +415,28 @@ export function buildRetrospective(
       predictions: predictions.get(keyOf(pr))!.map((p) => ({ ...p })),
     }),
   );
+  // A head with a reader gets every result twice: all PRs, and PRs merged after the reader's cutoff.
+  const readerCutoff = head.reader?.knowledge_cutoff ?? null;
+  const periods = RETROSPECTIVE_PERIODS.filter(
+    (period) => period === 'all' || readerCutoff !== null,
+  );
   const results = scoring.calibrations
     .filter((c) => c.status === 'available')
     .flatMap((c) =>
-      RETROSPECTIVE_SEGMENTS.map((segment) =>
-        buildResult(
-          prs,
-          {
-            target: head.target,
-            horizon_days: head.horizon_days,
-            calibration_ref: c.calibration_ref,
-            segment,
-          },
-          policy,
+      periods.flatMap((period) =>
+        RETROSPECTIVE_SEGMENTS.map((segment) =>
+          buildResult(
+            prs,
+            {
+              target: head.target,
+              horizon_days: head.horizon_days,
+              calibration_ref: c.calibration_ref,
+              segment,
+              period,
+            },
+            policy,
+            readerCutoff,
+          ),
         ),
       ),
     );

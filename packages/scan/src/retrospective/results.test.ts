@@ -228,6 +228,7 @@ describe('retrospective results: hand-counted fixture (fixture-only metrics)', (
       horizon_days: 30,
       calibration_ref: 'portable',
       segment: 'all',
+      period: 'all',
       basis: 'out_of_sample_prediction',
       status: 'shown',
       suppression_reasons: [],
@@ -254,6 +255,8 @@ describe('retrospective results: hand-counted fixture (fixture-only metrics)', (
       recall: shownCell(32, 24 / 32, 0.5789, 0.8675),
       // 33 of 97 scored PRs were flagged, including the 3 immature ones.
       flag_rate: shownCell(97, 33 / 97, 0.2536, 0.439),
+      // 32 of the 91 scored PRs with a known outcome were repaired.
+      base_rate: shownCell(91, 32 / 91, 0.2614, 0.4539),
     });
   });
 
@@ -263,6 +266,7 @@ describe('retrospective results: hand-counted fixture (fixture-only metrics)', (
       horizon_days: 30,
       calibration_ref: 'portable',
       segment: 'agent_attributed',
+      period: 'all',
       basis: 'out_of_sample_prediction',
       status: 'shown',
       suppression_reasons: [],
@@ -287,6 +291,7 @@ describe('retrospective results: hand-counted fixture (fixture-only metrics)', (
       precision: hiddenCell(19, ['n_below_floor', 'reworked_below_floor']),
       recall: shownCell(22, 15 / 22, 0.4732, 0.8364),
       flag_rate: shownCell(49, 21 / 49, 0.3002, 0.5673),
+      base_rate: shownCell(46, 22 / 46, 0.3412, 0.6186),
     });
   });
 
