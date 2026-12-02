@@ -1,0 +1,161 @@
+# One command from a repository to a scored report (HOK-3552)
+
+**Status: built and tested with simulated scoring. No live report has been
+generated with it yet.** The report it writes is the proposed
+`arbiter_report/v2`, which the site (HOK-2828) and the store (HOK-3217) have
+not accepted, so nothing should consume the output yet.
+
+- Command: `hokusai-scan report-scored`
+- Code: `packages/scan/src/scored-report/` (`run.ts`, `cli.ts`)
+- Scores loader: `packages/scan/src/retrospective/precomputed.ts`
+- Scorer: `scripts/arbiter/rework_risk.py score` in hokusai-data-pipeline
+  (HOK-3549, `docs/arbiter/rework-risk-scoring.md` there)
+- Contract: [report-contract-v2.md](report-contract-v2.md)
+
+## Why a separate command
+
+`rework-risk/0.2.0` reads each PR's title, description and diff through a
+language model. The report scan discards PR text by design and cannot run that
+model. So the text is collected into a local corpus directory, the data
+pipeline's scorer reads it and writes a scores file, and the report scan takes
+that file in place of a head artifact.
+
+## Running it
+
+```sh
+hokusai-scan report-scored owner/name \
+  --out <dir outside any git work tree> \
+  --model <rework-risk-0.2.0.joblib> \
+  --pipeline-dir <hokusai-data-pipeline checkout> \
+  --cap-usd 40 \
+  --exclude-corpus-manifest fixtures/arbiter/corpus/hok-3022-cohort.json
+```
+
+| Option                               | Meaning                                                                               |
+| ------------------------------------ | ------------------------------------------------------------------------------------- |
+| `--out`                              | Everything the run writes. Must be outside any git work tree                          |
+| `--model`, `--pipeline-dir`          | The fitted model file and the checkout that holds the scorer                          |
+| `--cap-usd`                          | The most the report's readings may cost, over every run. Required                     |
+| `--exclude-corpus-manifest` (repeat) | Corpus manifests: every repo the model trained on or is held out for. At least one of |
+| `--exclude-hashes`                   | this and `--exclude-hashes` (a salted hash list, as the example probe takes)          |
+| `--consent`                          | The owner's consent record. Required for a private repository                         |
+| `--as-of`                            | The report's clock. Default: now                                                      |
+| `--lookback-days`, `--max-prs`       | The window. Defaults: 365 days, 2,000 PRs                                             |
+| `--python`                           | The interpreter for the scorer. Default: the checkout's `venv`, else `python3`        |
+| `--force`                            | Re-run finished steps. Paid readings still come from the scorer's cache               |
+| `--no-report`                        | Stop after scoring                                                                    |
+
+Exit codes: 0 the report is written; 2 bad input or a refusal; 3 a step
+failed; 4 scoring stopped at the cap. After 3, run the same command again to
+resume. After 4, run it again with a higher `--cap-usd`.
+
+**The cap is for the report, not for one pass.** It bounds what the window's
+readings cost over every run into the same `--out`. The scorer reserves more
+per reading ($0.0375) than a reading costs (about $0.016), so one pass stops
+early. The command runs the scorer again with what is left of the cap until
+the readings are done or the remainder cannot reserve one more. Readings
+already in the cache are counted before any are bought.
+
+## Steps
+
+| Step                        | Runs                                                 | Writes under `<out>`                        |
+| --------------------------- | ---------------------------------------------------- | ------------------------------------------- |
+| `plan`                      | Visibility, consent, training check, window          | `manifest.json` (a one-repo manifest)       |
+| `enumerate`                 | `corpus-enumerate`                                   | `corpus/<owner>__<name>/` clone and PR list |
+| `backfill`                  | `corpus-backfill`: every blob, so diffs read locally | the clone                                   |
+| `ci`, `evidence`,`timeline` | `corpus-features --step …`                           | `feature-evidence/`                         |
+| `extract`                   | `corpus-features --step extract`                     | `features.jsonl.gz`                         |
+| `score`                     | `rework_risk.py score`                               | `scores.json`, `score-cache/`               |
+| `report`                    | `report --report-v2 --retrospective-scores …`        | `report.json`                               |
+
+`<out>/scored-report-state.json` records each step's status, exit code and
+wall time, the plan, what scoring cost, and totals. A finished step whose
+output exists is skipped. A different repository, clock or window in the same
+`--out` is refused. The report scan checkpoints under `<out>/scan-state/`, so a
+scan that GitHub interrupts resumes too.
+
+**Outcome labels are not a step.** The report scan derives them itself with
+the corrective-rework detection it already runs for any pinned head
+([retrospective-scan.md](retrospective-scan.md)). The scorer needs no labels.
+
+**The window.** The report covers `--lookback-days` back from `--as-of`. If
+GitHub counts more than `--max-prs` merged PRs in it, the window is shortened
+to the longest one that fits, so collection and model spend are bounded before
+they start. The choice is stored and reused on every later run. Text is
+collected in whole UTC days around the window. CI is captured from the
+window's first day (`--ci-capture-from`), not from the corpus's fixed date.
+
+## What the report scan checks
+
+`--retrospective-scores` pins a scores file by SHA-256, with the target and
+horizon it must be for. Any failed check stops the scan with exit 2 and no
+report. The checks are in `SCORER_LOAD_CHECKS`:
+
+| Check                                       | Fails when                                                                                          |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `digest_mismatch`                           | The bytes don't hash to the pin. Nothing is read before this passes                                 |
+| `artifact_malformed`, `runtime_unsupported` | Not a `rework_risk_scores/1.1.0` file, or a row is invalid or repeated                              |
+| `scores_incomplete`                         | The scorer stopped at its cap and readings are still missing                                        |
+| `scores_repo_mismatch`                      | The file is for another repository                                                                  |
+| `feature_contract_mismatch`                 | The scores were built on another feature manifest                                                   |
+| `target_mismatch`, `horizon_mismatch`       | The model's target or horizon differs from the pin                                                  |
+| `training_provenance_invalid`               | A training cutoff or the reader is missing, cutoffs are out of order, or labels were read too early |
+| `threshold_provenance_invalid`              | No stored threshold                                                                                 |
+| `scores_flag_mismatch`                      | A row's flag does not equal score ≥ the stored threshold                                            |
+| `split_unsupported`                         | The file does not claim leave-repo-out                                                              |
+| `repo_in_training_or_holdout`               | The repo is in a corpus manifest. One reason for training and held-out repos                        |
+| `membership_unverifiable`                   | No exclusion list was supplied                                                                      |
+| `scores_after_merge`                        | A row's `as_of` is later than its PR's merge time                                                   |
+
+Per PR: no row for the PR's landing commit, or a row the reader never
+answered for, is `not_scored: missing_merge_time_inputs`. It is never scored
+from features alone.
+
+**Membership has two layers.** The scorer refuses its own training repos from
+a list inside the model file. The scan checks the corpus manifests, which
+also cover the held-out slice. The slice file itself is never read, and both
+cases give the same reason.
+
+**Leaks.** A feature cannot use what happened after the merge: the corpus
+extractor replays state at the merge, and `features.test.ts` and
+`feature-replay.test.ts` fail when a post-merge event changes a column. A
+score cannot either: each row carries the time its features were built for,
+and a time after the merge stops the scan.
+
+## What the payload carries
+
+- The model: `heads[].head_id` and `head_version` (`rework-risk`, `0.2.0`),
+  and `artifact_sha256`, the hash of the fitted model file.
+- The reader: `heads[].reader.model` and `knowledge_cutoff`.
+- Results for all PRs and, separately, for PRs merged after the reader's
+  cutoff (`period: after_reader_cutoff`). PRs merged on or before it may have
+  been in the reader's own training data.
+- For each result: precision, recall, flag rate and base rate, with counts.
+  That is enough to say "1 in N flagged PRs was later reverted or repaired,
+  against 1 in M overall".
+- The fixed threshold: the top 10% of scores on training data, stored with
+  the model.
+
+Repo calibration stays `unavailable: local_calibration_undefined` (HOK-2824).
+
+## Private repositories
+
+Scoring sends PR text to a model provider. For a private repository the run
+stops in `plan`, before anything is collected, unless `--consent` names a
+record for that repository with `who`, `repo`, `when` and
+`disclosure_version` (HOK-3550 owns collecting it). The record is needed on
+every run and is passed to the scorer, which checks it again.
+
+## Where raw text lives
+
+Titles, bodies and diffs exist only under `<out>/corpus/` and
+`<out>/score-cache/`. `--out` inside a git work tree is refused. The scores
+file and the report hold numbers and hashes. Nothing is uploaded.
+
+## Not here
+
+- Review of v2 payloads and publishing (HOK-3553).
+- The page (HOK-2828).
+- Repo calibration (HOK-2824).
+- The within-repo top 10%. The scores file carries each PR's rank; the report
+  uses the fixed threshold only.

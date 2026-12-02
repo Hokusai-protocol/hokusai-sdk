@@ -60,6 +60,7 @@ import { runShadowCli } from './shadow/cli.js';
 import { runCorpusCli } from './corpus/cli.js';
 import { SCAN_VERSION } from './version.js';
 import { runExampleCli } from './example-reports/cli.js';
+import { runScoredReportCli } from './scored-report/cli.js';
 import { createOfflineScanGitHubClient } from './orchestrate/github.js';
 import { IntegrationBranchError, resolveIntegrationBranch } from './orchestrate/integration-branch.js';
 import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult, type RetrospectiveScoresPin } from './orchestrate/scan-report.js';
@@ -124,6 +125,7 @@ shadow-report    --data-dir <path> [--window-days 30] [--horizon-days 30]
 
 corpus-enumerate --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
                  (HOK-3022 corpus; prs.jsonl in the cache holds raw titles/bodies and stays local)
+corpus-backfill  --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
 corpus-label     --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
                  (S2 v1.1.0 rows per enumerated PR × 14/30/60 into <cache>/<repo>/s2.jsonl)
 corpus-corrective --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
@@ -144,7 +146,7 @@ corpus-calibration-screen --gold <gold.json> (--out <blank sheet> | --sheet <fil
                  (write or grade the auditor screening test; HOK-3269)
 corpus-calibration-topup --sample <private dir> --plan <plan.json> --gold <gold.json>
                  (audit top-up under a later plan: re-derive audit flags, write the blank top-up sheet with new hidden rows; HOK-3269)
-corpus-features  --manifest <cohort.json> --cache-dir <path> --step ci|evidence|extract|manifest [--repo <owner/name>] [--out <file>]
+corpus-features  --manifest <cohort.json> --cache-dir <path> --step ci|evidence|timeline|extract|manifest [--repo <owner/name>] [--out <file>] [--ci-capture-from <iso>]
                  (merge-time feature rows per enumerated PR; raw evidence stays local; HOK-3023)
 corpus-feature-replay --manifest <cohort.json> --cache-dir <path> --exclude-slice <slice.json> --out <private dir> [--seed <hex>]
                  (leakage replay on sampled development-repo PRs; stdout holds pooled counts only; HOK-3023)
@@ -153,6 +155,11 @@ corpus-feature-audit --columns <columns.json> [--allow-segments] | --print-manif
 
 example-review   --report <json> --repo <owner/name> --manifest <example manifest> [--rescan <json>] [--page <html>] [--out <json>]
                  (automated honesty checks on one example report; exit 1 means it cannot be published; HOK-3515)
+report-scored    <owner/name> --out <dir outside git> --model <fitted model> --pipeline-dir <hokusai-data-pipeline>
+                 --cap-usd <dollars> (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)
+                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
+                 (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
+                  see docs/arbiter/scored-report.md)
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
                  (scan, re-scan and review every eligible repo of a batch; resumable; HOK-3515)
 `;
@@ -230,6 +237,10 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
         log: (line) => io.writeStdout(`${line}\n`),
         cwd: process.cwd(),
       });
+      return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
+    }
+    if (command === 'report-scored') {
+      const result = runScoredReportCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
     if (command.startsWith('example-')) {

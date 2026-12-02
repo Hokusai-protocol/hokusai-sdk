@@ -66,10 +66,10 @@ function buildActionArgv(env) {
 }
 
 // src/cli-core.ts
-import { existsSync as existsSync11, mkdirSync as mkdirSync8, mkdtempSync as mkdtempSync4, readFileSync as readFileSync11, rmSync as rmSync6, statSync as statSync4, writeFileSync as writeFileSync9 } from "node:fs";
-import { dirname as dirname5, join as join15, resolve as resolve7 } from "node:path";
+import { existsSync as existsSync13, mkdirSync as mkdirSync9, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync6, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
+import { dirname as dirname5, join as join18, resolve as resolve8 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
-import { parseArgs as parseArgs5 } from "node:util";
+import { parseArgs as parseArgs6 } from "node:util";
 
 // src/candidate-features.ts
 import { statSync as statSync2 } from "node:fs";
@@ -11878,12 +11878,27 @@ function createOfflineGitHubClient() {
     listCrossReferences: () => []
   };
 }
+var GATEWAY_ERROR = /HTTP 50[234]/i;
+var GATEWAY_RETRY_WAITS_MS = [2e3, 1e4, 3e4];
+function withGatewayRetry(run, sleep = (ms2) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms2)) {
+  return (args) => {
+    for (let attempt2 = 0; ; attempt2++) {
+      const result2 = run(args);
+      const wait = GATEWAY_RETRY_WAITS_MS[attempt2];
+      if (result2.exitCode === 0 || wait === void 0 || !GATEWAY_ERROR.test(result2.stderr)) return result2;
+      sleep(wait);
+    }
+  };
+}
 function createDefaultScanGitHubClient(target2, options = {}) {
   const env = target2.token ? { ...process.env, GH_TOKEN: target2.token } : process.env;
-  const runGh = withRateLimitWait(
-    options.runGh ?? ((args) => execArgvCommand("gh", [...args], { env, cwd: target2.repoDir, maxBuffer: 16 * 1024 * 1024 })),
-    options.rateLimitWait,
-    env
+  const runGh = withGatewayRetry(
+    withRateLimitWait(
+      options.runGh ?? ((args) => execArgvCommand("gh", [...args], { env, cwd: target2.repoDir, maxBuffer: 16 * 1024 * 1024 })),
+      options.rateLimitWait,
+      env
+    ),
+    options.gatewaySleep
   );
   const fail2 = (result2) => {
     throw new ScanUpstreamError(classifyUpstreamFailure(result2));
@@ -14655,7 +14670,7 @@ function loadEvidenceChunk(repoDir, chunk) {
 function landingMessage(record, index) {
   return record.batched ? null : index.landingMessages.get(record.merge_sha) ?? null;
 }
-function extractRepo(repo, repoDir, writeRows, log) {
+function extractRepo(repo, repoDir, writeRows, log, ciCaptureFrom = CI_CAPTURE_FROM) {
   const manifestErrors = validateFeatureManifest(REWORK_RISK_FEATURE_MANIFEST);
   const columnErrors = validateFeatureColumns(MANIFEST_COLUMNS, { allowSegments: true });
   if (manifestErrors.length || columnErrors.length) throw new Error(`manifest failed validation: ${[...manifestErrors, ...columnErrors][0].message}`);
@@ -14667,7 +14682,7 @@ function extractRepo(repo, repoDir, writeRows, log) {
   const gitDir = join8(repoDir, "repo.git");
   log(`info: ${repo}: indexing history`);
   const index = buildHistoryIndex(gitDir, `refs/heads/${branch}`, join8(repoDir, ".feature-index"), new Set(records.map((record) => record.merge_sha)));
-  const ciNumbers = records.filter((record) => record.merged_at >= CI_CAPTURE_FROM).map((record) => record.pr_number);
+  const ciNumbers = records.filter((record) => record.merged_at >= ciCaptureFrom).map((record) => record.pr_number);
   const ci2 = /* @__PURE__ */ new Map();
   for (const chunk of chunkNumbers(ciNumbers)) {
     for (const item of readCapturedBatch(repoDir, "ci", chunk)?.items ?? []) if (item.value) ci2.set(item.pr_number, item.value);
@@ -14725,6 +14740,7 @@ function extractRepo(repo, repoDir, writeRows, log) {
 }
 function runCorpusFeatures(input) {
   const { step, entries, cacheRoot, io, log } = input;
+  const ciCaptureFrom = input.ciCaptureFrom ?? CI_CAPTURE_FROM;
   const repoDirOf = (repo) => join8(cacheRoot, repo.replace("/", "__"));
   if (step === "manifest") {
     const missing = entries.filter((entry2) => !existsSync5(join8(repoDirOf(entry2.repo), "features.summary.json"))).map((entry2) => entry2.repo);
@@ -14758,7 +14774,7 @@ function runCorpusFeatures(input) {
     const repoDir = repoDirOf(entry2.repo);
     try {
       if (step === "extract") {
-        const summary = extractRepo(entry2.repo, repoDir, input.writeRows, log);
+        const summary = extractRepo(entry2.repo, repoDir, input.writeRows, log, ciCaptureFrom);
         io.writeStdout(`${JSON.stringify({ repo: summary.repo, rows: summary.rows, failed_rows: summary.failed_rows, rows_without_evidence: summary.rows_without_evidence })}
 `);
         if (summary.failed_rows) failures++;
@@ -14766,7 +14782,7 @@ function runCorpusFeatures(input) {
       }
       const kind = step;
       const records = readRecords(repoDir);
-      const numbers = (kind === "ci" ? records.filter((record) => record.merged_at >= CI_CAPTURE_FROM) : records).map((record) => record.pr_number);
+      const numbers = (kind === "ci" ? records.filter((record) => record.merged_at >= ciCaptureFrom) : records).map((record) => record.pr_number);
       const result2 = captureRepo(kind, entry2.repo, repoDir, numbers, input.graphql, log);
       io.writeStdout(`${JSON.stringify({ repo: entry2.repo, step, prs: numbers.length, ...result2 })}
 `);
@@ -16233,6 +16249,15 @@ function runnableRepos(manifest, only) {
   }
   return all.filter((r) => RUNNABLE_STATUSES.includes(r.status));
 }
+function oneRepoManifest(repo, window) {
+  const day = (date2, add2 = 0) => new Date(Date.UTC(date2.getUTCFullYear(), date2.getUTCMonth(), date2.getUTCDate() + add2)).toISOString().slice(0, 10);
+  return parseCohortManifest({
+    manifest_version: "one-repo/1.0.0",
+    window: { merged_from: day(window.from), merged_until: day(window.until, 1) },
+    repos: [{ repo, status: "kept" }],
+    alternates: []
+  });
+}
 
 // src/corpus/report.ts
 var CORPUS_REPORT_VERSION = "1.0.0";
@@ -16432,10 +16457,12 @@ var OPTIONS = {
   gold: { type: "string" },
   sheet: { type: "string" },
   definition: { type: "string" },
-  step: { type: "string" }
+  step: { type: "string" },
+  "ci-capture-from": { type: "string" }
 };
 var CORPUS_COMMANDS = [
   "corpus-enumerate",
+  "corpus-backfill",
   "corpus-label",
   "corpus-corrective",
   "corpus-corrective-derive",
@@ -16719,10 +16746,17 @@ function runCorpusCli(command, argv, io) {
       io.writeStderr("error: corpus-features --step manifest needs --out <file>\n");
       return { exitCode: 2 };
     }
+    const ciCaptureFrom = values["ci-capture-from"];
+    if (ciCaptureFrom !== void 0 && !Number.isFinite(Date.parse(ciCaptureFrom))) {
+      io.writeStderr("error: --ci-capture-from must be an ISO-8601 timestamp\n");
+      return { exitCode: 2 };
+    }
     return runCorpusFeatures({
       step,
       entries,
       cacheRoot,
+      // Records sort as ISO strings, so the bound is normalized to the same form.
+      ...ciCaptureFrom !== void 0 ? { ciCaptureFrom: new Date(ciCaptureFrom).toISOString().replace(".000Z", "Z") } : {},
       cohortSha256: createHash9("sha256").update(manifestBytes).digest("hex"),
       ...values.out ? { out: resolve5(io.cwd, values.out) } : {},
       graphql,
@@ -16732,6 +16766,24 @@ function runCorpusCli(command, argv, io) {
       io,
       log
     });
+  }
+  if (command === "corpus-backfill") {
+    let failures2 = 0;
+    for (const entry2 of entries) {
+      try {
+        const gitDir = join10(cacheRoot, entry2.repo.replace("/", "__"), "repo.git");
+        if (!existsSync7(gitDir)) throw new Error("not enumerated yet; run corpus-enumerate first");
+        backfillBlobs(entry2.repo, (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER }), log);
+        io.writeStdout(`${JSON.stringify({ repo: entry2.repo, backfilled: true })}
+`);
+      } catch (error) {
+        failures2++;
+        io.writeStdout(`${JSON.stringify({ repo: entry2.repo, error: error.message })}
+`);
+        log(`error: ${entry2.repo}: ${error.message}`);
+      }
+    }
+    return { exitCode: failures2 ? 3 : 0 };
   }
   if (command === "corpus-label" || command === "corpus-corrective") {
     const asOf = values["as-of"] ? new Date(values["as-of"]) : /* @__PURE__ */ new Date();
@@ -16772,6 +16824,11 @@ function runCorpusCli(command, argv, io) {
   }
   return { exitCode: failures ? 3 : 0 };
 }
+function backfillBlobs(repo, runGit3, log) {
+  log(`info: ${repo}: backfilling blobs`);
+  const backfill = runGit3(["backfill"]);
+  if (backfill.exitCode !== 0) throw new Error(`git backfill failed: ${backfill.stderr.trim().split("\n").pop()}`);
+}
 function runLabel(entries, cacheRoot, asOf, graphql, io, log) {
   let failures = 0;
   for (const entry2 of entries) {
@@ -16785,9 +16842,7 @@ function runLabel(entries, cacheRoot, asOf, graphql, io, log) {
       const records = readFileSync7(join10(repoDir, "prs.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
       const gitDir = join10(repoDir, "repo.git");
       const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
-      log(`info: ${entry2.repo}: backfilling blobs`);
-      const backfill = runGit3(["backfill"]);
-      if (backfill.exitCode !== 0) throw new Error(`git backfill failed: ${backfill.stderr.trim().split("\n").pop()}`);
+      backfillBlobs(entry2.repo, runGit3, log);
       log(`info: ${entry2.repo}: prefetching cross-references for ${records.length} PRs`);
       const crossReferences = prefetchCrossReferences(entry2.repo, records.map((r) => r.pr_number), graphql, fileCache(join10(repoDir, "graphql")));
       log(`info: ${entry2.repo}: labelling`);
@@ -17319,12 +17374,12 @@ function runCalibrationEvidence(cacheRoot, sampleDir, io, log) {
 var SCAN_VERSION = "0.9.0";
 
 // src/example-reports/cli.ts
-import { execFileSync as execFileSync2, spawnSync as spawnSync2 } from "node:child_process";
-import { createHash as createHash11 } from "node:crypto";
-import { existsSync as existsSync9, readFileSync as readFileSync9, writeFileSync as writeFileSync7 } from "node:fs";
-import { dirname as dirname3, resolve as resolve6 } from "node:path";
-import { fileURLToPath } from "node:url";
-import { parseArgs as parseArgs4 } from "node:util";
+import { execFileSync as execFileSync3, spawnSync as spawnSync3 } from "node:child_process";
+import { createHash as createHash12 } from "node:crypto";
+import { existsSync as existsSync11, readFileSync as readFileSync11, writeFileSync as writeFileSync8 } from "node:fs";
+import { dirname as dirname3, join as join14, resolve as resolve7 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { parseArgs as parseArgs5 } from "node:util";
 
 // src/report/suppression.ts
 var DEFAULT_REPORT_POLICY = Object.freeze({
@@ -17653,7 +17708,7 @@ function reviewExampleReport(input) {
 }
 
 // src/example-reports/batch.ts
-var EXAMPLE_BATCH_VERSION = "0.1.0";
+var EXAMPLE_BATCH_VERSION = "0.2.0";
 var repoSlug = (repo) => repo.replace("/", "__");
 function runExampleBatch(opts, deps) {
   mkdirSync6(opts.outDir, { recursive: true });
@@ -17683,18 +17738,39 @@ function runExampleBatch(opts, deps) {
     const dir = join11(opts.outDir, repoSlug(repo));
     mkdirSync6(dir, { recursive: true });
     const paths = { scan: join11(dir, "report.json"), rescan: join11(dir, "rescan.json"), review: join11(dir, "review.json") };
+    let scored;
+    if (deps.runScore) {
+      waitForRateLimit(deps, opts.minRateRemaining ?? 500);
+      deps.log(`score ${repo}`);
+      const outcome2 = deps.runScore(repo, opts.asOf, join11(dir, "scored"), opts.force === true);
+      const previous = rs.steps.score?.cost_usd;
+      rs.steps.score = { status: outcome2.status, wall_ms: outcome2.wallMs, cost_usd: outcome2.costUsd, at: stamp(), ...outcome2.detail ? { detail: outcome2.detail.slice(-400) } : {} };
+      if (previous !== void 0 && previous !== outcome2.costUsd) {
+        delete rs.steps.scan;
+        delete rs.steps.rescan;
+      }
+      scored = outcome2.status === "done" ? outcome2.scored : void 0;
+      save();
+      if (!scored) {
+        deps.log(`skip scans for ${repo}: scoring is ${outcome2.status}`);
+        rs.totals = totalsOf(rs);
+        save();
+        continue;
+      }
+    } else {
+      rs.steps.score = { status: "unavailable", detail: "no model configured: pass --model, --pipeline-dir and --cap-usd", at: stamp() };
+    }
     for (const step of opts.rescan === false ? ["scan"] : ["scan", "rescan"]) {
       if (!opts.force && rs.steps[step]?.status === "done" && existsSync8(paths[step])) continue;
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`${step} ${repo}`);
       const started = deps.now();
-      const result2 = deps.runScan(repo, opts.asOf, paths[step]);
+      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored);
       const ok = result2.exitCode === 0 && existsSync8(paths[step]);
       rs.steps[step] = { status: ok ? "done" : "failed", wall_ms: deps.now() - started, exit_code: result2.exitCode, at: stamp(), ...ok ? {} : { detail: result2.stderrTail.slice(-400) } };
       save();
       if (!ok) break;
     }
-    rs.steps.score = { status: "unavailable", detail: "out-of-sample scoring is HOK-2826", at: stamp() };
     rs.steps.render = { status: "unavailable", detail: "the report section is HOK-2828", at: stamp() };
     if (rs.steps.scan?.status === "done") {
       const started = deps.now();
@@ -17705,10 +17781,15 @@ function runExampleBatch(opts, deps) {
       rs.steps.review = { status: "done", wall_ms: deps.now() - started, at: stamp() };
       rs.review = { passed: review.passed, borderline: review.borderline, borderline_reasons: review.borderline_reasons, failed: review.checks.filter((c) => !c.passed).map((c) => c.code) };
     }
+    rs.totals = totalsOf(rs);
     save();
   }
   return state2;
 }
+var totalsOf = (rs) => ({
+  wall_ms: Object.values(rs.steps).reduce((sum, step) => sum + (step.wall_ms ?? 0), 0),
+  cost_usd: rs.steps.score?.cost_usd ?? 0
+});
 function waitForRateLimit(deps, minRemaining) {
   const limit = deps.rateLimit();
   if (!limit || limit.remaining >= minRemaining) return;
@@ -17716,6 +17797,13 @@ function waitForRateLimit(deps, minRemaining) {
   deps.log(`rate limit: ${limit.remaining} left, waiting ${Math.ceil(waitMs / 1e3)}s for the reset`);
   deps.sleep(waitMs);
 }
+
+// src/scored-report/cli.ts
+import { execFileSync as execFileSync2, spawnSync as spawnSync2 } from "node:child_process";
+import { existsSync as existsSync10, readFileSync as readFileSync10 } from "node:fs";
+import { join as join13, resolve as resolve6 } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs as parseArgs4 } from "node:util";
 
 // src/example-reports/select.ts
 var REPO2 = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -17777,10 +17865,612 @@ var TrainingExclusion = class {
   }
 };
 
+// src/scored-report/run.ts
+import { createHash as createHash11 } from "node:crypto";
+import {
+  existsSync as existsSync9,
+  readdirSync as readdirSync3,
+  mkdirSync as mkdirSync7,
+  readFileSync as readFileSync9,
+  writeFileSync as writeFileSync7
+} from "node:fs";
+import { join as join12 } from "node:path";
+var SCORED_REPORT_VERSION = "0.1.0";
+var SCORED_REPORT_STEPS = [
+  "plan",
+  "enumerate",
+  "backfill",
+  "ci",
+  "evidence",
+  "timeline",
+  "extract",
+  "score",
+  "report"
+];
+var SCORED_REPORT_TARGET = "cr-0.2.0";
+var SCORED_REPORT_HORIZON_DAYS = 30;
+var SCORED_REPORT_DEFAULTS = Object.freeze({
+  lookbackDays: 365,
+  maxPrs: 2e3
+});
+var DAY_MS3 = 864e5;
+var REPO3 = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+var ScoredReportRefusal = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "ScoredReportRefusal";
+  }
+  code;
+};
+var scoredReportPaths = (outDir, repo) => {
+  const corpus = join12(outDir, "corpus");
+  return {
+    state: join12(outDir, "scored-report-state.json"),
+    manifest: join12(outDir, "manifest.json"),
+    corpus,
+    repoDir: join12(corpus, repo.replace("/", "__")),
+    scoreCache: join12(outDir, "score-cache"),
+    scores: join12(outDir, "scores.json"),
+    report: join12(outDir, "report.json")
+  };
+};
+function chooseLookback(maxDays, maxPrs, count) {
+  const whole = count(maxDays);
+  if (whole <= maxPrs) return { days: maxDays, prs: whole };
+  let low = 1;
+  let lowCount = count(1);
+  let high = maxDays;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    const n = count(mid);
+    if (n <= maxPrs) {
+      low = mid;
+      lowCount = n;
+    } else high = mid;
+  }
+  return { days: low, prs: lowCount };
+}
+function checkConsentRecord(repo, bytes) {
+  let record;
+  try {
+    record = JSON.parse(bytes);
+  } catch {
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record is not valid JSON"
+    );
+  }
+  const r = record;
+  if (!record || typeof record !== "object" || ["who", "repo", "when", "disclosure_version"].some(
+    (key) => typeof r[key] !== "string" || !r[key].trim()
+  ))
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record needs who, repo, when and disclosure_version"
+    );
+  if (repoKey(r.repo) !== repoKey(repo))
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record is for another repository"
+    );
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(r.when) || !Number.isFinite(Date.parse(r.when)))
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record needs an ISO 8601 time with an offset"
+    );
+}
+function scoredReportScanArgs(input) {
+  return [
+    // The corpus steps follow the default branch, so the scan runs in direct mode over the same merges.
+    "report",
+    input.repo,
+    "--integration-mode",
+    "direct",
+    "--as-of",
+    input.asOf,
+    "--lookback-days",
+    String(input.lookbackDays),
+    // The scan otherwise clamps a longer window to 730 days and reports on part of the scores.
+    "--max-lookback-days",
+    String(Math.max(730, input.lookbackDays)),
+    "--max-prs",
+    String(input.maxPrs),
+    "--report-v2",
+    "--retrospective-scores",
+    input.scores,
+    "--retrospective-scores-sha256",
+    input.scoresSha256,
+    "--retrospective-target",
+    input.target ?? SCORED_REPORT_TARGET,
+    "--retrospective-horizon",
+    String(input.horizonDays ?? SCORED_REPORT_HORIZON_DAYS),
+    ...input.exclusionArgs,
+    "--out",
+    input.out,
+    ...input.stateDir ? ["--state-dir", input.stateDir] : ["--no-state"],
+    "--wait-on-rate-limit"
+  ];
+}
+var sha256File = (path4) => createHash11("sha256").update(readFileSync9(path4)).digest("hex");
+function runScoredReport(opts, deps) {
+  const repo = opts.repo;
+  if (!REPO3.test(repo))
+    throw new ScoredReportRefusal(
+      "invalid_repo",
+      "expected a GitHub owner/name"
+    );
+  const asOfMs = Date.parse(opts.asOf);
+  const lookbackDays = opts.lookbackDays ?? SCORED_REPORT_DEFAULTS.lookbackDays;
+  const maxPrs = opts.maxPrs ?? SCORED_REPORT_DEFAULTS.maxPrs;
+  if (!Number.isFinite(asOfMs))
+    throw new ScoredReportRefusal(
+      "invalid_option",
+      "as-of must be an ISO 8601 time"
+    );
+  if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || !Number.isInteger(maxPrs) || maxPrs < 1)
+    throw new ScoredReportRefusal(
+      "invalid_option",
+      "lookback days and max PRs must be positive whole numbers"
+    );
+  if (!Number.isFinite(opts.capUsd) || opts.capUsd < 0)
+    throw new ScoredReportRefusal(
+      "invalid_option",
+      "the spending cap must be a non-negative number of dollars"
+    );
+  const asOf = new Date(asOfMs).toISOString();
+  if (opts.exclusion.size === 0)
+    throw new ScoredReportRefusal(
+      "membership_unverifiable",
+      "no training exclusion list was supplied, so the repository cannot be shown to be unseen"
+    );
+  if (opts.exclusion.has(repo))
+    throw new ScoredReportRefusal(
+      "in_training_or_holdout",
+      `${repo} is in the training or held-out data and cannot be reported as unseen`
+    );
+  mkdirSync7(opts.outDir, { recursive: true });
+  if (deps.insideGitWorkTree(opts.outDir))
+    throw new ScoredReportRefusal(
+      "out_inside_git",
+      "--out holds PR text and must be outside any git work tree"
+    );
+  const paths = scoredReportPaths(opts.outDir, repo);
+  const requested = {
+    lookback_days: lookbackDays,
+    max_prs: maxPrs,
+    target: SCORED_REPORT_TARGET,
+    horizon_days: SCORED_REPORT_HORIZON_DAYS
+  };
+  const state2 = existsSync9(paths.state) ? JSON.parse(readFileSync9(paths.state, "utf8")) : {
+    version: SCORED_REPORT_VERSION,
+    repo,
+    as_of: asOf,
+    requested,
+    plan: null,
+    steps: {},
+    scoring: null,
+    totals: { wall_ms: 0, cost_usd: 0 }
+  };
+  if (repoKey(state2.repo) !== repoKey(repo) || state2.as_of !== asOf || JSON.stringify(state2.requested) !== JSON.stringify(requested))
+    throw new ScoredReportRefusal(
+      "state_mismatch",
+      `${paths.state} belongs to ${state2.repo} as of ${state2.as_of} with other settings; use a new --out`
+    );
+  const save = () => {
+    state2.totals = {
+      wall_ms: Object.values(state2.steps).reduce(
+        (sum, step) => sum + step.wall_ms,
+        0
+      ),
+      cost_usd: state2.scoring?.spent_usd ?? 0
+    };
+    writeFileSync7(paths.state, `${JSON.stringify(state2, null, 2)}
+`);
+  };
+  const stamp = () => new Date(deps.now()).toISOString();
+  const finished = (step, output) => !opts.force && state2.steps[step]?.status === "done" && existsSync9(output);
+  if (!state2.plan || !finished("plan", paths.manifest)) {
+    const started = deps.now();
+    const visibility = deps.visibility(repo);
+    if (visibility === "private") {
+      if (!opts.consent)
+        throw new ScoredReportRefusal(
+          "consent_required",
+          `${repo} is private: scoring sends PR text to a model provider and needs the owner's consent record (--consent)`
+        );
+      let bytes;
+      try {
+        bytes = readFileSync9(opts.consent, "utf8");
+      } catch {
+        throw new ScoredReportRefusal(
+          "consent_invalid",
+          "the consent record cannot be read"
+        );
+      }
+      checkConsentRecord(repo, bytes);
+    }
+    const until = new Date(asOfMs);
+    const chosen = state2.plan ? { days: state2.plan.lookback_days, prs: state2.plan.merged_prs_in_window } : chooseLookback(
+      lookbackDays,
+      maxPrs,
+      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS3), until)
+    );
+    if (chosen.days < lookbackDays)
+      deps.log(
+        `window shortened to ${chosen.days} days: the last ${lookbackDays} days hold more than ${maxPrs} merged PRs`
+      );
+    const manifest = oneRepoManifest(repo, {
+      from: new Date(asOfMs - chosen.days * DAY_MS3),
+      until
+    });
+    writeFileSync7(paths.manifest, `${JSON.stringify(manifest, null, 2)}
+`);
+    state2.plan = {
+      visibility,
+      lookback_days: chosen.days,
+      merged_prs_in_window: chosen.prs,
+      collect_from: `${manifest.window.merged_from}T00:00:00Z`,
+      collect_until: `${manifest.window.merged_until}T00:00:00Z`
+    };
+    state2.steps.plan = {
+      status: "done",
+      wall_ms: deps.now() - started,
+      at: stamp()
+    };
+    save();
+  }
+  const plan = state2.plan;
+  if (plan.visibility === "private" && !opts.consent)
+    throw new ScoredReportRefusal(
+      "consent_required",
+      `${repo} is private: scoring needs the owner's consent record (--consent)`
+    );
+  const corpusArgs = [
+    "--manifest",
+    paths.manifest,
+    "--cache-dir",
+    paths.corpus,
+    "--repo",
+    repo
+  ];
+  const features = (step) => [
+    "corpus-features",
+    ...corpusArgs,
+    "--step",
+    step,
+    "--ci-capture-from",
+    plan.collect_from
+  ];
+  const collect = [
+    [
+      "enumerate",
+      ["corpus-enumerate", ...corpusArgs],
+      join12(paths.repoDir, "enumeration.json")
+    ],
+    [
+      "backfill",
+      ["corpus-backfill", ...corpusArgs],
+      join12(paths.repoDir, "repo.git")
+    ],
+    ["ci", features("ci"), paths.repoDir],
+    ["evidence", features("evidence"), join12(paths.repoDir, "feature-evidence")],
+    ["timeline", features("timeline"), join12(paths.repoDir, "feature-evidence")],
+    ["extract", features("extract"), join12(paths.repoDir, "features.jsonl.gz")]
+  ];
+  const run = (step, output, exec, partialOn = null) => {
+    deps.log(`${step} ${repo}`);
+    const started = deps.now();
+    const result2 = exec();
+    const status = result2.exitCode === 0 && existsSync9(output) ? "done" : result2.exitCode === partialOn ? "partial" : "failed";
+    state2.steps[step] = {
+      status,
+      wall_ms: (state2.steps[step]?.status === "partial" ? state2.steps[step].wall_ms : 0) + (deps.now() - started),
+      exit_code: result2.exitCode,
+      at: stamp(),
+      ...status === "done" ? {} : { detail: result2.stderrTail.slice(-400) }
+    };
+    save();
+    return status;
+  };
+  for (const [step, args, output] of collect) {
+    if (finished(step, output)) continue;
+    if (run(step, output, () => deps.runCli(args)) !== "done")
+      return { exitCode: 1, state: state2 };
+    for (const later2 of SCORED_REPORT_STEPS.slice(
+      SCORED_REPORT_STEPS.indexOf(step) + 1
+    ))
+      delete state2.steps[later2];
+    save();
+  }
+  if (!finished("score", paths.scores)) {
+    const readHeader = () => {
+      if (!existsSync9(paths.scores)) return null;
+      const file = JSON.parse(readFileSync9(paths.scores, "utf8"));
+      return { header: file.header, rows: file.rows.length };
+    };
+    const hasCache = existsSync9(paths.scoreCache) && readdirSync3(paths.scoreCache).length > 0;
+    for (; ; ) {
+      const before = readHeader();
+      const passCap = before ? Math.max(0, opts.capUsd - (before.header.spend?.window_usd ?? 0)) : hasCache ? 0 : opts.capUsd;
+      const status = run(
+        "score",
+        paths.scores,
+        () => deps.runScorer([
+          "--repo",
+          repo,
+          "--visibility",
+          plan.visibility,
+          ...opts.consent ? ["--consent", opts.consent] : [],
+          "--corpus",
+          paths.corpus,
+          "--model",
+          opts.model,
+          "--from",
+          plan.collect_from,
+          "--until",
+          plan.collect_until,
+          "--cache-dir",
+          paths.scoreCache,
+          "--cap-usd",
+          String(passCap),
+          "--out",
+          paths.scores
+        ]),
+        2
+      );
+      const after = status === "failed" ? null : readHeader();
+      if (after) {
+        const paid = after.header.spend?.window_usd ?? 0;
+        state2.scoring = {
+          scores_sha256: sha256File(paths.scores),
+          rows: after.rows,
+          spent_usd: paid,
+          window_usd: paid,
+          model_file_sha256: after.header.model_file_sha256 ?? null
+        };
+        save();
+        if (paid > opts.capUsd + 1e-9) {
+          deps.log(
+            `scoring has cost $${paid.toFixed(2)}, over the $${opts.capUsd} cap; nothing more is requested`
+          );
+          return { exitCode: 2, state: state2 };
+        }
+      }
+      if (status === "done") break;
+      if (status === "failed" || !after) return { exitCode: 1, state: state2 };
+      const left = opts.capUsd - (after.header.spend?.window_usd ?? 0);
+      const progressed = !before || (after.header.unresolved_readings ?? 0) < (before.header.unresolved_readings ?? Infinity);
+      const reservation = after.header.spend?.reservation_usd_per_row ?? 0;
+      if (!progressed || reservation <= 0 || left < reservation) {
+        deps.log(
+          `scoring stopped at the $${opts.capUsd} cap with ${after.header.unresolved_readings ?? "?"} readings left; a higher --cap-usd with the same --out resumes it`
+        );
+        return { exitCode: 2, state: state2 };
+      }
+    }
+    delete state2.steps.report;
+    save();
+  }
+  if (opts.report === false) return { exitCode: 0, state: state2 };
+  if (!finished("report", paths.report)) {
+    const args = scoredReportScanArgs({
+      repo,
+      asOf,
+      lookbackDays: plan.lookback_days,
+      maxPrs,
+      scores: paths.scores,
+      scoresSha256: sha256File(paths.scores),
+      exclusionArgs: opts.exclusionArgs,
+      out: paths.report,
+      // A scan of 2,000 PRs takes minutes of GitHub calls: a failed one resumes.
+      stateDir: join12(opts.outDir, "scan-state")
+    });
+    if (run("report", paths.report, () => deps.runCli(args)) !== "done")
+      return { exitCode: 1, state: state2 };
+  }
+  return { exitCode: 0, state: state2 };
+}
+
+// src/scored-report/cli.ts
+var SCORED_REPORT_COMMANDS = ["report-scored"];
+var STEP_TIMEOUT_MS = 6 * 60 * 60 * 1e3;
+var OPTIONS2 = {
+  out: { type: "string" },
+  model: { type: "string" },
+  "pipeline-dir": { type: "string" },
+  python: { type: "string" },
+  "cap-usd": { type: "string" },
+  consent: { type: "string" },
+  "as-of": { type: "string" },
+  "lookback-days": { type: "string" },
+  "max-prs": { type: "string" },
+  "exclude-corpus-manifest": { type: "string", multiple: true },
+  "exclude-hashes": { type: "string" },
+  force: { type: "boolean" },
+  "no-report": { type: "boolean" }
+};
+function loadExclusionLists(manifests, hashes) {
+  const exclusion = new TrainingExclusion();
+  const args = [];
+  for (const path4 of manifests) {
+    exclusion.addCorpusManifest(
+      JSON.parse(readFileSync10(path4, "utf8"))
+    );
+    args.push("--exclude-corpus-manifest", path4);
+  }
+  if (hashes) {
+    exclusion.addHashedList(
+      JSON.parse(readFileSync10(hashes, "utf8"))
+    );
+    args.push("--exclude-hashes", hashes);
+  }
+  return { exclusion, args };
+}
+var tail = (text) => (text ?? "").split("\n").slice(-6).join("\n");
+function defaultScoredReportDeps(input) {
+  const cliPath = fileURLToPath(new URL("../cli.js", import.meta.url));
+  const env = { ...input.env };
+  if (!env.GITHUB_TOKEN) {
+    try {
+      env.GITHUB_TOKEN = execFileSync2("gh", ["auth", "token"], {
+        encoding: "utf8"
+      }).trim();
+    } catch {
+    }
+  }
+  const venv = join13(input.pipelineDir, "venv", "bin", "python");
+  const python = input.python ?? (existsSync10(venv) ? venv : "python3");
+  const spawn = (command, args, cwd) => {
+    const r = spawnSync2(command, [...args], {
+      env,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: STEP_TIMEOUT_MS,
+      ...cwd ? { cwd } : {}
+    });
+    if (r.error)
+      return { exitCode: 1, stderrTail: `did not finish: ${r.error.message}` };
+    return { exitCode: r.status ?? 1, stderrTail: tail(r.stderr) };
+  };
+  const gh = (args) => execFileSync2("gh", args, {
+    encoding: "utf8",
+    env,
+    stdio: ["ignore", "pipe", "pipe"]
+  }).trim();
+  return {
+    visibility: (repo) => gh(["api", `repos/${repo}`, "--jq", ".private"]) === "true" ? "private" : "public",
+    countMergedPrs: (repo, from, until) => {
+      const range = `${from.toISOString().slice(0, 19)}Z..${until.toISOString().slice(0, 19)}Z`;
+      return Number(
+        gh([
+          "api",
+          "graphql",
+          "-f",
+          "query=query($q:String!){search(query:$q,type:ISSUE,first:1){issueCount}}",
+          "-f",
+          `q=repo:${repo} is:pr is:merged merged:${range}`,
+          "--jq",
+          ".data.search.issueCount"
+        ])
+      );
+    },
+    runCli: (args) => spawn(process.execPath, [cliPath, ...args]),
+    runScorer: (args) => spawn(
+      python,
+      [
+        join13(input.pipelineDir, "scripts", "arbiter", "rework_risk.py"),
+        "score",
+        ...args
+      ],
+      input.pipelineDir
+    ),
+    insideGitWorkTree: (dir) => spawnSync2("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], {
+      encoding: "utf8"
+    }).stdout?.trim() === "true",
+    now: () => Date.now(),
+    log: input.log
+  };
+}
+function runScoredReportCli(command, argv, io) {
+  const fail2 = (message) => {
+    io.writeStderr(`error: ${message}
+`);
+    return { exitCode: 2 };
+  };
+  if (!SCORED_REPORT_COMMANDS.includes(command))
+    return fail2(`unknown command ${command}`);
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs4({
+      args: [...argv],
+      options: OPTIONS2,
+      strict: true,
+      allowPositionals: true
+    }));
+  } catch (error) {
+    return fail2(error.message);
+  }
+  const path4 = (key) => typeof values[key] === "string" ? resolve6(io.cwd, values[key]) : void 0;
+  const repo = positionals[0];
+  const outDir = path4("out");
+  const model = path4("model");
+  const pipelineDir = path4("pipeline-dir");
+  if (positionals.length !== 1 || !repo || !outDir || !model || !pipelineDir || typeof values["cap-usd"] !== "string")
+    return fail2(
+      "report-scored needs <owner/name>, --out <dir>, --model <file>, --pipeline-dir <dir> and --cap-usd <dollars>"
+    );
+  if (!existsSync10(model))
+    return fail2("--model must point to the fitted model file");
+  if (!existsSync10(join13(pipelineDir, "scripts", "arbiter", "rework_risk.py")))
+    return fail2(
+      "--pipeline-dir must be a hokusai-data-pipeline checkout with scripts/arbiter/rework_risk.py"
+    );
+  const whole = (key) => values[key] === void 0 ? void 0 : Number(values[key]);
+  let lists;
+  try {
+    lists = loadExclusionLists(
+      (values["exclude-corpus-manifest"] ?? []).map(
+        (p) => resolve6(io.cwd, p)
+      ),
+      path4("exclude-hashes")
+    );
+  } catch (error) {
+    return fail2(`unreadable exclusion list: ${error.message}`);
+  }
+  const consent = path4("consent");
+  const lookbackDays = whole("lookback-days");
+  const maxPrs = whole("max-prs");
+  try {
+    const { exitCode, state: state2 } = runScoredReport(
+      {
+        repo,
+        outDir,
+        model,
+        capUsd: Number(values["cap-usd"]),
+        asOf: typeof values["as-of"] === "string" ? values["as-of"] : (/* @__PURE__ */ new Date()).toISOString(),
+        exclusion: lists.exclusion,
+        exclusionArgs: lists.args,
+        ...lookbackDays !== void 0 ? { lookbackDays } : {},
+        ...maxPrs !== void 0 ? { maxPrs } : {},
+        ...consent ? { consent } : {},
+        force: values.force === true,
+        report: values["no-report"] !== true
+      },
+      defaultScoredReportDeps({
+        env: io.env,
+        pipelineDir,
+        ...typeof values.python === "string" ? { python: values.python } : {},
+        log: (line) => io.writeStderr(`${line}
+`)
+      })
+    );
+    const failed = Object.entries(state2.steps).find(
+      ([, step]) => step.status === "failed"
+    );
+    if (failed)
+      io.writeStderr(
+        `error: step ${failed[0]} failed${failed[1].detail ? `:
+${failed[1].detail}` : ""}
+`
+      );
+    io.writeStdout(
+      `${JSON.stringify({ repo: state2.repo, as_of: state2.as_of, lookback_days: state2.plan?.lookback_days ?? null, steps: Object.fromEntries(Object.entries(state2.steps).map(([name, step]) => [name, step.status])), scoring: state2.scoring, totals: state2.totals, report: exitCode === 0 && values["no-report"] !== true ? scoredReportPaths(outDir, repo).report : null })}
+`
+    );
+    return { exitCode: exitCode === 0 ? 0 : exitCode === 2 ? 4 : 3 };
+  } catch (error) {
+    if (error instanceof ScoredReportRefusal)
+      return fail2(`${error.code}: ${error.message}`);
+    return fail2(error.message);
+  }
+}
+
 // src/example-reports/cli.ts
 var SCAN_TIMEOUT_MS = 4 * 60 * 60 * 1e3;
 var EXAMPLE_COMMANDS = ["example-review", "example-batch"];
-var OPTIONS2 = {
+var OPTIONS3 = {
   report: { type: "string" },
   rescan: { type: "string" },
   page: { type: "string" },
@@ -17792,16 +18482,23 @@ var OPTIONS2 = {
   "as-of": { type: "string" },
   roles: { type: "string" },
   force: { type: "boolean" },
-  "no-rescan": { type: "boolean" }
+  "no-rescan": { type: "boolean" },
+  model: { type: "string" },
+  "pipeline-dir": { type: "string" },
+  "cap-usd": { type: "string" },
+  python: { type: "string" },
+  "lookback-days": { type: "string" },
+  "max-prs": { type: "string" }
 };
-var sha256File = (p) => createHash11("sha256").update(readFileSync9(p)).digest("hex");
-var readJson = (p) => JSON.parse(readFileSync9(p, "utf8"));
+var sha256File2 = (p) => createHash12("sha256").update(readFileSync11(p)).digest("hex");
+var readJson = (p) => JSON.parse(readFileSync11(p, "utf8"));
 function loadExclusion(manifest, manifestPath) {
   const ex = new TrainingExclusion();
   let root = dirname3(manifestPath);
-  for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync9(resolve6(root, rel))); i++) root = dirname3(root);
-  for (const rel of manifest.exclude_corpus_manifests) ex.addCorpusManifest(readJson(resolve6(root, rel)));
-  return ex;
+  for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync11(resolve7(root, rel))); i++) root = dirname3(root);
+  const paths = manifest.exclude_corpus_manifests.map((rel) => resolve7(root, rel));
+  for (const path4 of paths) ex.addCorpusManifest(readJson(path4));
+  return { exclusion: ex, paths };
 }
 function runExampleCli(command, argv, io) {
   if (!EXAMPLE_COMMANDS.includes(command)) {
@@ -17813,17 +18510,17 @@ function runExampleCli(command, argv, io) {
   let manifest;
   let manifestPath;
   try {
-    ({ values } = parseArgs4({ args: [...argv], options: OPTIONS2, strict: true, allowPositionals: false }));
+    ({ values } = parseArgs5({ args: [...argv], options: OPTIONS3, strict: true, allowPositionals: false }));
     if (typeof values.manifest !== "string") throw new Error(`${command} needs --manifest <example manifest>`);
-    manifestPath = resolve6(io.cwd, values.manifest);
+    manifestPath = resolve7(io.cwd, values.manifest);
     manifest = parseExampleManifest(readJson(manifestPath), DEFAULT_REPORT_POLICY.min_reworked_for_retrospective);
   } catch (error) {
     io.writeStderr(`error: ${error.message}
 `);
     return { exitCode: 2 };
   }
-  const exclusion = loadExclusion(manifest, manifestPath);
-  const path4 = (k) => typeof values[k] === "string" ? resolve6(io.cwd, values[k]) : void 0;
+  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
+  const path4 = (k) => typeof values[k] === "string" ? resolve7(io.cwd, values[k]) : void 0;
   if (command === "example-review") {
     const reportPath = path4("report");
     if (!reportPath || typeof values.repo !== "string") {
@@ -17837,13 +18534,13 @@ function runExampleCli(command, argv, io) {
       expectedRepo: values.repo,
       exclusion,
       ...rescanPath ? { rescan: readJson(rescanPath) } : {},
-      ...pagePath ? { pageText: htmlToText(readFileSync9(pagePath, "utf8")) } : {},
+      ...pagePath ? { pageText: htmlToText(readFileSync11(pagePath, "utf8")) } : {},
       expectedVersions: { scanner: SCAN_VERSION }
     });
     const out = `${JSON.stringify(result2, null, 2)}
 `;
     const outPath = path4("out");
-    if (outPath) writeFileSync7(outPath, out);
+    if (outPath) writeFileSync8(outPath, out);
     else io.writeStdout(out);
     for (const c of result2.checks) io.writeStderr(`${c.passed ? "pass" : "FAIL"} ${c.code}${c.detail ? `: ${c.detail}` : ""}
 `);
@@ -17859,11 +18556,27 @@ function runExampleCli(command, argv, io) {
   }
   const probe = readJson(probePath);
   const asOf = typeof values["as-of"] === "string" ? new Date(values["as-of"]).toISOString() : probe.as_of;
-  const cliPath = fileURLToPath(new URL("../cli.js", import.meta.url));
+  const cliPath = fileURLToPath2(new URL("../cli.js", import.meta.url));
+  const modelPath = path4("model");
+  const pipelineDir = path4("pipeline-dir");
+  const scoringGiven = [modelPath, pipelineDir, values["cap-usd"]].filter((v) => v !== void 0).length;
+  if (scoringGiven !== 0 && scoringGiven !== 3) {
+    io.writeStderr("error: scoring needs --model, --pipeline-dir and --cap-usd together\n");
+    return { exitCode: 2 };
+  }
+  const scoring = modelPath && pipelineDir ? { model: modelPath, pipelineDir, capUsd: Number(values["cap-usd"]) } : null;
+  if (scoring && (!existsSync11(scoring.model) || !existsSync11(join14(scoring.pipelineDir, "scripts", "arbiter", "rework_risk.py")) || !Number.isFinite(scoring.capUsd) || scoring.capUsd < 0)) {
+    io.writeStderr("error: --model must be the fitted model file, --pipeline-dir a hokusai-data-pipeline checkout, and --cap-usd a number of dollars\n");
+    return { exitCode: 2 };
+  }
+  const whole = (key, fallback) => typeof values[key] === "string" ? Number(values[key]) : fallback;
+  const lookbackDays = whole("lookback-days", SCORED_REPORT_DEFAULTS.lookbackDays);
+  const maxPrs = whole("max-prs", SCORED_REPORT_DEFAULTS.maxPrs);
+  const exclusionArgs = exclusionPaths.flatMap((p) => ["--exclude-corpus-manifest", p]);
   const env = { ...io.env };
   if (!env.GITHUB_TOKEN) {
     try {
-      env.GITHUB_TOKEN = execFileSync2("gh", ["auth", "token"], { encoding: "utf8" }).trim();
+      env.GITHUB_TOKEN = execFileSync3("gh", ["auth", "token"], { encoding: "utf8" }).trim();
     } catch {
     }
   }
@@ -17882,10 +18595,11 @@ function runExampleCli(command, argv, io) {
         labeller_version: SCAN_CONTRACT.labellerVersion,
         normalization_version: SCAN_CONTRACT.normalizationVersion,
         report_policy: DEFAULT_REPORT_POLICY.policy_version,
-        model: null,
-        label_definition: null,
-        manifest_sha256: sha256File(manifestPath),
-        probe_sha256: sha256File(probePath)
+        model: scoring ? { version: "rework-risk/0.2.0", file_sha256: sha256File2(scoring.model) } : null,
+        label_definition: scoring ? SCORED_REPORT_TARGET : null,
+        ...scoring ? { scoring: { cap_usd_per_repo: scoring.capUsd, lookback_days: lookbackDays, max_prs: maxPrs } } : {},
+        manifest_sha256: sha256File2(manifestPath),
+        probe_sha256: sha256File2(probePath)
       },
       force: values.force === true,
       rescan: values["no-rescan"] !== true,
@@ -17894,14 +18608,32 @@ function runExampleCli(command, argv, io) {
     {
       // Example repos merge PRs into the default branch (the probe's base_is_default bar), so the scan runs in direct mode.
       // One large scan can spend most of an hour's REST budget, so scans wait out rate limits rather than lose their work.
-      runScan: (repo, at3, outPath) => {
-        const r = spawnSync2(process.execPath, [cliPath, "report", repo, "--integration-mode", "direct", "--as-of", at3, "--out", outPath, "--no-state", "--wait-on-rate-limit"], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
+      runScan: (repo, at3, outPath, scored) => {
+        const args = scored ? scoredReportScanArgs({ repo, asOf: at3, lookbackDays: scored.lookbackDays, maxPrs, scores: scored.scores, scoresSha256: scored.scoresSha256, exclusionArgs, out: outPath }) : ["report", repo, "--integration-mode", "direct", "--as-of", at3, "--out", outPath, "--no-state", "--wait-on-rate-limit"];
+        const r = spawnSync3(process.execPath, [cliPath, ...args], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
         if (r.error) return { exitCode: 1, stderrTail: `scan did not finish: ${r.error.message}` };
         return { exitCode: r.status ?? 1, stderrTail: (r.stderr ?? "").split("\n").slice(-5).join("\n") };
       },
+      ...scoring ? {
+        runScore: (repo, at3, dir, force) => {
+          try {
+            const { exitCode, state: scoredState } = runScoredReport(
+              { repo, outDir: dir, asOf: at3, capUsd: scoring.capUsd, model: scoring.model, exclusion, exclusionArgs, lookbackDays, maxPrs, report: false, force },
+              defaultScoredReportDeps({ env, pipelineDir: scoring.pipelineDir, ...typeof values.python === "string" ? { python: values.python } : {}, log: (line) => io.writeStderr(`  ${line}
+`) })
+            );
+            const failed = Object.entries(scoredState.steps).find(([, step]) => step.status !== "done");
+            const base = { wallMs: scoredState.totals.wall_ms, costUsd: scoredState.totals.cost_usd };
+            if (exitCode !== 0 || !scoredState.scoring || !scoredState.plan) return { ...base, status: exitCode === 2 ? "partial" : "failed", detail: failed ? `${failed[0]}: ${failed[1].detail ?? failed[1].status}` : "scoring did not finish" };
+            return { ...base, status: "done", scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days } };
+          } catch (error) {
+            return { status: "failed", wallMs: 0, costUsd: 0, detail: error instanceof ScoredReportRefusal ? `${error.code}: ${error.message}` : error.message };
+          }
+        }
+      } : {},
       rateLimit: () => {
         try {
-          const raw = execFileSync2("gh", ["api", "rate_limit"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+          const raw = execFileSync3("gh", ["api", "rate_limit"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
           const r = JSON.parse(raw).resources;
           const tight = [r.core, r.graphql].sort((a, b) => a.remaining - b.remaining)[0];
           return { remaining: tight.remaining, resetAt: tight.reset * 1e3 };
@@ -17917,7 +18649,8 @@ function runExampleCli(command, argv, io) {
   );
   const rows = Object.values(state2.repos).map((r) => {
     const t = (s) => s?.wall_ms === void 0 ? "\u2013" : `${Math.round(s.wall_ms / 1e3)}s`;
-    return `| ${r.repo} | ${r.steps.scan?.status ?? "\u2013"} ${t(r.steps.scan)} | ${r.steps.rescan?.status ?? "\u2013"} ${t(r.steps.rescan)} | ${r.steps.score?.status ?? "\u2013"} | ${r.review ? r.review.passed ? r.review.borderline ? "pass (borderline)" : "pass" : `fail: ${r.review.failed.join(", ")}` : "\u2013"} |`;
+    const cost = r.steps.score?.cost_usd === void 0 ? "" : ` $${r.steps.score.cost_usd.toFixed(2)}`;
+    return `| ${r.repo} | ${r.steps.scan?.status ?? "\u2013"} ${t(r.steps.scan)} | ${r.steps.rescan?.status ?? "\u2013"} ${t(r.steps.rescan)} | ${r.steps.score?.status ?? "\u2013"} ${t(r.steps.score)}${cost} | ${r.review ? r.review.passed ? r.review.borderline ? "pass (borderline)" : "pass" : `fail: ${r.review.failed.join(", ")}` : "\u2013"} |`;
   });
   io.writeStdout(["| repo | scan | rescan | score | review |", "|---|---|---|---|---|", ...rows].join("\n") + "\n");
   return { exitCode: 0 };
@@ -17998,7 +18731,7 @@ import * as os from "node:os";
 import * as path3 from "node:path";
 
 // src/retrospective/results.ts
-var DAY_MS3 = 864e5;
+var DAY_MS4 = 864e5;
 var keyOf = (pr2) => `${pr2.pr_number}:${pr2.merge_sha}`;
 var ordered2 = (reasons2) => REPORT_SUPPRESSION_REASONS.filter((reason) => reasons2.includes(reason));
 function deriveRetrospectiveTarget(pr2, target2, horizonDays, labels) {
@@ -18040,7 +18773,7 @@ function deriveRetrospectiveTarget(pr2, target2, horizonDays, labels) {
   const asOf = Date.parse(labels.envelope.as_of);
   if (!Number.isFinite(merged) || !Number.isFinite(asOf))
     return state2("missing");
-  if (merged + horizonDays * DAY_MS3 > asOf) return state2("immature");
+  if (merged + horizonDays * DAY_MS4 > asOf) return state2("immature");
   return state2("mature", row.corrective);
 }
 function cell2(n, value, k, reasons2) {
@@ -18691,9 +19424,9 @@ function enumerateWindow(options) {
 // src/orchestrate/state.ts
 import * as fs2 from "node:fs";
 import * as path2 from "node:path";
-import { createHash as createHash12 } from "node:crypto";
+import { createHash as createHash13 } from "node:crypto";
 function scanConfigHash(config) {
-  return createHash12("sha256").update(stableJson(config)).digest("hex");
+  return createHash13("sha256").update(stableJson(config)).digest("hex");
 }
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -18787,11 +19520,11 @@ function writeScanState(dir, versions, lastSeenMergeSha, rows) {
 // src/orchestrate/merge-evidence.ts
 import { mkdtempSync as mkdtempSync2, rmSync as rmSync4 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join13 } from "node:path";
-import { spawnSync as spawnSync3 } from "node:child_process";
+import { join as join16 } from "node:path";
+import { spawnSync as spawnSync4 } from "node:child_process";
 var TEXT_DESCRIPTOR_FIELDS = 3;
-var DAY_MS4 = 864e5;
-var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS4) * DAY_MS4 + DAY_MS4);
+var DAY_MS5 = 864e5;
+var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS5) * DAY_MS5 + DAY_MS5);
 function unavailableMergeEvidence(prs) {
   return {
     rows: prs.map((pr2) => ({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) })),
@@ -18822,9 +19555,9 @@ function rebaseMatches(repoDir, evidence3, commits) {
     const ids = [];
     for (const oid of oids) {
       if (!/^[0-9a-f]{40}$/i.test(oid)) return null;
-      const diff = spawnSync3("git", ["--no-lazy-fetch", "-C", repoDir, "show", "--format=", "--no-ext-diff", "--no-renames", "--binary", oid], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+      const diff = spawnSync4("git", ["--no-lazy-fetch", "-C", repoDir, "show", "--format=", "--no-ext-diff", "--no-renames", "--binary", oid], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
       if (diff.status !== 0) return null;
-      const patch = spawnSync3("git", ["patch-id", "--stable"], { input: diff.stdout, encoding: "utf8" });
+      const patch = spawnSync4("git", ["patch-id", "--stable"], { input: diff.stdout, encoding: "utf8" });
       const id2 = patch.stdout?.trim().split(/\s+/)[0];
       if (patch.status !== 0 || !id2 || !/^[0-9a-f]{40}$/.test(id2)) return null;
       ids.push(id2);
@@ -18848,9 +19581,9 @@ function collectMergeEvidence(input) {
   const repo = `${target2.owner}/${target2.repo}`;
   const prNumbers = new Set(input.prs.map((pr2) => pr2.pr_number));
   const records = enumerateCorpusRepo({ repo, branch: sha2, defaultBranchNames: [target2.integrationBranch], from: input.from, until: corpusUntil(input.to) }, { runGit: runGit3, graphql }).records.filter((record) => prNumbers.has(record.pr_number));
-  const temp = mkdtempSync2(join13(tmpdir2(), "hokusai-evidence-"));
+  const temp = mkdtempSync2(join16(tmpdir2(), "hokusai-evidence-"));
   try {
-    const index = buildHistoryIndex(target2.repoDir, sha2, join13(temp, "index"), new Set(records.map((record) => record.merge_sha)));
+    const index = buildHistoryIndex(target2.repoDir, sha2, join16(temp, "index"), new Set(records.map((record) => record.merge_sha)));
     const missing = { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: 0 };
     const rows = records.map((record) => {
       const evidence3 = input.capture ? input.capture(record.pr_number) : capturePrEvidence(repo, record.pr_number, graphql);
@@ -18996,7 +19729,7 @@ function collectCorrectiveLabels(input) {
 }
 
 // src/retrospective/scorer.ts
-import { createHash as createHash13 } from "node:crypto";
+import { createHash as createHash14 } from "node:crypto";
 var HEAD_ARTIFACT_SCHEMA = "hokusai-head-artifact/fixture-1";
 var SPLIT_MANIFEST_SCHEMA = "hokusai-split-manifest/fixture-1";
 var [CONTRACT_ID, CONTRACT_VERSION] = REWORK_RISK_FEATURE_MANIFEST_VERSION.split("/");
@@ -19071,7 +19804,7 @@ var SPLITS = ["leave_repo_out", "time_split"];
 var MAX_INPUTS = 64;
 var matches = (pattern, value) => typeof value === "string" && pattern.test(value);
 var isTimestamp = (value) => matches(TIMESTAMP, value) && Number.isFinite(Date.parse(value));
-var sha2564 = (bytes) => createHash13("sha256").update(bytes).digest("hex");
+var sha2564 = (bytes) => createHash14("sha256").update(bytes).digest("hex");
 var later = (a, b) => Date.parse(a) >= Date.parse(b) ? a : b;
 function parseJson(bytes) {
   try {
@@ -19130,8 +19863,8 @@ function parseEnvelope(value) {
     model: value.model
   };
 }
-var DAY_MS5 = 864e5;
-var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS5 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
+var DAY_MS6 = 864e5;
+var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS6 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
 function parseTraining(value, trainedAt, horizonDays) {
   if (!hasExactly(value, [
     "corpus_id",
@@ -19431,12 +20164,12 @@ function loadRetrospectiveScorer(input) {
 }
 
 // src/retrospective/precomputed.ts
-import { createHash as createHash14 } from "node:crypto";
+import { createHash as createHash15 } from "node:crypto";
 var PRECOMPUTED_SCORES_SCHEMA = "rework_risk_scores/1.1.0";
 var PRECOMPUTED_ARTIFACT_FORMAT = "rework-risk-model-joblib";
 var CORPUS_ID = "rework-risk-development";
 var HEAD_REF2 = "head-1";
-var DAY_MS6 = 864e5;
+var DAY_MS7 = 864e5;
 var ScoreAfterMergeError = class extends Error {
   constructor(prNumber) {
     super(`The score for PR #${prNumber} was built for a time after it merged`);
@@ -19495,7 +20228,7 @@ function loadPrecomputedScores(input) {
     failed.add("artifact_missing");
     return unavailable3();
   }
-  if (createHash14("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
+  if (createHash15("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
     failed.add("digest_mismatch");
     return unavailable3();
   }
@@ -19540,7 +20273,7 @@ function loadPrecomputedScores(input) {
   const labelsObservedBy = timestamp2(target2.label_as_of);
   const trainedAt = timestamp2(model.training_dataset_created_at);
   const repoCount = header.training_repository_count;
-  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2563.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS6 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
+  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2563.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS7 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
     failed.add("training_provenance_invalid");
   if (header.split !== "leave-repo-out") failed.add("split_unsupported");
   if (!input.membership || input.membership.size === 0)
@@ -20064,6 +20797,7 @@ shadow-report    --data-dir <path> [--window-days 30] [--horizon-days 30]
 
 corpus-enumerate --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
                  (HOK-3022 corpus; prs.jsonl in the cache holds raw titles/bodies and stays local)
+corpus-backfill  --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
 corpus-label     --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
                  (S2 v1.1.0 rows per enumerated PR \xD7 14/30/60 into <cache>/<repo>/s2.jsonl)
 corpus-corrective --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
@@ -20084,7 +20818,7 @@ corpus-calibration-screen --gold <gold.json> (--out <blank sheet> | --sheet <fil
                  (write or grade the auditor screening test; HOK-3269)
 corpus-calibration-topup --sample <private dir> --plan <plan.json> --gold <gold.json>
                  (audit top-up under a later plan: re-derive audit flags, write the blank top-up sheet with new hidden rows; HOK-3269)
-corpus-features  --manifest <cohort.json> --cache-dir <path> --step ci|evidence|extract|manifest [--repo <owner/name>] [--out <file>]
+corpus-features  --manifest <cohort.json> --cache-dir <path> --step ci|evidence|timeline|extract|manifest [--repo <owner/name>] [--out <file>] [--ci-capture-from <iso>]
                  (merge-time feature rows per enumerated PR; raw evidence stays local; HOK-3023)
 corpus-feature-replay --manifest <cohort.json> --cache-dir <path> --exclude-slice <slice.json> --out <private dir> [--seed <hex>]
                  (leakage replay on sampled development-repo PRs; stdout holds pooled counts only; HOK-3023)
@@ -20093,6 +20827,11 @@ corpus-feature-audit --columns <columns.json> [--allow-segments] | --print-manif
 
 example-review   --report <json> --repo <owner/name> --manifest <example manifest> [--rescan <json>] [--page <html>] [--out <json>]
                  (automated honesty checks on one example report; exit 1 means it cannot be published; HOK-3515)
+report-scored    <owner/name> --out <dir outside git> --model <fitted model> --pipeline-dir <hokusai-data-pipeline>
+                 --cap-usd <dollars> (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)
+                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
+                 (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
+                  see docs/arbiter/scored-report.md)
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
                  (scan, re-scan and review every eligible repo of a batch; resumable; HOK-3515)
 `;
@@ -20163,6 +20902,10 @@ function runScanCli(argv, io) {
       });
       return { exitCode: result2.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
+    if (command === "report-scored") {
+      const result2 = runScoredReportCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
+      return { exitCode: result2.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
+    }
     if (command.startsWith("example-")) {
       const result2 = runExampleCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
       return { exitCode: result2.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
@@ -20176,7 +20919,7 @@ function runScanCli(argv, io) {
     }
     let values;
     try {
-      ({ values } = parseArgs5({ args: [...rest], options: OPTION_SPEC, strict: true, allowPositionals: false }));
+      ({ values } = parseArgs6({ args: [...rest], options: OPTION_SPEC, strict: true, allowPositionals: false }));
     } catch (error) {
       throw new ScanInputError(error.message);
     }
@@ -20234,9 +20977,9 @@ function runScanCli(argv, io) {
     if (outSpec === "-") {
       io.writeStdout(output);
     } else {
-      outputPath = resolve7(outSpec);
-      mkdirSync8(dirname5(outputPath), { recursive: true });
-      writeFileSync9(outputPath, output);
+      outputPath = resolve8(outSpec);
+      mkdirSync9(dirname5(outputPath), { recursive: true });
+      writeFileSync10(outputPath, output);
     }
     context.summaryLines.unshift(`contract ${scanContractVersion()}`, `rows ${rowCount}`);
     return { exitCode: EXIT_OK, rowCount, outputPath, summaryLines: context.summaryLines };
@@ -20278,7 +21021,7 @@ function parseRetrospectivePin(values, reportV2) {
   if (![14, 30, 60].includes(horizon3)) throw new ScanInputError("--retrospective-horizon must be 14, 30 or 60");
   const read = (name, path4 = values[name]) => {
     try {
-      return new Uint8Array(readFileSync11(resolve7(path4)));
+      return new Uint8Array(readFileSync13(resolve8(path4)));
     } catch {
       throw new ScanInputError(`--${name} must point to a readable file`);
     }
@@ -20315,7 +21058,7 @@ async function runReportCli(argv, io) {
   try {
     let parsed;
     try {
-      parsed = parseArgs5({ args: [...argv], options: OPTION_SPEC, strict: true, allowPositionals: true });
+      parsed = parseArgs6({ args: [...argv], options: OPTION_SPEC, strict: true, allowPositionals: true });
     } catch (error) {
       throw new ScanInputError(error.message);
     }
@@ -20337,7 +21080,7 @@ async function runReportCli(argv, io) {
     let repoDir;
     if (values.repo) repoDir = resolveRepoDir(values.repo);
     else if (!offline && targetFromPositional?.url) {
-      temporaryRepo = mkdtempSync4(join15(tmpdir4(), "hokusai-report-"));
+      temporaryRepo = mkdtempSync4(join18(tmpdir4(), "hokusai-report-"));
       const result2 = execArgvCommand("git", ["clone", "--no-tags", targetFromPositional.url, temporaryRepo], { env: context.token ? { ...process.env, GH_TOKEN: context.token } : process.env });
       if (result2.exitCode !== 0) throw new ScanUpstreamError("Unable to clone the public repository");
       repoDir = temporaryRepo;
@@ -20395,7 +21138,7 @@ async function runReportCli(argv, io) {
     const configPath = values["attribution-config"];
     if (configPath) {
       try {
-        attributionConfig = JSON.parse(readFileSync11(resolve7(configPath), "utf8"));
+        attributionConfig = JSON.parse(readFileSync13(resolve8(configPath), "utf8"));
       } catch {
         throw new ScanInputError("--attribution-config must point to valid JSON");
       }
@@ -20406,7 +21149,7 @@ async function runReportCli(argv, io) {
       if (error instanceof AttributionConfigError) throw new ScanInputError(error.message);
       throw error;
     }
-    const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join15(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
+    const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join18(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
     const reportV2 = values["report-v2"] === true;
     const pin = parseRetrospectivePin(values, reportV2);
     if (reportV2 && values.contribute === true) throw new ScanInputError("--contribute sends arbiter_report/v1 and cannot be combined with --report-v2");
@@ -20426,14 +21169,14 @@ async function runReportCli(argv, io) {
     } } } : {} });
     const output = reportV2 && retrospective ? emitReportV2(draft, retrospective) : emitReport(draft);
     const outSpec = values.out ?? "-";
-    const outputPath = outSpec === "-" ? null : resolve7(outSpec);
+    const outputPath = outSpec === "-" ? null : resolve8(outSpec);
     if (values.contribute === true) {
       const built = buildContributionPayload(JSON.parse(output));
       if (values["dry-run"] === true) {
         if (outSpec === "-") io.writeStdout(built.body);
         else {
-          mkdirSync8(dirname5(outputPath), { recursive: true });
-          writeFileSync9(outputPath, built.body);
+          mkdirSync9(dirname5(outputPath), { recursive: true });
+          writeFileSync10(outputPath, built.body);
         }
       } else {
         const apiKeyName = validateTokenEnvName(values["api-key-env"] ?? "HOKUSAI_API_KEY");
@@ -20442,14 +21185,14 @@ async function runReportCli(argv, io) {
         const transport = (input, init) => fetch(input, init);
         await submitReport(transport, built, { baseUrl: io.env.HOKUSAI_BASE_URL ?? "https://api.hokus.ai", apiKey });
         if (outSpec !== "-") {
-          mkdirSync8(dirname5(outputPath), { recursive: true });
-          writeFileSync9(outputPath, output);
+          mkdirSync9(dirname5(outputPath), { recursive: true });
+          writeFileSync10(outputPath, output);
         }
       }
     } else if (outSpec === "-") io.writeStdout(output);
     else {
-      mkdirSync8(dirname5(outputPath), { recursive: true });
-      writeFileSync9(outputPath, output);
+      mkdirSync9(dirname5(outputPath), { recursive: true });
+      writeFileSync10(outputPath, output);
     }
     try {
       saveState?.();
@@ -20486,8 +21229,8 @@ function parseGithubTarget(value) {
   return { owner: match[1], repo: match[2], url: `https://github.com/${match[1]}/${match[2]}.git` };
 }
 function resolveRepoDir(raw) {
-  const repoDir = resolve7(validateRepoDir(raw));
-  if (!existsSync11(repoDir) || !statSync4(repoDir).isDirectory()) {
+  const repoDir = resolve8(validateRepoDir(raw));
+  if (!existsSync13(repoDir) || !statSync4(repoDir).isDirectory()) {
     throw new ScanInputError("--repo path does not exist");
   }
   const inside = execArgvCommand("git", ["-C", repoDir, "rev-parse", "--is-inside-work-tree"]);

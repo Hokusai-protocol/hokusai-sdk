@@ -8,6 +8,9 @@
  *   prs.jsonl         CorpusPrRecord rows — LOCAL ONLY: carries titles and bodies
  *   enumeration.json  stats only (no raw content); safe to publish
  *
+ * `hokusai-scan corpus-backfill` (HOK-3552) fetches every blob of an enumerated repo and nothing
+ * else. A run that needs diffs but not S2 labels (a scored report) uses it instead of corpus-label.
+ *
  * `hokusai-scan corpus-label` (HOK-3266) then labels an enumerated repo:
  *   git backfill      fetches every blob once, so diffs never lazy-fetch
  *   graphql/          cross-reference batches cached alongside enumeration
@@ -123,10 +126,12 @@ const OPTIONS = {
   sheet: { type: 'string' },
   definition: { type: 'string' },
   step: { type: 'string' },
+  'ci-capture-from': { type: 'string' },
 } as const;
 
 export const CORPUS_COMMANDS = [
   'corpus-enumerate',
+  'corpus-backfill',
   'corpus-label',
   'corpus-corrective',
   'corpus-corrective-derive',
@@ -299,7 +304,7 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
     return { exitCode: 2 };
   }
   if (command === 'corpus-feature-audit') return runFeatureAudit(argv, io);
-  type Values = { manifest?: string; 'cache-dir'?: string; repo?: string; 'as-of'?: string; out?: string; notes?: string; plan?: string; 'exclude-slice'?: string; 'exclude-sample'?: string[]; seed?: string; sample?: string; gold?: string; sheet?: string; definition?: string; step?: string };
+  type Values = { manifest?: string; 'cache-dir'?: string; repo?: string; 'as-of'?: string; out?: string; notes?: string; plan?: string; 'exclude-slice'?: string; 'exclude-sample'?: string[]; seed?: string; sample?: string; gold?: string; sheet?: string; definition?: string; step?: string; 'ci-capture-from'?: string };
   let values: Values;
   let entries: CohortRepo[];
   let manifestBytes: Buffer;
@@ -431,10 +436,17 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
       io.writeStderr('error: corpus-features --step manifest needs --out <file>\n');
       return { exitCode: 2 };
     }
+    const ciCaptureFrom = values['ci-capture-from'];
+    if (ciCaptureFrom !== undefined && !Number.isFinite(Date.parse(ciCaptureFrom))) {
+      io.writeStderr('error: --ci-capture-from must be an ISO-8601 timestamp\n');
+      return { exitCode: 2 };
+    }
     return runCorpusFeatures({
       step,
       entries,
       cacheRoot,
+      // Records sort as ISO strings, so the bound is normalized to the same form.
+      ...(ciCaptureFrom !== undefined ? { ciCaptureFrom: new Date(ciCaptureFrom).toISOString().replace('.000Z', 'Z') } : {}),
       cohortSha256: createHash('sha256').update(manifestBytes).digest('hex'),
       ...(values.out ? { out: resolve(io.cwd, values.out) } : {}),
       graphql,
@@ -442,6 +454,22 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
       io,
       log,
     });
+  }
+  if (command === 'corpus-backfill') {
+    let failures = 0;
+    for (const entry of entries) {
+      try {
+        const gitDir = join(cacheRoot, entry.repo.replace('/', '__'), 'repo.git');
+        if (!existsSync(gitDir)) throw new Error('not enumerated yet; run corpus-enumerate first');
+        backfillBlobs(entry.repo, (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER }), log);
+        io.writeStdout(`${JSON.stringify({ repo: entry.repo, backfilled: true })}\n`);
+      } catch (error) {
+        failures++;
+        io.writeStdout(`${JSON.stringify({ repo: entry.repo, error: (error as Error).message })}\n`);
+        log(`error: ${entry.repo}: ${(error as Error).message}`);
+      }
+    }
+    return { exitCode: failures ? 3 : 0 };
   }
   if (command === 'corpus-label' || command === 'corpus-corrective') {
     const asOf = values['as-of'] ? new Date(values['as-of']) : new Date();
@@ -482,6 +510,13 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
   return { exitCode: failures ? 3 : 0 };
 }
 
+/** Fetch every blob of a blobless clone once, so later diffs never lazy-fetch. Safe to repeat. */
+function backfillBlobs(repo: string, runGit: GitRunner, log: (line: string) => void): void {
+  log(`info: ${repo}: backfilling blobs`);
+  const backfill = runGit(['backfill']);
+  if (backfill.exitCode !== 0) throw new Error(`git backfill failed: ${backfill.stderr.trim().split('\n').pop()}`);
+}
+
 function runLabel(
   entries: CohortRepo[],
   cacheRoot: string,
@@ -505,9 +540,7 @@ function runLabel(
         .map((line) => JSON.parse(line) as CorpusPrRecord);
       const gitDir = join(repoDir, 'repo.git');
       const runGit: GitRunner = (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER });
-      log(`info: ${entry.repo}: backfilling blobs`);
-      const backfill = runGit(['backfill']);
-      if (backfill.exitCode !== 0) throw new Error(`git backfill failed: ${backfill.stderr.trim().split('\n').pop()}`);
+      backfillBlobs(entry.repo, runGit, log);
       log(`info: ${entry.repo}: prefetching cross-references for ${records.length} PRs`);
       const crossReferences = prefetchCrossReferences(entry.repo, records.map((r) => r.pr_number), graphql, fileCache(join(repoDir, 'graphql')));
       log(`info: ${entry.repo}: labelling`);

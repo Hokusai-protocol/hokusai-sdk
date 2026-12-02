@@ -8121,7 +8121,6 @@ var RETROSPECTIVE_TARGETS = Object.freeze(
   Object.keys(CORRECTIVE_REWORK_DEFINITIONS)
 );
 var RETROSPECTIVE_SEGMENTS = ["all", "agent_attributed"];
-var RETROSPECTIVE_PERIODS = ["all", "after_reader_cutoff"];
 var RETROSPECTIVE_CALIBRATION_KINDS = [
   "portable",
   "repo_calibrated"
@@ -8204,15 +8203,13 @@ var head = reportSchemaKit.obj({
   target,
   horizon_days: horizon2,
   score_direction: { const: "higher_is_riskier" },
-  reader: reportSchemaKit.nullable(reportSchemaKit.obj({ model: reportSchemaKit.modelId, knowledge_cutoff: reportSchemaKit.date })),
   training: reportSchemaKit.obj({
     corpus_id: reportSchemaKit.id,
-    dataset_version: reportSchemaKit.nullable(reportSchemaKit.semver),
-    dataset_sha256: reportSchemaKit.nullable(sha256),
+    dataset_version: reportSchemaKit.semver,
     repo_count: reportSchemaKit.int(1),
     repo_membership: reportSchemaKit.en(["excluded", "included"]),
     split: reportSchemaKit.en(["leave_repo_out", "time_split"]),
-    split_manifest_sha256: reportSchemaKit.nullable(sha256),
+    split_manifest_sha256: sha256,
     rows_merged_before: reportSchemaKit.timestamp,
     labels_observed_by: reportSchemaKit.timestamp
   }),
@@ -8243,7 +8240,6 @@ var result = reportSchemaKit.obj({
   horizon_days: horizon2,
   calibration_ref: reportSchemaKit.id,
   segment: reportSchemaKit.en(RETROSPECTIVE_SEGMENTS),
-  period: reportSchemaKit.en(RETROSPECTIVE_PERIODS),
   basis: { const: "out_of_sample_prediction" },
   status: reportSchemaKit.en(["shown", "suppressed"]),
   suppression_reasons: reportSchemaKit.reasons,
@@ -8263,8 +8259,7 @@ var result = reportSchemaKit.obj({
   not_evaluable: counted(TARGET_NOT_EVALUABLE_REASONS),
   precision: reportSchemaKit.cell,
   recall: reportSchemaKit.cell,
-  flag_rate: reportSchemaKit.cell,
-  base_rate: reportSchemaKit.cell
+  flag_rate: reportSchemaKit.cell
 });
 var keptProps = without(v1.properties, ["retrospective", "model_provenance"]);
 var ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({

@@ -78,7 +78,7 @@ export function landingMessage(record: CorpusPrRecord, index: HistoryIndex): str
   return record.batched ? null : index.landingMessages.get(record.merge_sha) ?? null;
 }
 
-export function extractRepo(repo: string, repoDir: string, writeRows: (path: string, rows: readonly FeatureRow[]) => void, log: (line: string) => void): FeatureSummary {
+export function extractRepo(repo: string, repoDir: string, writeRows: (path: string, rows: readonly FeatureRow[]) => void, log: (line: string) => void, ciCaptureFrom: string = CI_CAPTURE_FROM): FeatureSummary {
   const manifestErrors = validateFeatureManifest(REWORK_RISK_FEATURE_MANIFEST);
   const columnErrors = validateFeatureColumns(MANIFEST_COLUMNS, { allowSegments: true });
   if (manifestErrors.length || columnErrors.length) throw new Error(`manifest failed validation: ${[...manifestErrors, ...columnErrors][0]!.message}`);
@@ -93,7 +93,7 @@ export function extractRepo(repo: string, repoDir: string, writeRows: (path: str
   log(`info: ${repo}: indexing history`);
   const index = buildHistoryIndex(gitDir, `refs/heads/${branch}`, join(repoDir, '.feature-index'), new Set(records.map((record) => record.merge_sha)));
 
-  const ciNumbers = records.filter((record) => record.merged_at >= CI_CAPTURE_FROM).map((record) => record.pr_number);
+  const ciNumbers = records.filter((record) => record.merged_at >= ciCaptureFrom).map((record) => record.pr_number);
   const ci = new Map<number, CiEvidence>();
   for (const chunk of chunkNumbers(ciNumbers)) {
     for (const item of readCapturedBatch<CiEvidence>(repoDir, 'ci', chunk)?.items ?? []) if (item.value) ci.set(item.pr_number, item.value);
@@ -157,12 +157,15 @@ export function runCorpusFeatures(input: {
   cacheRoot: string;
   cohortSha256: string;
   out?: string;
+  /** Earliest merge whose CI is captured and read, as an ISO timestamp. Default: the corpus date. */
+  ciCaptureFrom?: string;
   graphql: GraphqlRunner;
   writeRows: (path: string, rows: readonly FeatureRow[]) => void;
   io: FeatureRunIO;
   log: (line: string) => void;
 }): { exitCode: number } {
   const { step, entries, cacheRoot, io, log } = input;
+  const ciCaptureFrom = input.ciCaptureFrom ?? CI_CAPTURE_FROM;
   const repoDirOf = (repo: string) => join(cacheRoot, repo.replace('/', '__'));
 
   if (step === 'manifest') {
@@ -196,14 +199,14 @@ export function runCorpusFeatures(input: {
     const repoDir = repoDirOf(entry.repo);
     try {
       if (step === 'extract') {
-        const summary = extractRepo(entry.repo, repoDir, input.writeRows, log);
+        const summary = extractRepo(entry.repo, repoDir, input.writeRows, log, ciCaptureFrom);
         io.writeStdout(`${JSON.stringify({ repo: summary.repo, rows: summary.rows, failed_rows: summary.failed_rows, rows_without_evidence: summary.rows_without_evidence })}\n`);
         if (summary.failed_rows) failures++;
         continue;
       }
       const kind: CaptureKind = step;
       const records = readRecords(repoDir);
-      const numbers = (kind === 'ci' ? records.filter((record) => record.merged_at >= CI_CAPTURE_FROM) : records).map((record) => record.pr_number);
+      const numbers = (kind === 'ci' ? records.filter((record) => record.merged_at >= ciCaptureFrom) : records).map((record) => record.pr_number);
       const result = captureRepo(kind, entry.repo, repoDir, numbers, input.graphql, log);
       io.writeStdout(`${JSON.stringify({ repo: entry.repo, step, prs: numbers.length, ...result })}\n`);
       if (result.failed) failures++;

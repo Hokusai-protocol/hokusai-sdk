@@ -7,18 +7,23 @@
  *
  *   example-batch  --manifest <example manifest> --probe <probe.json> --batch <name>
  *                  --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
+ *                  [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo>
+ *                   [--python <bin>] [--lookback-days 365] [--max-prs 2000]]
  *     Scans, re-scans and reviews every eligible repo of the batch. Resumable.
+ *     With a model, each repo is collected and scored first and the scans emit arbiter_report/v2.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { SCAN_CONTRACT } from '../contract.js';
 import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
 import { SCAN_VERSION } from '../version.js';
-import { runExampleBatch } from './batch.js';
+import { runExampleBatch, type ScoreOutcome } from './batch.js';
+import { defaultScoredReportDeps } from '../scored-report/cli.js';
+import { SCORED_REPORT_DEFAULTS, SCORED_REPORT_TARGET, ScoredReportRefusal, runScoredReport, scoredReportPaths, scoredReportScanArgs } from '../scored-report/run.js';
 import { htmlToText, reviewExampleReport } from './review.js';
 import { TrainingExclusion, parseExampleManifest, type ExampleManifest } from './select.js';
 
@@ -47,18 +52,25 @@ const OPTIONS = {
   roles: { type: 'string' },
   force: { type: 'boolean' },
   'no-rescan': { type: 'boolean' },
+  model: { type: 'string' },
+  'pipeline-dir': { type: 'string' },
+  'cap-usd': { type: 'string' },
+  python: { type: 'string' },
+  'lookback-days': { type: 'string' },
+  'max-prs': { type: 'string' },
 } as const;
 
 const sha256File = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex');
 const readJson = (p: string): unknown => JSON.parse(readFileSync(p, 'utf8'));
 
 /** Corpus manifest paths are repo-relative; resolve them from the example manifest's checkout. */
-function loadExclusion(manifest: ExampleManifest, manifestPath: string): TrainingExclusion {
+function loadExclusion(manifest: ExampleManifest, manifestPath: string): { exclusion: TrainingExclusion; paths: string[] } {
   const ex = new TrainingExclusion();
   let root = dirname(manifestPath);
   for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync(resolve(root, rel))); i++) root = dirname(root);
-  for (const rel of manifest.exclude_corpus_manifests) ex.addCorpusManifest(readJson(resolve(root, rel)) as { repos: { repo: string }[]; alternates: { repo: string }[] });
-  return ex;
+  const paths = manifest.exclude_corpus_manifests.map((rel) => resolve(root, rel));
+  for (const path of paths) ex.addCorpusManifest(readJson(path) as { repos: { repo: string }[]; alternates: { repo: string }[] });
+  return { exclusion: ex, paths };
 }
 
 export function runExampleCli(command: string, argv: readonly string[], io: ExampleCliIO): { exitCode: number } {
@@ -78,7 +90,7 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     io.writeStderr(`error: ${(error as Error).message}\n`);
     return { exitCode: 2 };
   }
-  const exclusion = loadExclusion(manifest, manifestPath);
+  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
   const path = (k: keyof typeof OPTIONS) => (typeof values[k] === 'string' ? resolve(io.cwd, values[k]) : undefined);
 
   if (command === 'example-review') {
@@ -116,6 +128,23 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
   const probe = readJson(probePath) as { as_of: string; results: { repo: string; eligible: boolean }[] };
   const asOf = typeof values['as-of'] === 'string' ? new Date(values['as-of']).toISOString() : probe.as_of;
   const cliPath = fileURLToPath(new URL('../cli.js', import.meta.url));
+  // Scoring: the three options are given together or not at all.
+  const modelPath = path('model');
+  const pipelineDir = path('pipeline-dir');
+  const scoringGiven = [modelPath, pipelineDir, values['cap-usd']].filter((v) => v !== undefined).length;
+  if (scoringGiven !== 0 && scoringGiven !== 3) {
+    io.writeStderr('error: scoring needs --model, --pipeline-dir and --cap-usd together\n');
+    return { exitCode: 2 };
+  }
+  const scoring = modelPath && pipelineDir ? { model: modelPath, pipelineDir, capUsd: Number(values['cap-usd']) } : null;
+  if (scoring && (!existsSync(scoring.model) || !existsSync(join(scoring.pipelineDir, 'scripts', 'arbiter', 'rework_risk.py')) || !Number.isFinite(scoring.capUsd) || scoring.capUsd < 0)) {
+    io.writeStderr('error: --model must be the fitted model file, --pipeline-dir a hokusai-data-pipeline checkout, and --cap-usd a number of dollars\n');
+    return { exitCode: 2 };
+  }
+  const whole = (key: 'lookback-days' | 'max-prs', fallback: number) => (typeof values[key] === 'string' ? Number(values[key]) : fallback);
+  const lookbackDays = whole('lookback-days', SCORED_REPORT_DEFAULTS.lookbackDays);
+  const maxPrs = whole('max-prs', SCORED_REPORT_DEFAULTS.maxPrs);
+  const exclusionArgs = exclusionPaths.flatMap((p) => ['--exclude-corpus-manifest', p]);
   const env = { ...io.env };
   if (!env.GITHUB_TOKEN) {
     try {
@@ -139,8 +168,9 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
         labeller_version: SCAN_CONTRACT.labellerVersion,
         normalization_version: SCAN_CONTRACT.normalizationVersion,
         report_policy: DEFAULT_REPORT_POLICY.policy_version,
-        model: null,
-        label_definition: null,
+        model: scoring ? { version: 'rework-risk/0.2.0', file_sha256: sha256File(scoring.model) } : null,
+        label_definition: scoring ? SCORED_REPORT_TARGET : null,
+        ...(scoring ? { scoring: { cap_usd_per_repo: scoring.capUsd, lookback_days: lookbackDays, max_prs: maxPrs } } : {}),
         manifest_sha256: sha256File(manifestPath),
         probe_sha256: sha256File(probePath),
       },
@@ -151,11 +181,32 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     {
       // Example repos merge PRs into the default branch (the probe's base_is_default bar), so the scan runs in direct mode.
       // One large scan can spend most of an hour's REST budget, so scans wait out rate limits rather than lose their work.
-      runScan: (repo, at, outPath) => {
-        const r = spawnSync(process.execPath, [cliPath, 'report', repo, '--integration-mode', 'direct', '--as-of', at, '--out', outPath, '--no-state', '--wait-on-rate-limit'], { env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
+      runScan: (repo, at, outPath, scored) => {
+        const args = scored
+          ? scoredReportScanArgs({ repo, asOf: at, lookbackDays: scored.lookbackDays, maxPrs, scores: scored.scores, scoresSha256: scored.scoresSha256, exclusionArgs, out: outPath })
+          : ['report', repo, '--integration-mode', 'direct', '--as-of', at, '--out', outPath, '--no-state', '--wait-on-rate-limit'];
+        const r = spawnSync(process.execPath, [cliPath, ...args], { env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
         if (r.error) return { exitCode: 1, stderrTail: `scan did not finish: ${r.error.message}` };
         return { exitCode: r.status ?? 1, stderrTail: (r.stderr ?? '').split('\n').slice(-5).join('\n') };
       },
+      ...(scoring
+        ? {
+            runScore: (repo: string, at: string, dir: string, force: boolean): ScoreOutcome => {
+              try {
+                const { exitCode, state: scoredState } = runScoredReport(
+                  { repo, outDir: dir, asOf: at, capUsd: scoring.capUsd, model: scoring.model, exclusion, exclusionArgs, lookbackDays, maxPrs, report: false, force },
+                  defaultScoredReportDeps({ env, pipelineDir: scoring.pipelineDir, ...(typeof values.python === 'string' ? { python: values.python } : {}), log: (line) => io.writeStderr(`  ${line}\n`) }),
+                );
+                const failed = Object.entries(scoredState.steps).find(([, step]) => step.status !== 'done');
+                const base = { wallMs: scoredState.totals.wall_ms, costUsd: scoredState.totals.cost_usd };
+                if (exitCode !== 0 || !scoredState.scoring || !scoredState.plan) return { ...base, status: exitCode === 2 ? 'partial' : 'failed', detail: failed ? `${failed[0]}: ${failed[1].detail ?? failed[1].status}` : 'scoring did not finish' };
+                return { ...base, status: 'done', scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days } };
+              } catch (error) {
+                return { status: 'failed', wallMs: 0, costUsd: 0, detail: error instanceof ScoredReportRefusal ? `${error.code}: ${error.message}` : (error as Error).message };
+              }
+            },
+          }
+        : {}),
       rateLimit: () => {
         try {
           const raw = execFileSync('gh', ['api', 'rate_limit'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
@@ -173,7 +224,8 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
   );
   const rows = Object.values(state.repos).map((r) => {
     const t = (s?: { wall_ms?: number }) => (s?.wall_ms === undefined ? '–' : `${Math.round(s.wall_ms / 1000)}s`);
-    return `| ${r.repo} | ${r.steps.scan?.status ?? '–'} ${t(r.steps.scan)} | ${r.steps.rescan?.status ?? '–'} ${t(r.steps.rescan)} | ${r.steps.score?.status ?? '–'} | ${r.review ? (r.review.passed ? (r.review.borderline ? 'pass (borderline)' : 'pass') : `fail: ${r.review.failed.join(', ')}`) : '–'} |`;
+    const cost = r.steps.score?.cost_usd === undefined ? '' : ` $${r.steps.score.cost_usd.toFixed(2)}`;
+    return `| ${r.repo} | ${r.steps.scan?.status ?? '–'} ${t(r.steps.scan)} | ${r.steps.rescan?.status ?? '–'} ${t(r.steps.rescan)} | ${r.steps.score?.status ?? '–'} ${t(r.steps.score)}${cost} | ${r.review ? (r.review.passed ? (r.review.borderline ? 'pass (borderline)' : 'pass') : `fail: ${r.review.failed.join(', ')}`) : '–'} |`;
   });
   io.writeStdout(['| repo | scan | rescan | score | review |', '|---|---|---|---|---|', ...rows].join('\n') + '\n');
   return { exitCode: 0 };
