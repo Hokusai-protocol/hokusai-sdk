@@ -1,7 +1,9 @@
 # One command from a repository to a scored report (HOK-3552)
 
-**Status: built and tested with simulated scoring. No live report has been
-generated with it yet.** The report it writes is the proposed
+**Status: built and tested with simulated scoring. One real report exists,
+built by the report step from an existing scores file (HOK-3549's readings of
+one public repository). The command has not yet run end to end with paid
+scoring.** The report it writes is the proposed
 `arbiter_report/v2`, which the site (HOK-2828) and the store (HOK-3217) have
 not accepted, so nothing should consume the output yet.
 
@@ -151,6 +153,21 @@ every run and is passed to the scorer, which checks it again.
 Titles, bodies and diffs exist only under `<out>/corpus/` and
 `<out>/score-cache/`. `--out` inside a git work tree is refused. The scores
 file and the report hold numbers and hashes. Nothing is uploaded.
+
+## Known gaps
+
+- **PRs that share a landing commit.** The report scan has one row per commit
+  that landed on the default branch. The scorer has one row per PR. When
+  several PRs land in one commit, the report keeps one of them. In the first
+  real report 50 of 2,000 scored PRs were left out this way, 27 of them
+  flagged, and 48 merged after the reader's cutoff.
+- **A wider window needs a new directory.** The scan's checkpoint only extends
+  forward in time. The command refuses a changed window in the same `--out`
+  for this reason.
+- **Small after-cutoff samples.** A rate is shown only with at least 20
+  reverted or repaired PRs. One repository's months since the reader's cutoff
+  rarely have that many, so the after-cutoff rates are usually suppressed and
+  only the counts are given.
 
 ## Not here
 
