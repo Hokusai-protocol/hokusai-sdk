@@ -43,6 +43,7 @@ hokusai-scan report-scored owner/name \
 | `--consent`                          | The owner's consent record. Required for a private repository                         |
 | `--as-of`                            | The report's clock. Default: now                                                      |
 | `--lookback-days`, `--max-prs`       | The window. Defaults: 365 days, 2,000 PRs                                             |
+| `--min-age-days`                     | The window ends this many days before `--as-of`. Default: 30, the outcome horizon     |
 | `--python`                           | The interpreter for the scorer. Default: the checkout's `venv`, else `python3`        |
 | `--force`                            | Re-run finished steps. Paid readings still come from the scorer's cache               |
 | `--no-report`                        | Stop after scoring                                                                    |
@@ -80,10 +81,13 @@ scan that GitHub interrupts resumes too.
 the corrective-rework detection it already runs for any pinned head
 ([retrospective-scan.md](retrospective-scan.md)). The scorer needs no labels.
 
-**The window.** The report covers `--lookback-days` back from `--as-of`. If
-GitHub counts more than `--max-prs` merged PRs in it, the window is shortened
-to the longest one that fits, so collection and model spend are bounded before
-they start. The choice is stored and reused on every later run. Text is
+**The window.** The report covers PRs merged from `--lookback-days` before
+`--as-of` to `--min-age-days` before it. The default end is 30 days back, so
+every PR in the report is old enough to have a 30-day outcome. With an end at
+the clock, a busy repository's 2,000 most recent PRs can all be too new to
+have one. If GitHub counts more than `--max-prs` merged PRs in the window, its
+start is moved later until they fit, so collection and model spend are bounded
+before they start. Outcomes are still observed up to `--as-of`. The choice is stored and reused on every later run. Text is
 collected in whole UTC days around the window. CI is captured from the
 window's first day (`--ci-capture-from`), not from the corpus's fixed date.
 

@@ -4,7 +4,7 @@
  *
  *   report-scored <owner/name> --out <dir outside git> --model <fitted model> --pipeline-dir <hokusai-data-pipeline>
  *                 --cap-usd <dollars> (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)
- *                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--max-prs 2000]
+ *                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--min-age-days 30] [--max-prs 2000]
  *                 [--python <bin>] [--force] [--no-report]
  *     Exit 0 when the report is written, 2 on bad input or a refusal,
  *     4 when scoring stopped at the cap (run again to resume), 3 when a step failed.
@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { TrainingExclusion } from '../example-reports/select.js';
 import {
+  SCORED_REPORT_DEFAULTS,
   ScoredReportRefusal,
   runScoredReport,
   scoredReportPaths,
@@ -43,6 +44,7 @@ const OPTIONS = {
   consent: { type: 'string' },
   'as-of': { type: 'string' },
   'lookback-days': { type: 'string' },
+  'min-age-days': { type: 'string' },
   'max-prs': { type: 'string' },
   'exclude-corpus-manifest': { type: 'string', multiple: true },
   'exclude-hashes': { type: 'string' },
@@ -208,7 +210,7 @@ export function runScoredReportCli(
     return fail(
       '--pipeline-dir must be a hokusai-data-pipeline checkout with scripts/arbiter/rework_risk.py',
     );
-  const whole = (key: 'lookback-days' | 'max-prs') =>
+  const whole = (key: 'lookback-days' | 'max-prs' | 'min-age-days') =>
     values[key] === undefined ? undefined : Number(values[key]);
   let lists: ReturnType<typeof loadExclusionLists>;
   try {
@@ -224,6 +226,8 @@ export function runScoredReportCli(
   const consent = path('consent');
   const lookbackDays = whole('lookback-days');
   const maxPrs = whole('max-prs');
+  // A backtest needs outcomes: by default the window ends one horizon before the clock.
+  const minAgeDays = whole('min-age-days') ?? SCORED_REPORT_DEFAULTS.minAgeDays;
   try {
     const { exitCode, state } = runScoredReport(
       {
@@ -239,6 +243,7 @@ export function runScoredReportCli(
         exclusionArgs: lists.args,
         ...(lookbackDays !== undefined ? { lookbackDays } : {}),
         ...(maxPrs !== undefined ? { maxPrs } : {}),
+        minAgeDays,
         ...(consent ? { consent } : {}),
         force: values.force === true,
         report: values['no-report'] !== true,
@@ -258,7 +263,7 @@ export function runScoredReportCli(
         `error: step ${failed[0]} failed${failed[1].detail ? `:\n${failed[1].detail}` : ''}\n`,
       );
     io.writeStdout(
-      `${JSON.stringify({ repo: state.repo, as_of: state.as_of, lookback_days: state.plan?.lookback_days ?? null, steps: Object.fromEntries(Object.entries(state.steps).map(([name, step]) => [name, step.status])), scoring: state.scoring, totals: state.totals, report: exitCode === 0 && values['no-report'] !== true ? scoredReportPaths(outDir, repo).report : null })}\n`,
+      `${JSON.stringify({ repo: state.repo, as_of: state.as_of, lookback_days: state.plan?.lookback_days ?? null, min_age_days: state.plan?.min_age_days ?? 0, steps: Object.fromEntries(Object.entries(state.steps).map(([name, step]) => [name, step.status])), scoring: state.scoring, totals: state.totals, report: exitCode === 0 && values['no-report'] !== true ? scoredReportPaths(outDir, repo).report : null })}\n`,
     );
     return { exitCode: exitCode === 0 ? 0 : exitCode === 2 ? 4 : 3 };
   } catch (error) {

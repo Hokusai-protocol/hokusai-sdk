@@ -57,6 +57,8 @@ export const SCORED_REPORT_HORIZON_DAYS = 30;
 export const SCORED_REPORT_DEFAULTS = Object.freeze({
   lookbackDays: 365,
   maxPrs: 2000,
+  /** What `hokusai-scan report-scored` uses: the window ends one horizon before the clock. */
+  minAgeDays: SCORED_REPORT_HORIZON_DAYS,
 });
 
 const DAY_MS = 86_400_000;
@@ -71,8 +73,10 @@ export interface ScoredStepState {
 }
 export interface ScoredReportPlan {
   visibility: 'public' | 'private';
-  /** The window the report covers: `lookback_days` back from `as_of`. */
+  /** The window the report covers starts `lookback_days` before `as_of`. */
   lookback_days: number;
+  /** It ends this many days before `as_of`. Absent in older state files: 0. */
+  min_age_days?: number;
   /** Merged PRs GitHub counts in that window, on any branch. An upper bound on the report's PRs. */
   merged_prs_in_window: number;
   /** The corpus window, in whole UTC days around the report's window. */
@@ -85,6 +89,8 @@ export interface ScoredReportState {
   as_of: string;
   requested: {
     lookback_days: number;
+    /** Absent in older state files: 0. */
+    min_age_days?: number;
     max_prs: number;
     target: string;
     horizon_days: number;
@@ -124,6 +130,8 @@ export interface ScoredReportOptions {
   outDir: string;
   asOf: string;
   lookbackDays?: number;
+  /** The window ends this many days before `asOf`, so every PR in it can have an outcome. Default 0. */
+  minAgeDays?: number;
   maxPrs?: number;
   /** The most the report's readings may cost, in dollars, over every run into this directory. */
   capUsd: number;
@@ -175,17 +183,19 @@ export const scoredReportPaths = (outDir: string, repo: string) => {
 
 /**
  * The longest lookback, up to `maxDays`, whose merged-PR count fits `maxPrs`.
- * The count only grows with the window, so a binary search finds it.
+ * The count only grows with the window, so a binary search finds it. `minDays`
+ * is the shortest lookback that holds any window at all.
  */
 export function chooseLookback(
   maxDays: number,
   maxPrs: number,
   count: (days: number) => number,
+  minDays = 1,
 ): { days: number; prs: number } {
   const whole = count(maxDays);
   if (whole <= maxPrs) return { days: maxDays, prs: whole };
-  let low = 1;
-  let lowCount = count(1);
+  let low = minDays;
+  let lowCount = count(minDays);
   let high = maxDays;
   while (high - low > 1) {
     const mid = Math.floor((low + high) / 2);
@@ -241,6 +251,8 @@ export function scoredReportScanArgs(input: {
   repo: string;
   asOf: string;
   lookbackDays: number;
+  /** The window ends this many days before `asOf`. Default 0. */
+  minAgeDays?: number;
   maxPrs: number;
   scores: string;
   scoresSha256: string;
@@ -264,6 +276,7 @@ export function scoredReportScanArgs(input: {
     // The scan otherwise clamps a longer window to 730 days and reports on part of the scores.
     '--max-lookback-days',
     String(Math.max(730, input.lookbackDays)),
+    ...(input.minAgeDays ? ['--min-age-days', String(input.minAgeDays)] : []),
     '--max-prs',
     String(input.maxPrs),
     '--report-v2',
@@ -300,6 +313,7 @@ export function runScoredReport(
   const asOfMs = Date.parse(opts.asOf);
   const lookbackDays = opts.lookbackDays ?? SCORED_REPORT_DEFAULTS.lookbackDays;
   const maxPrs = opts.maxPrs ?? SCORED_REPORT_DEFAULTS.maxPrs;
+  const minAgeDays = opts.minAgeDays ?? 0;
   if (!Number.isFinite(asOfMs))
     throw new ScoredReportRefusal(
       'invalid_option',
@@ -309,11 +323,14 @@ export function runScoredReport(
     !Number.isInteger(lookbackDays) ||
     lookbackDays < 1 ||
     !Number.isInteger(maxPrs) ||
-    maxPrs < 1
+    maxPrs < 1 ||
+    !Number.isInteger(minAgeDays) ||
+    minAgeDays < 0 ||
+    minAgeDays >= lookbackDays
   )
     throw new ScoredReportRefusal(
       'invalid_option',
-      'lookback days and max PRs must be positive whole numbers',
+      'lookback days and max PRs must be positive whole numbers, and the minimum age a whole number of days shorter than the lookback',
     );
   if (!Number.isFinite(opts.capUsd) || opts.capUsd < 0)
     throw new ScoredReportRefusal(
@@ -342,6 +359,7 @@ export function runScoredReport(
   const paths = scoredReportPaths(opts.outDir, repo);
   const requested = {
     lookback_days: lookbackDays,
+    min_age_days: minAgeDays,
     max_prs: maxPrs,
     target: SCORED_REPORT_TARGET,
     horizon_days: SCORED_REPORT_HORIZON_DAYS,
@@ -361,7 +379,11 @@ export function runScoredReport(
   if (
     repoKey(state.repo) !== repoKey(repo) ||
     state.as_of !== asOf ||
-    JSON.stringify(state.requested) !== JSON.stringify(requested)
+    // A state file written before the window could end early has no minimum age: 0.
+    JSON.stringify(
+      { ...state.requested, min_age_days: state.requested.min_age_days ?? 0 },
+      Object.keys(requested).sort(),
+    ) !== JSON.stringify(requested, Object.keys(requested).sort())
   )
     // Another repository, clock or window is another run; their outputs never mix.
     throw new ScoredReportRefusal(
@@ -403,15 +425,19 @@ export function runScoredReport(
       }
       checkConsentRecord(repo, bytes);
     }
-    const until = new Date(asOfMs);
+    const until = new Date(asOfMs - minAgeDays * DAY_MS);
     const chosen = state.plan
       ? { days: state.plan.lookback_days, prs: state.plan.merged_prs_in_window }
-      : chooseLookback(lookbackDays, maxPrs, (days) =>
-          deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS), until),
+      : chooseLookback(
+          lookbackDays,
+          maxPrs,
+          (days) =>
+            deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS), until),
+          minAgeDays + 1,
         );
     if (chosen.days < lookbackDays)
       deps.log(
-        `window shortened to ${chosen.days} days: the last ${lookbackDays} days hold more than ${maxPrs} merged PRs`,
+        `window shortened to start ${chosen.days} days back: from ${lookbackDays} days back it holds more than ${maxPrs} merged PRs`,
       );
     const manifest = oneRepoManifest(repo, {
       from: new Date(asOfMs - chosen.days * DAY_MS),
@@ -421,6 +447,7 @@ export function runScoredReport(
     state.plan = {
       visibility,
       lookback_days: chosen.days,
+      min_age_days: minAgeDays,
       merged_prs_in_window: chosen.prs,
       collect_from: `${manifest.window.merged_from}T00:00:00Z`,
       collect_until: `${manifest.window.merged_until}T00:00:00Z`,
@@ -611,6 +638,7 @@ export function runScoredReport(
       repo,
       asOf,
       lookbackDays: plan.lookback_days,
+      minAgeDays: plan.min_age_days ?? 0,
       maxPrs,
       scores: paths.scores,
       scoresSha256: sha256File(paths.scores),

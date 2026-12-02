@@ -17891,7 +17891,9 @@ var SCORED_REPORT_TARGET = "cr-0.2.0";
 var SCORED_REPORT_HORIZON_DAYS = 30;
 var SCORED_REPORT_DEFAULTS = Object.freeze({
   lookbackDays: 365,
-  maxPrs: 2e3
+  maxPrs: 2e3,
+  /** What `hokusai-scan report-scored` uses: the window ends one horizon before the clock. */
+  minAgeDays: SCORED_REPORT_HORIZON_DAYS
 });
 var DAY_MS3 = 864e5;
 var REPO3 = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
@@ -17915,11 +17917,11 @@ var scoredReportPaths = (outDir, repo) => {
     report: join12(outDir, "report.json")
   };
 };
-function chooseLookback(maxDays, maxPrs, count) {
+function chooseLookback(maxDays, maxPrs, count, minDays = 1) {
   const whole = count(maxDays);
   if (whole <= maxPrs) return { days: maxDays, prs: whole };
-  let low = 1;
-  let lowCount = count(1);
+  let low = minDays;
+  let lowCount = count(minDays);
   let high = maxDays;
   while (high - low > 1) {
     const mid = Math.floor((low + high) / 2);
@@ -17974,6 +17976,7 @@ function scoredReportScanArgs(input) {
     // The scan otherwise clamps a longer window to 730 days and reports on part of the scores.
     "--max-lookback-days",
     String(Math.max(730, input.lookbackDays)),
+    ...input.minAgeDays ? ["--min-age-days", String(input.minAgeDays)] : [],
     "--max-prs",
     String(input.maxPrs),
     "--report-v2",
@@ -18003,15 +18006,16 @@ function runScoredReport(opts, deps) {
   const asOfMs = Date.parse(opts.asOf);
   const lookbackDays = opts.lookbackDays ?? SCORED_REPORT_DEFAULTS.lookbackDays;
   const maxPrs = opts.maxPrs ?? SCORED_REPORT_DEFAULTS.maxPrs;
+  const minAgeDays = opts.minAgeDays ?? 0;
   if (!Number.isFinite(asOfMs))
     throw new ScoredReportRefusal(
       "invalid_option",
       "as-of must be an ISO 8601 time"
     );
-  if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || !Number.isInteger(maxPrs) || maxPrs < 1)
+  if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || !Number.isInteger(maxPrs) || maxPrs < 1 || !Number.isInteger(minAgeDays) || minAgeDays < 0 || minAgeDays >= lookbackDays)
     throw new ScoredReportRefusal(
       "invalid_option",
-      "lookback days and max PRs must be positive whole numbers"
+      "lookback days and max PRs must be positive whole numbers, and the minimum age a whole number of days shorter than the lookback"
     );
   if (!Number.isFinite(opts.capUsd) || opts.capUsd < 0)
     throw new ScoredReportRefusal(
@@ -18038,6 +18042,7 @@ function runScoredReport(opts, deps) {
   const paths = scoredReportPaths(opts.outDir, repo);
   const requested = {
     lookback_days: lookbackDays,
+    min_age_days: minAgeDays,
     max_prs: maxPrs,
     target: SCORED_REPORT_TARGET,
     horizon_days: SCORED_REPORT_HORIZON_DAYS
@@ -18052,7 +18057,11 @@ function runScoredReport(opts, deps) {
     scoring: null,
     totals: { wall_ms: 0, cost_usd: 0 }
   };
-  if (repoKey(state2.repo) !== repoKey(repo) || state2.as_of !== asOf || JSON.stringify(state2.requested) !== JSON.stringify(requested))
+  if (repoKey(state2.repo) !== repoKey(repo) || state2.as_of !== asOf || // A state file written before the window could end early has no minimum age: 0.
+  JSON.stringify(
+    { ...state2.requested, min_age_days: state2.requested.min_age_days ?? 0 },
+    Object.keys(requested).sort()
+  ) !== JSON.stringify(requested, Object.keys(requested).sort()))
     throw new ScoredReportRefusal(
       "state_mismatch",
       `${paths.state} belongs to ${state2.repo} as of ${state2.as_of} with other settings; use a new --out`
@@ -18090,15 +18099,16 @@ function runScoredReport(opts, deps) {
       }
       checkConsentRecord(repo, bytes);
     }
-    const until = new Date(asOfMs);
+    const until = new Date(asOfMs - minAgeDays * DAY_MS3);
     const chosen = state2.plan ? { days: state2.plan.lookback_days, prs: state2.plan.merged_prs_in_window } : chooseLookback(
       lookbackDays,
       maxPrs,
-      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS3), until)
+      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS3), until),
+      minAgeDays + 1
     );
     if (chosen.days < lookbackDays)
       deps.log(
-        `window shortened to ${chosen.days} days: the last ${lookbackDays} days hold more than ${maxPrs} merged PRs`
+        `window shortened to start ${chosen.days} days back: from ${lookbackDays} days back it holds more than ${maxPrs} merged PRs`
       );
     const manifest = oneRepoManifest(repo, {
       from: new Date(asOfMs - chosen.days * DAY_MS3),
@@ -18109,6 +18119,7 @@ function runScoredReport(opts, deps) {
     state2.plan = {
       visibility,
       lookback_days: chosen.days,
+      min_age_days: minAgeDays,
       merged_prs_in_window: chosen.prs,
       collect_from: `${manifest.window.merged_from}T00:00:00Z`,
       collect_until: `${manifest.window.merged_until}T00:00:00Z`
@@ -18258,6 +18269,7 @@ function runScoredReport(opts, deps) {
       repo,
       asOf,
       lookbackDays: plan.lookback_days,
+      minAgeDays: plan.min_age_days ?? 0,
       maxPrs,
       scores: paths.scores,
       scoresSha256: sha256File(paths.scores),
@@ -18284,6 +18296,7 @@ var OPTIONS2 = {
   consent: { type: "string" },
   "as-of": { type: "string" },
   "lookback-days": { type: "string" },
+  "min-age-days": { type: "string" },
   "max-prs": { type: "string" },
   "exclude-corpus-manifest": { type: "string", multiple: true },
   "exclude-hashes": { type: "string" },
@@ -18422,6 +18435,7 @@ function runScoredReportCli(command, argv, io) {
   const consent = path4("consent");
   const lookbackDays = whole("lookback-days");
   const maxPrs = whole("max-prs");
+  const minAgeDays = whole("min-age-days") ?? SCORED_REPORT_DEFAULTS.minAgeDays;
   try {
     const { exitCode, state: state2 } = runScoredReport(
       {
@@ -18434,6 +18448,7 @@ function runScoredReportCli(command, argv, io) {
         exclusionArgs: lists.args,
         ...lookbackDays !== void 0 ? { lookbackDays } : {},
         ...maxPrs !== void 0 ? { maxPrs } : {},
+        minAgeDays,
         ...consent ? { consent } : {},
         force: values.force === true,
         report: values["no-report"] !== true
@@ -18456,7 +18471,7 @@ ${failed[1].detail}` : ""}
 `
       );
     io.writeStdout(
-      `${JSON.stringify({ repo: state2.repo, as_of: state2.as_of, lookback_days: state2.plan?.lookback_days ?? null, steps: Object.fromEntries(Object.entries(state2.steps).map(([name, step]) => [name, step.status])), scoring: state2.scoring, totals: state2.totals, report: exitCode === 0 && values["no-report"] !== true ? scoredReportPaths(outDir, repo).report : null })}
+      `${JSON.stringify({ repo: state2.repo, as_of: state2.as_of, lookback_days: state2.plan?.lookback_days ?? null, min_age_days: state2.plan?.min_age_days ?? 0, steps: Object.fromEntries(Object.entries(state2.steps).map(([name, step]) => [name, step.status])), scoring: state2.scoring, totals: state2.totals, report: exitCode === 0 && values["no-report"] !== true ? scoredReportPaths(outDir, repo).report : null })}
 `
     );
     return { exitCode: exitCode === 0 ? 0 : exitCode === 2 ? 4 : 3 };
@@ -20433,6 +20448,7 @@ async function runReportScan(target2, deps, options) {
   if (requested > maxLookback) deps.onDiagnostic?.(`warn: lookback clamped to ${maxLookback} days`);
   const maxPrs = options.maxPrs ?? 500;
   const from = new Date(now.getTime() - lookbackDays * 864e5);
+  const windowTo = new Date(now.getTime() - Math.max(0, options.minAgeDays ?? 0) * 864e5);
   let scorer = null;
   const pin = options.retrospective?.pin ?? null;
   if (pin && isScoresPin(pin)) {
@@ -20485,14 +20501,14 @@ async function runReportScan(target2, deps, options) {
   const stateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target2.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? "off", features: ["candidate_features/v1", "historical-evidence/v1"], ...scorer ? { retrospective: retrospectiveStateConfig(scorer.head, pin && isScoresPin(pin) ? pin.scores_sha256 : null) } : {} } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha2) => isAncestor(deps.runGit, sha2, target2.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.("info: incremental cache invalidated; performing a full rescan");
-  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
+  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: windowTo, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
   let merges = enumerated.merges.map(associate);
   if (merges.length > maxPrs) {
     merges = merges.slice(-maxPrs);
     deps.onDiagnostic?.(`warn: capped report at newest ${maxPrs} PRs`);
   }
   const allLocal = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from: /* @__PURE__ */ new Date(0), to: now }).merges.map(associate);
-  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1e3) && merge.mergedAtEpoch <= Math.floor(now.getTime() / 1e3)).slice(-maxPrs).map((merge) => merge.mergeSha));
+  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1e3) && merge.mergedAtEpoch <= Math.floor(windowTo.getTime() / 1e3)).slice(-maxPrs).map((merge) => merge.mergeSha));
   merges = merges.filter((merge) => reportMergeShas.has(merge.mergeSha));
   const config = resolveAttributionConfig(options.attributionConfig);
   const reportRows = /* @__PURE__ */ new Map();
@@ -20697,7 +20713,7 @@ ${pr2.body ?? ""}` }
     asOf: now.toISOString(),
     lookbackDays,
     mergedFrom: dates[0] ?? from.toISOString(),
-    mergedTo: now.toISOString(),
+    mergedTo: windowTo.toISOString(),
     horizons,
     prs: rows,
     ...options.policy ? { policy: options.policy } : {}
@@ -20775,7 +20791,7 @@ extract  --repo <path> --pr <n> [--base-ref <ref>] [--config-path <path>]
 scan     --repo <path> --integration-branch <name> --pr <n> [common options]
 report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          [--integration-mode promotion|direct]
-         [--lookback-days <n>] [--max-prs <n>] [--horizons 14,30,60]
+         [--lookback-days <n>] [--min-age-days <n>] [--max-prs <n>] [--horizons 14,30,60]
          [--state-dir <path>] [--contribute [--dry-run]] [--wait-on-rate-limit]
          [--report-v2 [--retrospective-artifact <path> --retrospective-split-manifest <path>
                        --retrospective-artifact-sha256 <hex> --retrospective-target <cr-x.y.z>
@@ -20829,7 +20845,7 @@ example-review   --report <json> --repo <owner/name> --manifest <example manifes
                  (automated honesty checks on one example report; exit 1 means it cannot be published; HOK-3515)
 report-scored    <owner/name> --out <dir outside git> --model <fitted model> --pipeline-dir <hokusai-data-pipeline>
                  --cap-usd <dollars> (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)
-                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
+                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
                  (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
                   see docs/arbiter/scored-report.md)
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
@@ -20854,6 +20870,7 @@ var OPTION_SPEC = {
   "debug": { type: "boolean" },
   "lookback-days": { type: "string" },
   "max-lookback-days": { type: "string" },
+  "min-age-days": { type: "string" },
   "static-analysis": { type: "string" },
   "state-dir": { type: "string" },
   "no-state": { type: "boolean" },
@@ -21130,6 +21147,9 @@ async function runReportCli(argv, io) {
     }
     const lookback = parsePositiveInteger(values["lookback-days"], 180, "--lookback-days", 3650);
     const maxLookback = parsePositiveInteger(values["max-lookback-days"], 730, "--max-lookback-days", 3650);
+    const minAgeText = values["min-age-days"];
+    const minAgeDays = minAgeText === void 0 ? 0 : Number(minAgeText);
+    if (!Number.isInteger(minAgeDays) || minAgeDays < 0 || minAgeDays >= lookback) throw new ScanInputError("--min-age-days must be a whole number of days, shorter than the lookback");
     const maxPrs = parsePositiveInteger(values["max-prs"], 500, "--max-prs", 2e4);
     const horizons = validateHorizons(values.horizons);
     const staticAnalysis = values["static-analysis"] === void 0 ? "off" : values["static-analysis"];
@@ -21162,7 +21182,7 @@ async function runReportCli(argv, io) {
       now: () => asOf,
       onDiagnostic: (line) => io.writeStderr(`${line.startsWith("info:") || line.startsWith("warn:") || line.startsWith("error:") ? "" : "info: "}${line}
 `)
-    }, { lookbackDays: lookback, maxLookbackDays: maxLookback, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => {
+    }, { lookbackDays: lookback, maxLookbackDays: maxLookback, minAgeDays, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => {
       saveState = save;
     }, ...stateDir ? { stateDir } : {}, ...reportV2 ? { retrospective: { pin, onResult: (result2) => {
       retrospective = result2;

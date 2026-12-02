@@ -197,6 +197,7 @@ describe('report-scored', () => {
     expect(state.plan).toEqual({
       visibility: 'public',
       lookback_days: 365,
+      min_age_days: 0,
       merged_prs_in_window: 400,
       collect_from: '2025-12-01T00:00:00Z',
       collect_until: '2026-12-02T00:00:00Z',
@@ -333,6 +334,43 @@ describe('report-scored', () => {
     expect(resumed.state.scoring!.spent_usd).toBeCloseTo(0.06);
     expect(resumed.state.totals.cost_usd).toBeCloseTo(0.06);
     expect(resumed.state.steps.report!.status).toBe('done');
+  });
+
+  it('ends the window before the clock when asked, and counts the PR limit back from there', () => {
+    const out = tmp();
+    const w = world(out);
+    // 10 merged PRs a day: 2,000 fit in 200 days, counted back from 30 days before the clock.
+    w.mergedPrs = (days) => days * 10;
+    const { exitCode, state } = runScoredReport(
+      options(out, { minAgeDays: 30 }),
+      w.deps,
+    );
+    expect(exitCode).toBe(0);
+    expect(state.plan!.lookback_days).toBe(230);
+    expect(state.plan!.min_age_days).toBe(30);
+    expect(state.plan!.collect_until).toBe('2026-11-02T00:00:00Z');
+    const report = w.cli.at(-1)!;
+    expect([
+      report[report.indexOf('--lookback-days') + 1],
+      report[report.indexOf('--min-age-days') + 1],
+    ]).toEqual(['230', '30']);
+    // The same directory with another window end is another run.
+    expect(() => runScoredReport(options(out), w.deps)).toThrow(
+      /use a new --out/,
+    );
+  });
+
+  it('resumes a directory written before the window could end early', () => {
+    const out = tmp();
+    const w = world(out);
+    runScoredReport(options(out), w.deps);
+    const paths = scoredReportPaths(out, REPO);
+    const saved = JSON.parse(readFileSync(paths.state, 'utf8'));
+    delete saved.requested.min_age_days;
+    delete saved.plan.min_age_days;
+    writeFileSync(paths.state, JSON.stringify(saved));
+    expect(runScoredReport(options(out), w.deps).exitCode).toBe(0);
+    expect(w.cli.at(-1)).not.toContain('--min-age-days');
   });
 
   it('settles readings already in the cache before buying any', () => {
