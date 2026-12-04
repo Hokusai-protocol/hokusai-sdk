@@ -237,3 +237,20 @@ test('validation rejects missing, unknown, and invalid fields without coercion',
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a named commit is described from the repository objects, without checking it out', () => {
+  const dir = makeCandidateRepo();
+  try {
+    const staticFeatures = { type_errors: null, lint_errors: null, build_ok: null, complexity_delta: null } as never;
+    const checkedOut = extractCandidateFeatures({ checkoutDir: dir, prNumber: 123, baseRef: 'main', offline: true, staticFeatures });
+    const candidate = git(dir, ['rev-parse', 'candidate']);
+    git(dir, ['checkout', '-q', 'main']);
+    const named = extractCandidateFeatures({ checkoutDir: dir, prNumber: 123, baseRef: 'main', headRef: candidate, offline: true, staticFeatures });
+    expect(named).toEqual(checkedOut);
+    expect(named.files_touched).toBe(2);
+    expect(named.lines_added).toBe(4);
+    expect(named.tests_changed).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

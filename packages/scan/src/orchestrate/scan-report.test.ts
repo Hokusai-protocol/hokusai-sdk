@@ -41,6 +41,28 @@ describe('runReportScan', () => {
   });
 });
 
+describe('per-PR work a scan no longer does', () => {
+  it('reads diff statistics without a checkout and never asks for check runs', async () => {
+    const gitCalls: string[] = [];
+    const runGit = (args: readonly string[]): GitCommandResult => {
+      gitCalls.push(args.join(' '));
+      return { stdout: args[0] === 'log' ? `${merge}\t${parent} ${head}\t1780272000\tMerge pull request #123 from org/agent` : '', stderr: '', exitCode: 0 };
+    };
+    const draft = await runReportScan({ owner: 'org', repo: 'repo', repoDir: '/nonexistent-repo', integrationBranch: 'develop' }, {
+      runGit, now: () => new Date('2026-10-16T00:00:00Z'), labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now: () => new Date('2026-10-16T00:00:00Z') },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest() { await Promise.resolve(); return { number: 123, title: 't', body: null, authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['m']; },
+        async getCheckConclusion() { await Promise.resolve(); throw new Error('check runs requested'); },
+      },
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', staticAnalysis: 'off' });
+    expect(draft.prs).toHaveLength(1);
+    expect(gitCalls.some((call) => call.includes('worktree') || call.includes('checkout'))).toBe(false);
+  });
+});
+
 describe('a window that ends before the clock', () => {
   it('reports only PRs old enough, and still dates outcomes from the clock', async () => {
     const recent = 'e'.repeat(40);

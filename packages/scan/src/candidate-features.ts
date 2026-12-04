@@ -95,6 +95,11 @@ export interface CandidateFeaturesOptions {
   prNumber: string | number;
   repoDir?: string | undefined;
   baseRef?: string | undefined;
+  /**
+   * The commit to describe. Default `HEAD`. With a commit named here and static
+   * analysis supplied, `checkoutDir` only needs the repository's objects, not a checkout.
+   */
+  headRef?: string | undefined;
   contract?: CandidateFeatureContract | undefined;
   offline?: boolean | undefined;
   staticFeatures?: StaticFeaturesResult | undefined;
@@ -142,7 +147,7 @@ export function extractCandidateFeatures(options: CandidateFeaturesOptions): Can
     ? null
     : safe(() => fetchPullRequestEvidence(prNumber, repoDir), null);
   const baseRef = resolveBaseRef(checkoutDir, prEvidence?.baseRefName, options.baseRef);
-  const diffStats = safe(() => collectDiffStats(checkoutDir, baseRef), null);
+  const diffStats = safe(() => collectDiffStats(checkoutDir, baseRef, options.headRef ?? 'HEAD'), null);
   const staticFeatures = options.staticFeatures ?? collectStaticFeatures({
     checkoutDir,
     prNumber,
@@ -207,13 +212,13 @@ export function validateCandidateFeatures(value: unknown): CandidateFeatureValid
   return result.errors.map((error) => ({ field: error.path, message: error.message }));
 }
 
-function collectDiffStats(checkoutDir: string, baseRef: string | null): DiffStats | null {
+function collectDiffStats(checkoutDir: string, baseRef: string | null, headRef: string): DiffStats | null {
   if (!baseRef || !isExistingDir(checkoutDir)) return null;
-  const mergeBase = runGit(checkoutDir, ['merge-base', baseRef, 'HEAD']);
+  const mergeBase = runGit(checkoutDir, ['merge-base', baseRef, headRef]);
   if (!mergeBase) return null;
 
-  const numstat = runGit(checkoutDir, ['diff', '--numstat', '--find-renames', `${mergeBase}...HEAD`]);
-  const names = runGit(checkoutDir, ['diff', '--name-only', '--find-renames', `${mergeBase}...HEAD`]);
+  const numstat = runGit(checkoutDir, ['diff', '--numstat', '--find-renames', `${mergeBase}...${headRef}`]);
+  const names = runGit(checkoutDir, ['diff', '--name-only', '--find-renames', `${mergeBase}...${headRef}`]);
   if (numstat === null || names === null) return null;
 
   const changedFiles = names.split('\n').map((line) => line.trim()).filter(Boolean).sort();

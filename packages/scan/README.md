@@ -160,7 +160,7 @@ bundle), and this README only.
 
 The library exports the `arbiter_report/v1` report pipeline primitives:
 
-- `runReportScan(target, deps, options)` enumerates first-parent merges, collects GitHub metadata, attributes PRs, extracts features in a detached checkout, and labels horizons. It returns a report draft.
+- `runReportScan(target, deps, options)` enumerates first-parent merges, collects GitHub metadata in batched queries, attributes PRs, extracts features (in a detached checkout only when static analysis is on), and labels horizons. It returns a report draft.
 - `buildAggregates` and `buildCoverage` derive descriptive sections. `buildReportDraft` assembles the frozen envelope and `emitReport` applies the core suppression policy, validates the final report, and serializes deterministic JSON.
 - `wilsonInterval`, `katzLogRatioInterval`, and nearest-rank quartile helpers are available for consumers that need the same aggregate definitions.
 - `readScanState` and `writeScanState` store derived-only cache rows locally. The caller supplies the state directory; cache headers invalidate on scanner, labeller, normalization, config, integration-branch, or ancestry changes. Raw PR text, authors, paths, and messages are not written to the cache.

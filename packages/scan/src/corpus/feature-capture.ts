@@ -180,20 +180,59 @@ function drainContexts(pr: PrResponse, repo: string, graphql: GraphqlRunner): vo
 
 export type CapturedItem<T> = { pr_number: number; value: T | null; error: string | null };
 
+/** Validates and normalizes one PR's strict capture. Throws or returns null when anything is missing. */
+function finishStrictEvidence(pr: PrResponse | null | undefined, timeline: PrResponse | null | undefined, number: number, repo: string, graphql: GraphqlRunner): PrEvidence | null {
+  if (!pr || !timeline) return null;
+  drainCompleteConnections(pr, repo, graphql, FOLLOW_UPS);
+  drainCompleteConnections(timeline, repo, graphql, TIMELINE_FOLLOW_UP);
+  if (pr.number !== number || timeline.number !== number || typeof pr['title'] !== 'string' || (pr['body'] !== null && typeof pr['body'] !== 'string')) return null;
+  if (present<RawTimeline>(timeline['timelineItems']).some((event) => event.__typename === 'RenamedTitleEvent' && (typeof event.previousTitle !== 'string' || typeof event.currentTitle !== 'string'))) return null;
+  return { ...normalizeEvidence(pr), ...normalizeTimeline(timeline), history_complete: { title: true, body: true } };
+}
+
 /** Capture one PR in memory, without writing raw evidence or upstream errors to disk or diagnostics. */
 export function capturePrEvidence(repo: string, number: number, graphql: GraphqlRunner): PrEvidence | null {
   try {
     const pr = runQuery(graphql, repo, `pr: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`)['pr'];
     const timeline = runQuery(graphql, repo, `pr: pullRequest(number:${number}){ ${TIMELINE_FIELDS} }`)['pr'];
-    if (!pr || !timeline) return null;
-    drainCompleteConnections(pr, repo, graphql, FOLLOW_UPS);
-    drainCompleteConnections(timeline, repo, graphql, TIMELINE_FOLLOW_UP);
-    if (pr.number !== number || timeline.number !== number || typeof pr['title'] !== 'string' || (pr['body'] !== null && typeof pr['body'] !== 'string')) return null;
-    if (present<RawTimeline>(timeline['timelineItems']).some((event) => event.__typename === 'RenamedTitleEvent' && (typeof event.previousTitle !== 'string' || typeof event.currentTitle !== 'string'))) return null;
-    return { ...normalizeEvidence(pr), ...normalizeTimeline(timeline), history_complete: { title: true, body: true } };
+    return finishStrictEvidence(pr, timeline, number, repo, graphql);
   } catch {
     return null;
   }
+}
+
+/**
+ * `capturePrEvidence` for several PRs in two queries instead of two per PR.
+ * Each PR passes the same checks as a single capture. A batch that fails, or
+ * whose timeline nears GitHub's per-query node cap, is split; a PR that still
+ * cannot be read in a batch is captured on its own.
+ */
+export function capturePrEvidenceBatch(repo: string, numbers: readonly number[], graphql: GraphqlRunner): Map<number, PrEvidence | null> {
+  const out = new Map<number, PrEvidence | null>();
+  if (numbers.length === 0) return out;
+  if (numbers.length === 1) return out.set(numbers[0]!, capturePrEvidence(repo, numbers[0]!, graphql));
+  const split = () => {
+    const middle = numbers.length >>> 1;
+    return new Map([...capturePrEvidenceBatch(repo, numbers.slice(0, middle), graphql), ...capturePrEvidenceBatch(repo, numbers.slice(middle), graphql)]);
+  };
+  let prs: Repository;
+  let timelines: Repository;
+  try {
+    prs = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`).join('\n'));
+    timelines = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${TIMELINE_FIELDS} }`).join('\n'));
+    const nodes = numbers.reduce((sum, number) => sum + (((timelines[`pr${number}`]?.['timelineItems'] as Connection<unknown> | undefined)?.nodes ?? []).length), 0);
+    if (nodes >= TIMELINE_SPLIT_NODES) return split();
+  } catch {
+    return split();
+  }
+  for (const number of numbers) {
+    let value: PrEvidence | null;
+    try { value = finishStrictEvidence(prs[`pr${number}`], timelines[`pr${number}`], number, repo, graphql); }
+    catch { value = null; }
+    // The single capture decides: a PR a batch could not read may still be readable alone.
+    out.set(number, value ?? capturePrEvidence(repo, number, graphql));
+  }
+  return out;
 }
 
 /** Capture CI from an immutable commit, never the PR's mutable current head. */
@@ -217,6 +256,37 @@ export function captureCommitCi(repo: string, number: number, sha: string, graph
     if (cursor !== null) seen.add(cursor);
   } while (cursor !== null);
   return { pr_number: number, contexts };
+}
+
+/**
+ * `captureCommitCi` for several commits in one query. Only complete answers
+ * are returned: a commit that is missing here (more than one page of checks,
+ * or a failed query) is the single capture's to answer.
+ */
+export function captureCommitCiBatch(repo: string, items: readonly { number: number; sha: string }[], graphql: GraphqlRunner): Map<string, CiEvidence | null> {
+  const out = new Map<string, CiEvidence | null>();
+  const valid = items.filter((item) => /^[0-9a-f]{40}$/i.test(item.sha));
+  if (valid.length === 0) return out;
+  let result: Repository;
+  try {
+    result = runQuery(graphql, repo, valid.map((item, index) => `c${index}: object(oid:${JSON.stringify(item.sha)}){ ... on Commit { statusCheckRollup { contexts(first:100){ ${CONTEXTS} } } } }`).join('\n'));
+  } catch {
+    if (valid.length === 1) return out;
+    const middle = valid.length >>> 1;
+    return new Map([...captureCommitCiBatch(repo, valid.slice(0, middle), graphql), ...captureCommitCiBatch(repo, valid.slice(middle), graphql)]);
+  }
+  valid.forEach((item, index) => {
+    const commit = result[`c${index}`] as unknown as { statusCheckRollup?: { contexts?: Connection<RawContext> } | null } | null | undefined;
+    if (commit === undefined) return;
+    const connection = commit?.statusCheckRollup?.contexts;
+    if (!connection) { out.set(`${item.number}:${item.sha}`, null); return; }
+    if (!connection.pageInfo || connection.pageInfo.hasNextPage !== false) return;
+    out.set(`${item.number}:${item.sha}`, {
+      pr_number: item.number,
+      contexts: (connection.nodes ?? []).filter((node): node is RawContext => node !== null).map((context) => ({ at: context.completedAt ?? context.createdAt ?? null, failed: CI_FAILED_STATES.includes(context.conclusion ?? context.state ?? '') })),
+    });
+  });
+  return out;
 }
 
 /** A batch that fails is split, so one oversized PR cannot lose its neighbours. */
