@@ -27,6 +27,19 @@ import {
 export const SCORED_REPORT_COMMANDS = ['report-scored'] as const;
 /** A hung clone, API call or batch must not stall an unattended run; above the 2-hour rate-limit wait. */
 const STEP_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+/** The slowest real report scan took 22.5 s per PR, sharing GitHub's rate limit with another scan. */
+const REPORT_SCAN_MS_PER_PR = 30_000;
+
+/**
+ * The time limit for one step. The report scan's work grows with the PRs in
+ * its window, so its limit does too; a fixed limit killed two real scans that
+ * were still making progress. A killed scan resumes from its progress file.
+ */
+export function stepTimeoutMs(args: readonly string[]): number {
+  if (args[0] !== 'report') return STEP_TIMEOUT_MS;
+  const maxPrs = Number(args[args.indexOf('--max-prs') + 1]);
+  return args.includes('--max-prs') && Number.isInteger(maxPrs) && maxPrs > 0 ? Math.max(STEP_TIMEOUT_MS, maxPrs * REPORT_SCAN_MS_PER_PR) : STEP_TIMEOUT_MS;
+}
 
 export interface ScoredCliIO {
   writeStdout(text: string): void;
@@ -105,13 +118,14 @@ export function defaultScoredReportDeps(input: {
     command: string,
     args: readonly string[],
     cwd?: string,
+    timeout: number = STEP_TIMEOUT_MS,
   ): CommandResult => {
     // Step output is progress, not a result: it goes to the terminal and only the tail is kept.
     const r = spawnSync(command, [...args], {
       env,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,
-      timeout: STEP_TIMEOUT_MS,
+      timeout,
       ...(cwd ? { cwd } : {}),
     });
     if (r.error)
@@ -144,7 +158,7 @@ export function defaultScoredReportDeps(input: {
         ]),
       );
     },
-    runCli: (args) => spawn(process.execPath, [cliPath, ...args]),
+    runCli: (args) => spawn(process.execPath, [cliPath, ...args], undefined, stepTimeoutMs(args)),
     runScorer: (args) =>
       spawn(
         python,
