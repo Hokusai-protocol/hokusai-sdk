@@ -165,6 +165,11 @@ file and the report hold numbers and hashes. Nothing is uploaded.
   several PRs land in one commit, the report keeps one of them. In the first
   real report 50 of 2,000 scored PRs were left out this way, 27 of them
   flagged, and 48 merged after the reader's cutoff.
+- **The report step is the slow one.** It reads GitHub in batches (HOK-3594).
+  On the first real repository that took it from 3 hours 43 minutes to about
+  40 minutes for 1,683 PRs. About half of what remains is the survival label,
+  which reads each PR's later history from the local clone; the rest is
+  GitHub queries and the clone itself.
 - **A wider window needs a new directory.** The scan's checkpoint only extends
   forward in time. The command refuses a changed window in the same `--out`
   for this reason.
