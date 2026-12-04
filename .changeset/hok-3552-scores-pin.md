@@ -1,0 +1,5 @@
+---
+'@hokusai/scan': minor
+---
+
+The report scan takes precomputed scores (HOK-3552). `hokusai-scan report --report-v2 --retrospective-scores <file> --retrospective-scores-sha256 <hex> --retrospective-target <cr-x.y.z> --retrospective-horizon <days>` pins a `rework_risk_scores/1.1.0` file from the data pipeline's scorer in place of a head artifact, with at least one of `--exclude-corpus-manifest <path>` (repeatable) and `--exclude-hashes <file>`. Every load check stops the scan with no report: a digest mismatch, an incomplete file, another repository's scores, a target or horizon that differs from the pin, missing training provenance or reader, a flag that does not follow the stored threshold, a repository found in a corpus manifest, no exclusion list at all, and a score built for a time after its PR merged. A PR with no score row, or one the reader never answered for, is `not_scored`. The scan-state config hash covers the scores digest. New exports: `loadPrecomputedScores`, `ScoreAfterMergeError`, `PRECOMPUTED_SCORES_SCHEMA`, `PRECOMPUTED_ARTIFACT_FORMAT`, `RetrospectiveScoresPin`.

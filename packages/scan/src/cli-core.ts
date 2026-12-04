@@ -62,7 +62,8 @@ import { SCAN_VERSION } from './version.js';
 import { runExampleCli } from './example-reports/cli.js';
 import { createOfflineScanGitHubClient } from './orchestrate/github.js';
 import { IntegrationBranchError, resolveIntegrationBranch } from './orchestrate/integration-branch.js';
-import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult } from './orchestrate/scan-report.js';
+import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult, type RetrospectiveScoresPin } from './orchestrate/scan-report.js';
+import { TrainingExclusion } from './example-reports/select.js';
 import { AttributionConfigError, resolveAttributionConfig } from './attribution/engine.js';
 import { emitReport, emitReportV2 } from './report/build.js';
 import { buildContributionPayload, submitReport } from './report/contribute.js';
@@ -106,6 +107,9 @@ report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          [--report-v2 [--retrospective-artifact <path> --retrospective-split-manifest <path>
                        --retrospective-artifact-sha256 <hex> --retrospective-target <cr-x.y.z>
                        --retrospective-horizon 14|30|60]]
+                     | --report-v2 --retrospective-scores <path> --retrospective-scores-sha256 <hex>
+                       --retrospective-target <cr-x.y.z> --retrospective-horizon 14|30|60
+                       (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)]
          (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
           The --retrospective-* options pin a head artifact and must be given together.
           See docs/arbiter/retrospective-scan.md)
@@ -182,6 +186,10 @@ const OPTION_SPEC = {
   'retrospective-artifact-sha256': { type: 'string' },
   'retrospective-target': { type: 'string' },
   'retrospective-horizon': { type: 'string' },
+  'retrospective-scores': { type: 'string' },
+  'retrospective-scores-sha256': { type: 'string' },
+  'exclude-corpus-manifest': { type: 'string', multiple: true },
+  'exclude-hashes': { type: 'string' },
   'attribution-config': { type: 'string' },
   'contribute': { type: 'boolean' },
   'dry-run': { type: 'boolean' },
@@ -236,7 +244,7 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
       throw new ScanInputError(`unknown subcommand ${command}; expected label, extract, or scan`);
     }
 
-    let values: Record<string, string | boolean | undefined>;
+    let values: Record<string, string | boolean | string[] | undefined>;
     try {
       ({ values } = parseArgs({ args: [...rest], options: OPTION_SPEC, strict: true, allowPositionals: false }));
     } catch (error) {
@@ -327,22 +335,47 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
 }
 
 const RETROSPECTIVE_PIN_OPTIONS = ['retrospective-artifact', 'retrospective-split-manifest', 'retrospective-artifact-sha256', 'retrospective-target', 'retrospective-horizon'] as const;
+const RETROSPECTIVE_SCORES_OPTIONS = ['retrospective-scores', 'retrospective-scores-sha256', 'retrospective-target', 'retrospective-horizon'] as const;
 
-/** The pinned artifact, or null when none is named. The five options are all-or-none and need --report-v2. */
-function parseRetrospectivePin(values: Record<string, string | boolean | undefined>, reportV2: boolean): RetrospectivePin | null {
-  const given = RETROSPECTIVE_PIN_OPTIONS.filter((name) => values[name] !== undefined);
+/**
+ * The pinned artifact or scores file, or null when none is named. Each set of
+ * options is all-or-none, the two sets exclude each other, and both need
+ * --report-v2.
+ */
+function parseRetrospectivePin(values: Record<string, string | boolean | string[] | undefined>, reportV2: boolean): RetrospectivePin | RetrospectiveScoresPin | null {
+  const scores = values['retrospective-scores'] !== undefined || values['retrospective-scores-sha256'] !== undefined;
+  const names: readonly string[] = scores ? RETROSPECTIVE_SCORES_OPTIONS : RETROSPECTIVE_PIN_OPTIONS;
+  const all = [...new Set([...RETROSPECTIVE_PIN_OPTIONS, ...RETROSPECTIVE_SCORES_OPTIONS, 'exclude-corpus-manifest', 'exclude-hashes'])];
+  const given = all.filter((name) => values[name] !== undefined);
   if (!given.length) return null;
   if (!reportV2) throw new ScanInputError('the --retrospective-* options require --report-v2');
-  if (given.length !== RETROSPECTIVE_PIN_OPTIONS.length) throw new ScanInputError(`pinning an artifact needs all of: ${RETROSPECTIVE_PIN_OPTIONS.map((name) => `--${name}`).join(', ')}`);
-  const sha = values['retrospective-artifact-sha256'] as string;
-  if (!/^[0-9a-f]{64}$/.test(sha)) throw new ScanInputError('--retrospective-artifact-sha256 must be 64 lowercase hex characters');
+  if (scores && (values['retrospective-artifact'] !== undefined || values['retrospective-split-manifest'] !== undefined || values['retrospective-artifact-sha256'] !== undefined))
+    throw new ScanInputError('pin either an artifact (--retrospective-artifact) or a scores file (--retrospective-scores), not both');
+  if (names.some((name) => values[name] === undefined)) throw new ScanInputError(`pinning ${scores ? 'a scores file' : 'an artifact'} needs all of: ${names.map((name) => `--${name}`).join(', ')}`);
+  if (!scores && (values['exclude-corpus-manifest'] !== undefined || values['exclude-hashes'] !== undefined)) throw new ScanInputError('--exclude-corpus-manifest and --exclude-hashes apply only to --retrospective-scores');
+  const shaName = scores ? 'retrospective-scores-sha256' : 'retrospective-artifact-sha256';
+  const sha = values[shaName] as string;
+  if (!/^[0-9a-f]{64}$/.test(sha)) throw new ScanInputError(`--${shaName} must be 64 lowercase hex characters`);
   const horizon = Number(values['retrospective-horizon']);
   if (![14, 30, 60].includes(horizon)) throw new ScanInputError('--retrospective-horizon must be 14, 30 or 60');
-  const read = (name: 'retrospective-artifact' | 'retrospective-split-manifest'): Uint8Array => {
-    try { return new Uint8Array(readFileSync(resolve(values[name] as string))); }
+  const read = (name: string, path = values[name] as string): Uint8Array => {
+    try { return new Uint8Array(readFileSync(resolve(path))); }
     catch { throw new ScanInputError(`--${name} must point to a readable file`); }
   };
-  return { artifact: read('retrospective-artifact'), splitManifest: read('retrospective-split-manifest'), artifact_sha256: sha, target: values['retrospective-target'] as string, horizon_days: horizon };
+  const target = values['retrospective-target'] as string;
+  if (!scores) return { artifact: read('retrospective-artifact'), splitManifest: read('retrospective-split-manifest'), artifact_sha256: sha, target, horizon_days: horizon };
+  // Membership: every corpus manifest lists repos the model trained on or is held out for.
+  const membership = new TrainingExclusion();
+  const json = (name: string, path: string): unknown => {
+    try { return JSON.parse(Buffer.from(read(name, path)).toString('utf8')); }
+    catch (error) { if (error instanceof ScanInputError) throw error; throw new ScanInputError(`--${name} must point to valid JSON`); }
+  };
+  try {
+    for (const path of (values['exclude-corpus-manifest'] as string[] | undefined) ?? []) membership.addCorpusManifest(json('exclude-corpus-manifest', path) as Parameters<TrainingExclusion['addCorpusManifest']>[0]);
+    if (values['exclude-hashes'] !== undefined) membership.addHashedList(json('exclude-hashes', values['exclude-hashes'] as string) as Parameters<TrainingExclusion['addHashedList']>[0]);
+  } catch (error) { if (error instanceof ScanInputError) throw error; throw new ScanInputError(`unreadable exclusion list: ${(error as Error).message}`); }
+  if (membership.size === 0) throw new ScanInputError('--retrospective-scores needs --exclude-corpus-manifest or --exclude-hashes: without them the scan cannot show the repo is outside the training data');
+  return { scores: read('retrospective-scores'), scores_sha256: sha, target, horizon_days: horizon, membership };
 }
 
 /** Async entry point for report scans; existing commands keep their synchronous API. */

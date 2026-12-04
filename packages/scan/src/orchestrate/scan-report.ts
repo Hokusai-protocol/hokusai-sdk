@@ -21,6 +21,7 @@ import { CORRECTIVE_LABELLER_VERSION } from '../corpus/corrective.js';
 import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
 import { buildRetrospective, type RetrospectiveBuild, type RetrospectiveLabelInputs } from '../retrospective/results.js';
 import { loadRetrospectiveScorer, type LoadedRetrospectiveScorer, type RetrospectiveScoring, type ScorerLoadCheck } from '../retrospective/scorer.js';
+import { loadPrecomputedScores, ScoreAfterMergeError, type MembershipCheck } from '../retrospective/precomputed.js';
 
 export interface ScanReportDeps {
   runGit: GitRunner; github: ScanGitHubClient; labeller: SurvivalLabellerDeps; now: () => Date;
@@ -41,6 +42,20 @@ export interface RetrospectivePin {
   target: string;
   horizon_days: number;
 }
+/**
+ * A scores file a scan is pinned to (HOK-3552): scores computed outside the
+ * scanner, by a head that reads PR text through a language model. The file
+ * must match all of this, or the scan fails.
+ */
+export interface RetrospectiveScoresPin {
+  scores: Uint8Array;
+  scores_sha256: string;
+  target: string;
+  horizon_days: number;
+  /** Repos in the training data or the held-out slice. Empty or null fails the scan. */
+  membership: MembershipCheck | null;
+}
+const isScoresPin = (pin: RetrospectivePin | RetrospectiveScoresPin): pin is RetrospectiveScoresPin => 'scores' in pin;
 export interface RetrospectiveScanResult {
   build: RetrospectiveBuild;
   /** `fixture` when the artifact is synthetic: the report it goes into must say so. */
@@ -48,7 +63,7 @@ export interface RetrospectiveScanResult {
 }
 export interface RetrospectiveScanOptions {
   /** Null: no artifact. The retrospective is then `unavailable: no_artifact`. */
-  pin: RetrospectivePin | null;
+  pin: RetrospectivePin | RetrospectiveScoresPin | null;
   /** Receives the retrospective. The scan's return value stays the `arbiter_report/v1` draft. */
   onResult: (result: RetrospectiveScanResult) => void;
 }
@@ -66,9 +81,10 @@ export class RetrospectiveUnavailableError extends Error {
  * scan-state config hash, so changing the artifact, its feature contract, its
  * target or horizon, or its split invalidates the cache.
  */
-export function retrospectiveStateConfig(head: RetrospectiveHeadV2) {
+export function retrospectiveStateConfig(head: RetrospectiveHeadV2, scoresSha256: string | null = null) {
   return {
-    results: 'retrospective-results/1',
+    results: 'retrospective-results/2',
+    ...(scoresSha256 ? { scores_sha256: scoresSha256 } : {}),
     artifact_sha256: head.artifact_sha256,
     feature_contract: `${head.feature_contract.id}/${head.feature_contract.version}`,
     target: head.target,
@@ -109,7 +125,15 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   // A pinned artifact is verified before any scan work, so a bad pin fails fast.
   let scorer: LoadedRetrospectiveScorer | null = null;
   const pin = options.retrospective?.pin ?? null;
-  if (pin) {
+  if (pin && isScoresPin(pin)) {
+    const loaded = loadPrecomputedScores({
+      scores: pin.scores, expected: { scores_sha256: pin.scores_sha256, target: pin.target, horizon_days: pin.horizon_days },
+      repo: `${target.owner}/${target.repo}`, membership: pin.membership,
+    });
+    if (loaded.status !== 'ok') throw new RetrospectiveUnavailableError(loaded.reasons, loaded.failed_checks);
+    if (!(options.horizons ?? [14, 30, 60]).includes(loaded.head.horizon_days)) throw new RetrospectiveUnavailableError(['target_not_supported'], ['horizon_mismatch']);
+    scorer = loaded;
+  } else if (pin) {
     const repository = await deps.github.getRepo();
     const loaded = loadRetrospectiveScorer({
       artifact: pin.artifact, splitManifest: pin.splitManifest,
@@ -143,7 +167,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     if (merge.prNumber !== null && byPr.has(merge.prNumber) && byPr.get(merge.prNumber) !== merge.mergeSha) return { ...merge, prNumber: null };
     return merge;
   };
-  const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head) } : {}) } };
+  const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head, pin && isScoresPin(pin) ? pin.scores_sha256 : null) } : {}) } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha) => isAncestor(deps.runGit, sha, target.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.('info: incremental cache invalidated; performing a full rescan');
   const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
@@ -301,7 +325,12 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
           throw new Error('Unable to derive corrective-rework labels');
         }
       }
-      scoring = scorer.score(cohort, evidence.rows);
+      try { scoring = scorer.score(cohort, evidence.rows); }
+      catch (error) {
+        // A score built for a time after its PR merged: no report is produced from this file.
+        if (error instanceof ScoreAfterMergeError) throw new RetrospectiveUnavailableError(['provenance_invalid'], error.failedChecks);
+        throw error;
+      }
     }
     const build = buildRetrospective({
       scoring, prs: cohort, evidence: evidence.rows, labels, policy: options.policy ?? DEFAULT_REPORT_POLICY,

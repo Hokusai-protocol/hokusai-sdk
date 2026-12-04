@@ -11931,6 +11931,14 @@ function createDefaultScanGitHubClient(target2, options = {}) {
         if (value !== null) args.push(typeof value === "number" ? "-F" : "-f", `${key}=${value}`);
       }
       const result2 = runGh(args);
+      const partial = (() => {
+        try {
+          return result2.stdout ? JSON.parse(result2.stdout) : null;
+        } catch {
+          return null;
+        }
+      })();
+      if (partial?.data && partial.errors?.length && partial.errors.every((error) => error.type === "NOT_FOUND")) return partial.data;
       if (result2.exitCode !== 0) return fail2(result2);
       const response = parse(result2.stdout);
       if (!response?.data || response.errors?.length) throw new ScanUpstreamError("GitHub historical evidence is unavailable");
@@ -19023,7 +19031,14 @@ var SCORER_LOAD_CHECKS = {
   split_manifest_malformed: "provenance_invalid",
   split_manifest_inconsistent: "provenance_invalid",
   repo_identity_missing: "provenance_invalid",
-  split_unsupported: "provenance_invalid"
+  split_unsupported: "provenance_invalid",
+  // Precomputed scores (HOK-3552, `precomputed.ts`).
+  scores_incomplete: "artifact_unverified",
+  scores_flag_mismatch: "artifact_unverified",
+  scores_repo_mismatch: "provenance_invalid",
+  scores_after_merge: "provenance_invalid",
+  repo_in_training_or_holdout: "provenance_invalid",
+  membership_unverifiable: "provenance_invalid"
 };
 var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 var hasExactly = (value, keys) => isObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
@@ -19415,7 +19430,237 @@ function loadRetrospectiveScorer(input) {
   });
 }
 
+// src/retrospective/precomputed.ts
+import { createHash as createHash14 } from "node:crypto";
+var PRECOMPUTED_SCORES_SCHEMA = "rework_risk_scores/1.1.0";
+var PRECOMPUTED_ARTIFACT_FORMAT = "rework-risk-model-joblib";
+var CORPUS_ID = "rework-risk-development";
+var HEAD_REF2 = "head-1";
+var DAY_MS6 = 864e5;
+var ScoreAfterMergeError = class extends Error {
+  constructor(prNumber) {
+    super(`The score for PR #${prNumber} was built for a time after it merged`);
+    this.prNumber = prNumber;
+    this.name = "ScoreAfterMergeError";
+  }
+  prNumber;
+  failedChecks = ["scores_after_merge"];
+};
+var SHA1 = /^[0-9a-f]{40}$/;
+var SHA2563 = /^[0-9a-f]{64}$/;
+var SEMVER2 = /^\d+\.\d+\.\d+$/;
+var DATE = /^\d{4}-\d{2}-\d{2}$/;
+var MODEL_ID = /^[a-z0-9][a-z0-9._:/@-]{0,119}$/;
+var isObject2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var probability = (value) => typeof value === "number" && value >= 0 && value <= 1;
+var timestamp2 = (value) => {
+  if (typeof value !== "string") return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString().replace(".000Z", "Z") : null;
+};
+function parseRows(value, threshold, failed) {
+  const rows = /* @__PURE__ */ new Map();
+  if (!Array.isArray(value)) {
+    failed.add("artifact_malformed");
+    return rows;
+  }
+  for (const row of value) {
+    const asOf = isObject2(row) ? Date.parse(String(row.as_of)) : NaN;
+    if (!isObject2(row) || !Number.isInteger(row.pr_number) || row.pr_number < 1 || rows.has(row.pr_number) || typeof row.merge_sha !== "string" || !SHA1.test(row.merge_sha) || !Number.isFinite(asOf) || !probability(row.probability) || typeof row.flagged !== "boolean" || typeof row.model_answer_obtained !== "boolean") {
+      failed.add("artifact_malformed");
+      continue;
+    }
+    if (threshold !== null && row.flagged !== isFlaggedAtThreshold(row.probability, { value: threshold }))
+      failed.add("scores_flag_mismatch");
+    rows.set(row.pr_number, {
+      merge_sha: row.merge_sha,
+      as_of: asOf,
+      probability: row.probability,
+      model_answer_obtained: row.model_answer_obtained
+    });
+  }
+  return rows;
+}
+function loadPrecomputedScores(input) {
+  const failed = /* @__PURE__ */ new Set();
+  const unavailable3 = () => {
+    const checks = Object.keys(SCORER_LOAD_CHECKS).filter((check) => failed.has(check));
+    return {
+      status: "unavailable",
+      reasons: [...new Set(checks.map((check) => SCORER_LOAD_CHECKS[check]))],
+      failed_checks: checks
+    };
+  };
+  if (!input.scores) {
+    failed.add("artifact_missing");
+    return unavailable3();
+  }
+  if (createHash14("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
+    failed.add("digest_mismatch");
+    return unavailable3();
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(input.scores)
+    );
+  } catch {
+    parsed = null;
+  }
+  const header = isObject2(parsed) && isObject2(parsed.header) ? parsed.header : null;
+  const model = header && isObject2(header.model) ? header.model : null;
+  const target2 = model && isObject2(model.target) ? model.target : null;
+  const reader = model && isObject2(model.reader) ? model.reader : null;
+  const thresholdFit = model && isObject2(model.threshold) ? model.threshold : null;
+  if (!isObject2(parsed) || !header || !model || !target2 || !reader || !thresholdFit) {
+    failed.add("artifact_malformed");
+    return unavailable3();
+  }
+  if (header.schema_version !== PRECOMPUTED_SCORES_SCHEMA)
+    failed.add("runtime_unsupported");
+  if (header.complete !== true || header.unresolved_readings !== 0)
+    failed.add("scores_incomplete");
+  if (typeof header.repo !== "string" || repoKey(header.repo) !== repoKey(input.repo))
+    failed.add("scores_repo_mismatch");
+  if (model.feature_manifest_version !== REWORK_RISK_FEATURE_MANIFEST_VERSION)
+    failed.add("feature_contract_mismatch");
+  const [headId, headVersion, ...extra] = String(model.model_version).split(
+    "/"
+  );
+  const threshold = probability(thresholdFit.probability) ? thresholdFit.probability : null;
+  if (!headId || !headVersion || extra.length || !SEMVER2.test(headVersion) || !SHA2563.test(String(header.model_file_sha256)) || !SHA2563.test(String(model.recipe_sha256)))
+    failed.add("artifact_malformed");
+  if (threshold === null) failed.add("threshold_provenance_invalid");
+  const horizon3 = target2.horizon_days;
+  if (target2.definition_version !== input.expected.target || !RETROSPECTIVE_TARGETS.includes(String(target2.definition_version)))
+    failed.add("target_mismatch");
+  if (horizon3 !== input.expected.horizon_days || ![14, 30, 60].includes(horizon3))
+    failed.add("horizon_mismatch");
+  const rowsMergedBefore = timestamp2(model.training_rows_merged_before);
+  const labelsObservedBy = timestamp2(target2.label_as_of);
+  const trainedAt = timestamp2(model.training_dataset_created_at);
+  const repoCount = header.training_repository_count;
+  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2563.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS6 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
+    failed.add("training_provenance_invalid");
+  if (header.split !== "leave-repo-out") failed.add("split_unsupported");
+  if (!input.membership || input.membership.size === 0)
+    failed.add("membership_unverifiable");
+  else if (input.membership.has(input.repo))
+    failed.add("repo_in_training_or_holdout");
+  const rows = parseRows(parsed.rows, threshold, failed);
+  if (failed.size) return unavailable3();
+  const head2 = Object.freeze({
+    head_ref: HEAD_REF2,
+    head_id: headId,
+    head_version: headVersion,
+    artifact_sha256: header.model_file_sha256,
+    artifact_format: PRECOMPUTED_ARTIFACT_FORMAT,
+    feature_contract: Object.freeze({
+      id: REWORK_RISK_FEATURE_MANIFEST_VERSION.split("/")[0],
+      version: REWORK_RISK_FEATURE_MANIFEST_VERSION.split("/")[1]
+    }),
+    target: target2.definition_version,
+    horizon_days: horizon3,
+    score_direction: "higher_is_riskier",
+    reader: Object.freeze({
+      model: reader.model,
+      knowledge_cutoff: reader.knowledge_cutoff
+    }),
+    training: Object.freeze({
+      corpus_id: CORPUS_ID,
+      dataset_version: null,
+      dataset_sha256: model.training_rows_sha256,
+      repo_count: repoCount,
+      repo_membership: "excluded",
+      split: "leave_repo_out",
+      // The training-repo list is inside the model file, which `artifact_sha256` covers.
+      split_manifest_sha256: null,
+      rows_merged_before: rowsMergedBefore,
+      labels_observed_by: labelsObservedBy
+    }),
+    // Fits are deterministic given the dataset, so the dataset's assembly time dates the head.
+    trained_at: trainedAt
+  });
+  const fixed = Object.freeze({
+    value: threshold,
+    comparison: "gte"
+  });
+  const calibrations = Object.freeze([
+    Object.freeze({
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      head_ref: HEAD_REF2,
+      kind: "portable",
+      version: headVersion,
+      status: "available",
+      unavailable_reasons: [],
+      threshold: fixed,
+      fit: null
+    }),
+    // Repo calibration waits on HOK-2824; it is typed as unavailable, never invented.
+    Object.freeze({
+      calibration_ref: REPO_CALIBRATION_REF,
+      head_ref: HEAD_REF2,
+      kind: "repo_calibrated",
+      version: null,
+      status: "unavailable",
+      unavailable_reasons: ["local_calibration_undefined"],
+      threshold: null,
+      fit: null
+    })
+  ]);
+  const predict = (pr2) => {
+    const none = (reason) => ({
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      status: "not_scored",
+      reason,
+      score: null,
+      flagged: null
+    });
+    const row = rows.get(pr2.pr_number);
+    if (!row || row.merge_sha !== pr2.merge_sha)
+      return none("missing_merge_time_inputs");
+    const mergedAt = Date.parse(pr2.merged_at);
+    if (!Number.isFinite(mergedAt)) return none("unsupported_input");
+    if (row.as_of > mergedAt) throw new ScoreAfterMergeError(pr2.pr_number);
+    if (!row.model_answer_obtained) return none("missing_merge_time_inputs");
+    return {
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      status: "scored",
+      reason: null,
+      score: row.probability,
+      flagged: isFlaggedAtThreshold(row.probability, fixed)
+    };
+  };
+  return Object.freeze({
+    status: "ok",
+    data_origin: "scan",
+    head: head2,
+    calibrations,
+    score(prs) {
+      const seen = /* @__PURE__ */ new Set();
+      return {
+        status: "ok",
+        data_origin: "scan",
+        head: head2,
+        calibrations: [...calibrations],
+        prs: prs.map((pr2) => {
+          const key = `${pr2.pr_number}:${pr2.merge_sha}`;
+          if (seen.has(key))
+            throw new TypeError("Retrospective scoring: duplicate PR");
+          seen.add(key);
+          return {
+            pr_number: pr2.pr_number,
+            merge_sha: pr2.merge_sha,
+            predictions: [predict(pr2)]
+          };
+        })
+      };
+    }
+  });
+}
+
 // src/orchestrate/scan-report.ts
+var isScoresPin = (pin) => "scores" in pin;
 var RetrospectiveUnavailableError = class extends Error {
   constructor(reasons2, failedChecks) {
     super(`The pinned retrospective artifact cannot be used: ${failedChecks.join(", ")}`);
@@ -19426,9 +19671,10 @@ var RetrospectiveUnavailableError = class extends Error {
   reasons;
   failedChecks;
 };
-function retrospectiveStateConfig(head2) {
+function retrospectiveStateConfig(head2, scoresSha256 = null) {
   return {
-    results: "retrospective-results/1",
+    results: "retrospective-results/2",
+    ...scoresSha256 ? { scores_sha256: scoresSha256 } : {},
     artifact_sha256: head2.artifact_sha256,
     feature_contract: `${head2.feature_contract.id}/${head2.feature_contract.version}`,
     target: head2.target,
@@ -19456,7 +19702,17 @@ async function runReportScan(target2, deps, options) {
   const from = new Date(now.getTime() - lookbackDays * 864e5);
   let scorer = null;
   const pin = options.retrospective?.pin ?? null;
-  if (pin) {
+  if (pin && isScoresPin(pin)) {
+    const loaded = loadPrecomputedScores({
+      scores: pin.scores,
+      expected: { scores_sha256: pin.scores_sha256, target: pin.target, horizon_days: pin.horizon_days },
+      repo: `${target2.owner}/${target2.repo}`,
+      membership: pin.membership
+    });
+    if (loaded.status !== "ok") throw new RetrospectiveUnavailableError(loaded.reasons, loaded.failed_checks);
+    if (!(options.horizons ?? [14, 30, 60]).includes(loaded.head.horizon_days)) throw new RetrospectiveUnavailableError(["target_not_supported"], ["horizon_mismatch"]);
+    scorer = loaded;
+  } else if (pin) {
     const repository = await deps.github.getRepo();
     const loaded = loadRetrospectiveScorer({
       artifact: pin.artifact,
@@ -19493,7 +19749,7 @@ async function runReportScan(target2, deps, options) {
     if (merge.prNumber !== null && byPr.has(merge.prNumber) && byPr.get(merge.prNumber) !== merge.mergeSha) return { ...merge, prNumber: null };
     return merge;
   };
-  const stateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target2.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? "off", features: ["candidate_features/v1", "historical-evidence/v1"], ...scorer ? { retrospective: retrospectiveStateConfig(scorer.head) } : {} } };
+  const stateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target2.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? "off", features: ["candidate_features/v1", "historical-evidence/v1"], ...scorer ? { retrospective: retrospectiveStateConfig(scorer.head, pin && isScoresPin(pin) ? pin.scores_sha256 : null) } : {} } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha2) => isAncestor(deps.runGit, sha2, target2.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.("info: incremental cache invalidated; performing a full rescan");
   const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
@@ -19673,7 +19929,12 @@ ${pr2.body ?? ""}` }
           throw new Error("Unable to derive corrective-rework labels");
         }
       }
-      scoring = scorer.score(cohort, evidence3.rows);
+      try {
+        scoring = scorer.score(cohort, evidence3.rows);
+      } catch (error) {
+        if (error instanceof ScoreAfterMergeError) throw new RetrospectiveUnavailableError(["provenance_invalid"], error.failedChecks);
+        throw error;
+      }
     }
     const build = buildRetrospective({
       scoring,
@@ -19786,6 +20047,9 @@ report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          [--report-v2 [--retrospective-artifact <path> --retrospective-split-manifest <path>
                        --retrospective-artifact-sha256 <hex> --retrospective-target <cr-x.y.z>
                        --retrospective-horizon 14|30|60]]
+                     | --report-v2 --retrospective-scores <path> --retrospective-scores-sha256 <hex>
+                       --retrospective-target <cr-x.y.z> --retrospective-horizon 14|30|60
+                       (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)]
          (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
           The --retrospective-* options pin a head artifact and must be given together.
           See docs/arbiter/retrospective-scan.md)
@@ -19861,6 +20125,10 @@ var OPTION_SPEC = {
   "retrospective-artifact-sha256": { type: "string" },
   "retrospective-target": { type: "string" },
   "retrospective-horizon": { type: "string" },
+  "retrospective-scores": { type: "string" },
+  "retrospective-scores-sha256": { type: "string" },
+  "exclude-corpus-manifest": { type: "string", multiple: true },
+  "exclude-hashes": { type: "string" },
   "attribution-config": { type: "string" },
   "contribute": { type: "boolean" },
   "dry-run": { type: "boolean" },
@@ -19991,23 +20259,50 @@ function runScanCli(argv, io) {
   }
 }
 var RETROSPECTIVE_PIN_OPTIONS = ["retrospective-artifact", "retrospective-split-manifest", "retrospective-artifact-sha256", "retrospective-target", "retrospective-horizon"];
+var RETROSPECTIVE_SCORES_OPTIONS = ["retrospective-scores", "retrospective-scores-sha256", "retrospective-target", "retrospective-horizon"];
 function parseRetrospectivePin(values, reportV2) {
-  const given = RETROSPECTIVE_PIN_OPTIONS.filter((name) => values[name] !== void 0);
+  const scores = values["retrospective-scores"] !== void 0 || values["retrospective-scores-sha256"] !== void 0;
+  const names = scores ? RETROSPECTIVE_SCORES_OPTIONS : RETROSPECTIVE_PIN_OPTIONS;
+  const all = [.../* @__PURE__ */ new Set([...RETROSPECTIVE_PIN_OPTIONS, ...RETROSPECTIVE_SCORES_OPTIONS, "exclude-corpus-manifest", "exclude-hashes"])];
+  const given = all.filter((name) => values[name] !== void 0);
   if (!given.length) return null;
   if (!reportV2) throw new ScanInputError("the --retrospective-* options require --report-v2");
-  if (given.length !== RETROSPECTIVE_PIN_OPTIONS.length) throw new ScanInputError(`pinning an artifact needs all of: ${RETROSPECTIVE_PIN_OPTIONS.map((name) => `--${name}`).join(", ")}`);
-  const sha2 = values["retrospective-artifact-sha256"];
-  if (!/^[0-9a-f]{64}$/.test(sha2)) throw new ScanInputError("--retrospective-artifact-sha256 must be 64 lowercase hex characters");
+  if (scores && (values["retrospective-artifact"] !== void 0 || values["retrospective-split-manifest"] !== void 0 || values["retrospective-artifact-sha256"] !== void 0))
+    throw new ScanInputError("pin either an artifact (--retrospective-artifact) or a scores file (--retrospective-scores), not both");
+  if (names.some((name) => values[name] === void 0)) throw new ScanInputError(`pinning ${scores ? "a scores file" : "an artifact"} needs all of: ${names.map((name) => `--${name}`).join(", ")}`);
+  if (!scores && (values["exclude-corpus-manifest"] !== void 0 || values["exclude-hashes"] !== void 0)) throw new ScanInputError("--exclude-corpus-manifest and --exclude-hashes apply only to --retrospective-scores");
+  const shaName = scores ? "retrospective-scores-sha256" : "retrospective-artifact-sha256";
+  const sha2 = values[shaName];
+  if (!/^[0-9a-f]{64}$/.test(sha2)) throw new ScanInputError(`--${shaName} must be 64 lowercase hex characters`);
   const horizon3 = Number(values["retrospective-horizon"]);
   if (![14, 30, 60].includes(horizon3)) throw new ScanInputError("--retrospective-horizon must be 14, 30 or 60");
-  const read = (name) => {
+  const read = (name, path4 = values[name]) => {
     try {
-      return new Uint8Array(readFileSync11(resolve7(values[name])));
+      return new Uint8Array(readFileSync11(resolve7(path4)));
     } catch {
       throw new ScanInputError(`--${name} must point to a readable file`);
     }
   };
-  return { artifact: read("retrospective-artifact"), splitManifest: read("retrospective-split-manifest"), artifact_sha256: sha2, target: values["retrospective-target"], horizon_days: horizon3 };
+  const target2 = values["retrospective-target"];
+  if (!scores) return { artifact: read("retrospective-artifact"), splitManifest: read("retrospective-split-manifest"), artifact_sha256: sha2, target: target2, horizon_days: horizon3 };
+  const membership = new TrainingExclusion();
+  const json = (name, path4) => {
+    try {
+      return JSON.parse(Buffer.from(read(name, path4)).toString("utf8"));
+    } catch (error) {
+      if (error instanceof ScanInputError) throw error;
+      throw new ScanInputError(`--${name} must point to valid JSON`);
+    }
+  };
+  try {
+    for (const path4 of values["exclude-corpus-manifest"] ?? []) membership.addCorpusManifest(json("exclude-corpus-manifest", path4));
+    if (values["exclude-hashes"] !== void 0) membership.addHashedList(json("exclude-hashes", values["exclude-hashes"]));
+  } catch (error) {
+    if (error instanceof ScanInputError) throw error;
+    throw new ScanInputError(`unreadable exclusion list: ${error.message}`);
+  }
+  if (membership.size === 0) throw new ScanInputError("--retrospective-scores needs --exclude-corpus-manifest or --exclude-hashes: without them the scan cannot show the repo is outside the training data");
+  return { scores: read("retrospective-scores"), scores_sha256: sha2, target: target2, horizon_days: horizon3, membership };
 }
 async function runScanCliAsync(argv, io) {
   if (argv[0] !== "report") return runScanCli(argv, io);
