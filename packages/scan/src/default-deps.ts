@@ -14,6 +14,7 @@ import type { ScanGitHubClient, ScanPullRequest, CheckConclusion } from './orche
 import {
   GIT_OUTPUT_MAX_BUFFER,
   type GitCommandResult,
+  type CrossReference,
   type GitRunner,
   type SurvivalGitHubClient,
   type SurvivalLabellerDeps,
@@ -69,6 +70,8 @@ export interface CreateDefaultDepsOptions {
   now?: (() => Date) | undefined;
   /** Wait out GitHub rate limits instead of failing. Default: fail at once. */
   rateLimitWait?: RateLimitWait | undefined;
+  /** Test seam for the `gh` runner. Default: the local `gh`. */
+  runGh?: ((args: readonly string[]) => GhResult) | undefined;
 }
 
 type GhResult = GitCommandResult & { failed: boolean };
@@ -125,6 +128,11 @@ export function withRateLimitWait<A>(run: (args: A) => GhResult, wait: RateLimit
   };
 }
 
+/** Cross-references read per PR: the batched lookup's `first:100`. */
+const CROSS_REFERENCE_LIMIT = 100;
+/** Timeline pages read per PR before giving up on finding more. */
+const CROSS_REFERENCE_MAX_PAGES = 50;
+
 /** Default deps: local `git`, `gh` for PR metadata/cross-references, wall clock. */
 export function createDefaultDeps(
   target: SurvivalLabellerTarget,
@@ -138,7 +146,7 @@ export function createDefaultDeps(
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
     });
   const runGh = withRateLimitWait(
-    (args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir }),
+    options.runGh ?? ((args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir })),
     options.rateLimitWait,
     env,
   );
@@ -175,24 +183,34 @@ export function createDefaultDeps(
       }
     },
     listCrossReferences(prNumber) {
-      const result = runGh([
-        'api',
-        `repos/${target.owner}/${target.repo}/issues/${prNumber}/timeline?per_page=100`,
-        '-H', 'Accept: application/vnd.github+json',
-      ]);
-      if (result.exitCode !== 0) {
-        // Never strict here: labelMergedPr already degrades a failed
-        // cross-reference lookup to a diagnostic plus an empty list, and the
-        // pre-extraction behaviour returned [] on failure.
-        return [];
-      }
-      try {
-        const events = JSON.parse(result.stdout) as Array<{
+      // The first 100 cross-references, as the batched lookup returns them. A busy
+      // PR has them past the first page of its timeline, so every page is read.
+      const refs: CrossReference[] = [];
+      for (let page = 1; page <= CROSS_REFERENCE_MAX_PAGES && refs.length < CROSS_REFERENCE_LIMIT; page++) {
+        const result = runGh([
+          'api',
+          `repos/${target.owner}/${target.repo}/issues/${prNumber}/timeline?per_page=100${page > 1 ? `&page=${page}` : ''}`,
+          '-H', 'Accept: application/vnd.github+json',
+        ]);
+        if (result.exitCode !== 0) {
+          // Never strict here: labelMergedPr already degrades a failed
+          // cross-reference lookup to a diagnostic plus an empty list, and the
+          // pre-extraction behaviour returned [] on failure. A partial list
+          // would look complete, so a failed page empties the answer too.
+          return [];
+        }
+        let events: Array<{
           event?: string;
           created_at?: string;
           source?: { issue?: { html_url?: string; user?: { login?: string; type?: string } } };
         }>;
-        return events
+        try {
+          events = JSON.parse(result.stdout) as typeof events;
+          if (!Array.isArray(events)) return [];
+        } catch {
+          return [];
+        }
+        refs.push(...events
           .filter((event) => event.event === 'cross-referenced' && event.created_at)
           .map((event) => ({
             createdAtEpoch: Math.floor(Date.parse(event.created_at as string) / 1000),
@@ -201,10 +219,10 @@ export function createDefaultDeps(
             sourceAuthorLogin: event.source?.issue?.user?.login ?? null,
             sourceAuthorType: event.source?.issue?.user?.type ?? null,
           }))
-          .filter((ref) => Number.isFinite(ref.createdAtEpoch));
-      } catch {
-        return [];
+          .filter((ref) => Number.isFinite(ref.createdAtEpoch)));
+        if (events.length < 100) break;
       }
+      return refs.slice(0, CROSS_REFERENCE_LIMIT);
     },
   };
   return { runGit, github, now: options.now ?? (() => new Date()) };
