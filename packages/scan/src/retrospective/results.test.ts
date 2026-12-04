@@ -708,6 +708,7 @@ describe('retrospective results: missing provenance', () => {
       heads: [],
       calibrations: [],
       results: [],
+      scored_not_reported: null,
     });
     expect(build.eligibility).toEqual({
       retrospective: false,

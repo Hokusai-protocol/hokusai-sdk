@@ -348,7 +348,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
           throw new Error('Unable to derive corrective-rework labels');
         }
       }
-      try { scoring = scorer.score(cohort, evidence.rows); }
+      try { scoring = scorer.score(cohort, evidence.rows, { merged_from: from.toISOString(), merged_to: windowTo.toISOString() }); }
       catch (error) {
         // A score built for a time after its PR merged: no report is produced from this file.
         if (error instanceof ScoreAfterMergeError) throw new RetrospectiveUnavailableError(['provenance_invalid'], error.failedChecks);

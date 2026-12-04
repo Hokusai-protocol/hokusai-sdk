@@ -2164,7 +2164,8 @@
         "unavailable_reasons",
         "heads",
         "calibrations",
-        "results"
+        "results",
+        "scored_not_reported"
       ],
       "properties": {
         "status": {
@@ -3052,6 +3053,111 @@
             }
           },
           "maxItems": 64
+        },
+        "scored_not_reported": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "head_ref",
+                "calibration_ref",
+                "periods"
+              ],
+              "properties": {
+                "head_ref": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+                },
+                "calibration_ref": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+                },
+                "periods": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "period",
+                      "scored",
+                      "reported",
+                      "not_reported",
+                      "not_reported_flagged"
+                    ],
+                    "properties": {
+                      "period": {
+                        "enum": [
+                          "all",
+                          "after_reader_cutoff"
+                        ]
+                      },
+                      "scored": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "reported": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "not_reported": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "reason",
+                            "count"
+                          ],
+                          "properties": {
+                            "reason": {
+                              "enum": [
+                                "shared_landing_commit",
+                                "outside_report_window",
+                                "not_in_report"
+                              ]
+                            },
+                            "count": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          }
+                        }
+                      },
+                      "not_reported_flagged": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "reason",
+                            "count"
+                          ],
+                          "properties": {
+                            "reason": {
+                              "enum": [
+                                "shared_landing_commit",
+                                "outside_report_window",
+                                "not_in_report"
+                              ]
+                            },
+                            "count": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "maxItems": 2
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }

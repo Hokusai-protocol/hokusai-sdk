@@ -150,6 +150,7 @@ describe('report --report-v2', () => {
       heads: [],
       calibrations: [],
       results: [],
+      scored_not_reported: null,
     });
     expect(v2.eligibility.retrospective).toBe(false);
     expect(v2.data_origin).toBe('scan');

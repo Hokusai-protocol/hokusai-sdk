@@ -88,6 +88,23 @@ export const RETROSPECTIVE_UNAVAILABLE_REASONS = [
 export type RetrospectiveUnavailableReason =
   (typeof RETROSPECTIVE_UNAVAILABLE_REASONS)[number];
 
+/**
+ * Why a PR that was scored has no row in the report. The report has one row per
+ * commit that landed on the default branch; a file of scores has one per PR.
+ *
+ * - `shared_landing_commit`: several PRs landed in one commit, and the report's
+ *   row for that commit is another PR.
+ * - `outside_report_window`: the PR merged outside the report's window.
+ * - `not_in_report`: the PR's landing commit has no row in the report.
+ */
+export const SCORED_NOT_REPORTED_REASONS = [
+  'shared_landing_commit',
+  'outside_report_window',
+  'not_in_report',
+] as const;
+export type ScoredNotReportedReason =
+  (typeof SCORED_NOT_REPORTED_REASONS)[number];
+
 export const ARBITER_REPORT_V2_INVARIANT_CODES = [
   'retrospective_status_mismatch',
   'reference_unknown',
@@ -109,6 +126,7 @@ export const ARBITER_REPORT_V2_INVARIANT_CODES = [
   'zero_denominator_shown',
   'reader_cutoff_missing',
   'reader_period_missing',
+  'scored_not_reported_inconsistent',
 ] as const;
 export type ArbiterReportV2InvariantCode =
   (typeof ARBITER_REPORT_V2_INVARIANT_CODES)[number];
@@ -206,6 +224,27 @@ export interface RetrospectiveResultV2 {
   base_rate: ReportCell;
 }
 
+/**
+ * What became of every PR in a file of scores, so that none is dropped
+ * silently. The PRs themselves are not in the payload: these are counts.
+ */
+export interface ScoredNotReportedV2 {
+  head_ref: string;
+  /** The calibration whose threshold decides `not_reported_flagged`. */
+  calibration_ref: string;
+  /** `all`, and `after_reader_cutoff` when the head names a reader. */
+  periods: {
+    period: RetrospectivePeriod;
+    /** PRs in the file of scores. Equals `reported` plus every `not_reported` count. */
+    scored: number;
+    /** Scored PRs that have a row in this report. */
+    reported: number;
+    not_reported: CountByReason<ScoredNotReportedReason>;
+    /** Of `not_reported`, the PRs whose score is at or above the threshold. */
+    not_reported_flagged: CountByReason<ScoredNotReportedReason>;
+  }[];
+}
+
 export interface PrTargetV2 {
   target: RetrospectiveTarget;
   horizon_days: 14 | 30 | 60;
@@ -251,6 +290,8 @@ export interface ArbiterReportV2 extends Omit<
     heads: RetrospectiveHeadV2[];
     calibrations: RetrospectiveCalibrationV2[];
     results: RetrospectiveResultV2[];
+    /** Null unless the head's scores came from a file of scores. */
+    scored_not_reported: ScoredNotReportedV2 | null;
   };
 }
 
@@ -409,6 +450,22 @@ export const ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
       heads: k.arr(head, 4),
       calibrations: k.arr(calibration, 8),
       results: k.arr(result, 64),
+      scored_not_reported: k.nullable(
+        k.obj({
+          head_ref: k.id,
+          calibration_ref: k.id,
+          periods: k.arr(
+            k.obj({
+              period: k.en(RETROSPECTIVE_PERIODS),
+              scored: k.int(),
+              reported: k.int(),
+              not_reported: counted(SCORED_NOT_REPORTED_REASONS),
+              not_reported_flagged: counted(SCORED_NOT_REPORTED_REASONS),
+            }),
+            RETROSPECTIVE_PERIODS.length,
+          ),
+        }),
+      ),
     }),
   }),
   $defs: v1.$defs,
@@ -602,6 +659,67 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
       : !retro.unavailable_reasons.length || retro.results.length > 0
   )
     add('retrospective_status_mismatch', 'retrospective');
+
+  // Scored PRs without a row: the counts must add up, and never appear without a head to belong to.
+  const unreported = retro.scored_not_reported;
+  if (unreported) {
+    const path = 'retrospective.scored_not_reported';
+    const head = retro.heads.find((h) => h.head_ref === unreported.head_ref);
+    const calibration = retro.calibrations.find(
+      (c) => c.calibration_ref === unreported.calibration_ref,
+    );
+    if (!head) add('reference_unknown', `${path}.head_ref`);
+    if (
+      !calibration ||
+      calibration.head_ref !== unreported.head_ref ||
+      calibration.status !== 'available'
+    )
+      add('reference_unknown', `${path}.calibration_ref`);
+    const cutoff = head?.reader?.knowledge_cutoff ?? null;
+    const wanted = RETROSPECTIVE_PERIODS.filter(
+      (period) => period === 'all' || cutoff !== null,
+    );
+    const total = (counts: CountByReason<ScoredNotReportedReason>) =>
+      counts.reduce((sum, item) => sum + item.count, 0);
+    const of = (
+      counts: CountByReason<ScoredNotReportedReason>,
+      reason: ScoredNotReportedReason,
+    ) => counts.find((item) => item.reason === reason)?.count ?? 0;
+    const ordered = (counts: CountByReason<ScoredNotReportedReason>) =>
+      counts
+        .map((item) => SCORED_NOT_REPORTED_REASONS.indexOf(item.reason))
+        .every((index, i, all) => i === 0 || index > all[i - 1]!);
+    if (
+      unreported.periods.length !== wanted.length ||
+      unreported.periods.some((p, i) => p.period !== wanted[i])
+    )
+      add('scored_not_reported_inconsistent', `${path}.periods`);
+    const all = unreported.periods.find((p) => p.period === 'all');
+    unreported.periods.forEach((p, i) => {
+      const inPeriod = report.prs.filter(
+        (pr) =>
+          p.period === 'all' ||
+          (cutoff !== null && mergedAfterReaderCutoff(pr.merged_at, cutoff)),
+      ).length;
+      if (
+        p.scored !== p.reported + total(p.not_reported) ||
+        p.reported > inPeriod ||
+        !ordered(p.not_reported) ||
+        !ordered(p.not_reported_flagged) ||
+        SCORED_NOT_REPORTED_REASONS.some(
+          (reason) =>
+            of(p.not_reported_flagged, reason) > of(p.not_reported, reason) ||
+            (all !== undefined &&
+              (of(p.not_reported, reason) > of(all.not_reported, reason) ||
+                of(p.not_reported_flagged, reason) >
+                  of(all.not_reported_flagged, reason))),
+        ) ||
+        (all !== undefined &&
+          (p.scored > all.scored || p.reported > all.reported))
+      )
+        add('scored_not_reported_inconsistent', `${path}.periods[${i}]`);
+    });
+  }
 
   const heads = new Map<string, RetrospectiveHeadV2>();
   retro.heads.forEach((h, i) => {

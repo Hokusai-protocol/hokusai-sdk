@@ -16,6 +16,7 @@ import type {
 import {
   ARBITER_REPORT_V2_SCHEMA_VERSION,
   RETROSPECTIVE_PERIODS,
+  mergedAfterReaderCutoff,
   RETROSPECTIVE_SEGMENTS,
   deriveRetrospectiveCounts,
   type ArbiterReportV2,
@@ -261,6 +262,7 @@ export function buildReportV2Fixture(
           heads: [scoring?.head ?? head(kind, splitAt, readerCutoff)],
           calibrations: scoring?.calibrations ?? calibrations(),
           results: [],
+          scored_not_reported: null,
         }
       : {
           status: 'unavailable',
@@ -268,6 +270,7 @@ export function buildReportV2Fixture(
           heads: [],
           calibrations: [],
           results: [],
+          scored_not_reported: null,
         },
   };
   if (!available) return report;
@@ -338,6 +341,38 @@ export function buildReportV2Fixture(
       ),
     };
   });
+  // The reader fixture also shows scored PRs that have no row: two shared a landing commit, one merged outside the window.
+  if (kind === 'reader_split' && cutoff !== null)
+    report.retrospective.scored_not_reported = {
+      head_ref: report.retrospective.heads[0]!.head_ref,
+      calibration_ref: report.retrospective.calibrations.find(
+        (c) => c.status === 'available',
+      )!.calibration_ref,
+      periods: [
+        {
+          period: 'all',
+          scored: report.prs.length + 3,
+          reported: report.prs.length,
+          not_reported: [
+            { reason: 'shared_landing_commit', count: 2 },
+            { reason: 'outside_report_window', count: 1 },
+          ],
+          not_reported_flagged: [{ reason: 'shared_landing_commit', count: 1 }],
+        },
+        {
+          period: 'after_reader_cutoff',
+          scored:
+            report.prs.filter((pr) =>
+              mergedAfterReaderCutoff(pr.merged_at, cutoff),
+            ).length + 2,
+          reported: report.prs.filter((pr) =>
+            mergedAfterReaderCutoff(pr.merged_at, cutoff),
+          ).length,
+          not_reported: [{ reason: 'shared_landing_commit', count: 2 }],
+          not_reported_flagged: [{ reason: 'shared_landing_commit', count: 1 }],
+        },
+      ],
+    };
   // Eligibility follows what is shown, with the suppression reason when nothing is.
   const shown = report.retrospective.results.some((r) => r.status === 'shown');
   report.eligibility = {

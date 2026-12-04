@@ -507,6 +507,7 @@ describe('report scan with a pinned fixture artifact (fixture-only metrics)', ()
       heads: [],
       calibrations: [],
       results: [],
+      scored_not_reported: null,
     });
     for (const pr of report.prs) {
       expect(pr.predictions).toEqual([]);

@@ -145,6 +145,16 @@ const enableRepoCalibration = (r, labelsObservedBy) => {
 };
 
 invalid(
+  'scored_not_reported_inconsistent',
+  'scored_not_reported_inconsistent',
+  'retrospective.scored_not_reported.periods[0]',
+  (r) => {
+    // One scored PR is in neither the report nor a named reason.
+    r.retrospective.scored_not_reported.periods[0].scored += 1;
+  },
+  'reader_split',
+);
+invalid(
   'retrospective_status_mismatch',
   'retrospective_status_mismatch',
   'retrospective',
