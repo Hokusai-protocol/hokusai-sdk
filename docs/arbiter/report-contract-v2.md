@@ -1,9 +1,16 @@
 # Arbiter report content contract (`arbiter_report/v2`), proposed
 
-**Status: proposed (HOK-2826 step 1).** No scanner emits v2. `arbiter_report/v1`
-([report-contract.md](report-contract.md)) stays the emitted version until the
-site (HOK-2828) and the pipeline store (HOK-3217) accept v2, as the v1
-versioning rule requires. Until then the field names below can still change.
+**Status: proposed (HOK-2826 step 1, changed by HOK-3552).** v2 is emitted
+only on request: `hokusai-scan report --report-v2` and `report-scored`.
+`arbiter_report/v1` ([report-contract.md](report-contract.md)) stays the
+default until the site (HOK-2828) and the pipeline store (HOK-3217) accept v2,
+as the v1 versioning rule requires. Until then the field names below can still
+change.
+
+HOK-3552 changed the proposal for a head that reads PR text through a language
+model: `heads[].reader`, a `period` on every result, a `base_rate` cell,
+`training.dataset_sha256`, and nullable `training.dataset_version` and
+`training.split_manifest_sha256`.
 
 - Schema: `packages/core/schemas/arbiter-report.v2.schema.json`
 - Types and validator: `validateArbiterReportV2` in `@hokusai/core`
@@ -27,14 +34,14 @@ eligibility, with the same schema and the same invariants.
 
 ## What changes from v1
 
-| v1                                | v2                                                                            |
-| --------------------------------- | ----------------------------------------------------------------------------- |
-| `retrospective` (one, or null)    | `retrospective.results[]`: one per (target, horizon, calibration, segment)    |
-| `model_provenance` (one, or null) | `retrospective.heads[]` and `retrospective.calibrations[]`                    |
-| `prs[].prediction` (one, or null) | `prs[].predictions[]`: one per available calibration, with its eligibility    |
-| none                              | `prs[].targets[]`: the outcome per (target, horizon)                          |
-| none                              | `prs[].agent_at_merge`: agent attribution from evidence that existed at merge |
-| `policy`                          | adds `min_local_calibration_labels` (null until HOK-2824 defines N)           |
+| v1                                | v2                                                                                 |
+| --------------------------------- | ---------------------------------------------------------------------------------- |
+| `retrospective` (one, or null)    | `retrospective.results[]`: one per (target, horizon, calibration, segment, period) |
+| `model_provenance` (one, or null) | `retrospective.heads[]` and `retrospective.calibrations[]`                         |
+| `prs[].prediction` (one, or null) | `prs[].predictions[]`: one per available calibration, with its eligibility         |
+| none                              | `prs[].targets[]`: the outcome per (target, horizon)                               |
+| none                              | `prs[].agent_at_merge`: agent attribution from evidence that existed at merge      |
+| `policy`                          | adds `min_local_calibration_labels` (null until HOK-2824 defines N)                |
 
 `retrospective` itself is always present. When there's no valid artifact,
 `status` is `unavailable`, `unavailable_reasons` says why, and there are no
@@ -49,10 +56,14 @@ results or predictions.
 - the `target` (a corrective-rework definition such as `cr-0.2.0`) and
   `horizon_days`;
 - `score_direction`;
-- `training` provenance: corpus, dataset version, repo count, whether this
+- `reader`: the language model whose reading of each PR feeds the score, and
+  its `knowledge_cutoff` (a UTC date). Null when the head uses none;
+- `training` provenance: corpus, dataset version or content hash, repo count, whether this
   repo is in the training data (`repo_membership`), `split` (`leave_repo_out`
-  or `time_split`), the split manifest hash, `rows_merged_before` (the latest
-  training merge) and `labels_observed_by` (when training labels were read).
+  or `time_split`), the split manifest hash (null when the membership list is
+  inside the artifact, which `artifact_sha256` covers), `rows_merged_before`
+  (the latest training merge) and `labels_observed_by` (when training labels
+  were read).
 
 **Calibrations** belong to a head. Each is `portable` or `repo_calibrated`,
 and either `available` (with a version and a threshold) or `unavailable` (with
@@ -74,9 +85,16 @@ the threshold. An available repo-calibrated result needs `fit` provenance and
 
 - counts: eligible, scored, evaluable, flagged, positive, TP, FP, FN, TN;
 - reason counts for excluded, unscored and unevaluable PRs;
-- three cells with declared denominators: `precision` (n = TP + FP), `recall`
-  (n = TP + FN) and `flag_rate` (n = scored, including PRs whose outcome isn't
-  known yet).
+- four cells with declared denominators: `precision` (n = TP + FP), `recall`
+  (n = TP + FN), `flag_rate` (n = scored, including PRs whose outcome isn't
+  known yet) and `base_rate` (n = evaluable: the share of scored PRs with a
+  known outcome that were reverted or repaired).
+
+**Periods.** Every result has a `period`. `all` covers every PR.
+`after_reader_cutoff` covers only PRs merged on a later UTC day than the
+head's `reader.knowledge_cutoff`. The reader may have seen earlier PRs, and
+what happened to them, in its own training. A head with a reader must give
+every result for both periods; a head without one has `all` only.
 
 ## Every number is recomputed from the rows
 
@@ -115,6 +133,8 @@ that payloads are consistent; it doesn't check policy.
 | `result_counts_not_reproducible`           | Counts or reason tallies differ from the rows                                                                                             |
 | `result_metric_mismatch`                   | A cell's n or shown value differs from the rows                                                                                           |
 | `zero_denominator_shown`                   | A cell is shown with no denominator                                                                                                       |
+| `reader_cutoff_missing`                    | A result is for PRs merged after a reader's cutoff, but its head names no reader                                                          |
+| `reader_period_missing`                    | A head names a reader, but a result is not also given for PRs merged after its cutoff                                                     |
 
 The v1 invariants (`suppressed_cell_has_value`, `section_status_mismatch`,
 `prediction_without_provenance`, `horizon_not_declared` and the rest) still
@@ -128,6 +148,7 @@ inside heads, calibrations, results, predictions and targets.
 | --------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `retrospective` | Leave-repo-out on a repo outside the training data. Both segments shown; repo calibration unavailable                    |
 | `time-split`    | A repo in the training data. PRs before the split are excluded; the agent segment is suppressed below the positive floor |
+| `reader-split`  | A head with a reader. Every result is given for all PRs and for PRs merged after the reader's cutoff                     |
 | `suppressed`    | A 12-PR repo. Both results suppressed for `reworked_below_floor`; descriptive coverage still shown                       |
 | `unavailable`   | No artifact: `unavailable: no_artifact`, with no predictions                                                             |
 
@@ -155,7 +176,12 @@ Decision Log once it's adopted.
    positives. `min_local_calibration_labels` waits on HOK-2824.
 5. **Size limits:** at most 4 heads, 8 calibrations, 64 results, and 16
    predictions per PR.
-6. **Rollout:** the site and store vendor `fixtures/arbiter/report-v2/` and
+6. **Reader cutoff:** "after" means a later UTC day than the cutoff date. A PR
+   merged on the cutoff day is not after it.
+7. **`trained_at` for a deterministic fit:** `rework-risk/0.2.0` is refitted
+   byte-identically from its dataset, so its `trained_at` is when the training
+   dataset was assembled.
+8. **Rollout:** the site and store vendor `fixtures/arbiter/report-v2/` and
    validate with the core validator. Only then does the scanner emit v2 (step
    6). v1 output stays available for consumers that only use the descriptive
    report.

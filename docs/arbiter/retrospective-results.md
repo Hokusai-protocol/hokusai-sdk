@@ -1,8 +1,16 @@
 # Retrospective metrics and suppression (HOK-2826 step 4)
 
-**Status: fixture-only.** This runs on synthetic `data_origin: fixture`
-artifacts and made-up outcomes. No scanner calls it, emission stays
-`arbiter_report/v1`, and no predictive number is produced or claimed from it.
+**Status: in use, v2 off by default.** The report scan calls this for a pinned
+fixture artifact and for a pinned scores file
+([retrospective-scan.md](retrospective-scan.md),
+[scored-report.md](scored-report.md)). Emission stays `arbiter_report/v1`
+unless `--report-v2` is given. The tests here use synthetic artifacts and
+made-up outcomes.
+
+Since HOK-3552 each result also has a `base_rate` cell (positives over
+evaluable PRs, with the cell floor only) and a `period`. A head that names a
+reader gets every result twice: for all PRs, and for PRs merged after the
+reader's knowledge cutoff. Each is suppressed on its own counts.
 
 - Code: `packages/scan/src/retrospective/results.ts`
 - Exports: `buildRetrospective`, `composeReportV2`,

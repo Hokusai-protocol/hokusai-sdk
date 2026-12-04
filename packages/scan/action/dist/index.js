@@ -3421,6 +3421,7 @@ var RETROSPECTIVE_TARGETS = Object.freeze(
   Object.keys(CORRECTIVE_REWORK_DEFINITIONS)
 );
 var RETROSPECTIVE_SEGMENTS = ["all", "agent_attributed"];
+var RETROSPECTIVE_PERIODS = ["all", "after_reader_cutoff"];
 var RETROSPECTIVE_CALIBRATION_KINDS = [
   "portable",
   "repo_calibrated"
@@ -3503,13 +3504,15 @@ var head = reportSchemaKit.obj({
   target,
   horizon_days: horizon2,
   score_direction: { const: "higher_is_riskier" },
+  reader: reportSchemaKit.nullable(reportSchemaKit.obj({ model: reportSchemaKit.modelId, knowledge_cutoff: reportSchemaKit.date })),
   training: reportSchemaKit.obj({
     corpus_id: reportSchemaKit.id,
-    dataset_version: reportSchemaKit.semver,
+    dataset_version: reportSchemaKit.nullable(reportSchemaKit.semver),
+    dataset_sha256: reportSchemaKit.nullable(sha256),
     repo_count: reportSchemaKit.int(1),
     repo_membership: reportSchemaKit.en(["excluded", "included"]),
     split: reportSchemaKit.en(["leave_repo_out", "time_split"]),
-    split_manifest_sha256: sha256,
+    split_manifest_sha256: reportSchemaKit.nullable(sha256),
     rows_merged_before: reportSchemaKit.timestamp,
     labels_observed_by: reportSchemaKit.timestamp
   }),
@@ -3540,6 +3543,7 @@ var result = reportSchemaKit.obj({
   horizon_days: horizon2,
   calibration_ref: reportSchemaKit.id,
   segment: reportSchemaKit.en(RETROSPECTIVE_SEGMENTS),
+  period: reportSchemaKit.en(RETROSPECTIVE_PERIODS),
   basis: { const: "out_of_sample_prediction" },
   status: reportSchemaKit.en(["shown", "suppressed"]),
   suppression_reasons: reportSchemaKit.reasons,
@@ -3559,7 +3563,8 @@ var result = reportSchemaKit.obj({
   not_evaluable: counted(TARGET_NOT_EVALUABLE_REASONS),
   precision: reportSchemaKit.cell,
   recall: reportSchemaKit.cell,
-  flag_rate: reportSchemaKit.cell
+  flag_rate: reportSchemaKit.cell,
+  base_rate: reportSchemaKit.cell
 });
 var keptProps = without(v1.properties, ["retrospective", "model_provenance"]);
 var ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
@@ -3581,13 +3586,17 @@ var ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
   }),
   $defs: v1.$defs
 });
+var mergedAfterReaderCutoff = (mergedAt, knowledgeCutoff) => {
+  const time = Date.parse(mergedAt);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) > knowledgeCutoff;
+};
 var tally = (order, seen) => order.flatMap((reason) => {
   const count = seen.filter((s) => s === reason).length;
   return count ? [{ reason, count }] : [];
 });
-function deriveRetrospectiveCounts(prs, key) {
+function deriveRetrospectiveCounts(prs, key, readerCutoff = null) {
   const rows = prs.filter(
-    (pr2) => key.segment === "all" || pr2.agent_at_merge === "agent"
+    (pr2) => (key.segment === "all" || pr2.agent_at_merge === "agent") && (key.period === "all" || readerCutoff !== null && mergedAfterReaderCutoff(pr2.merged_at, readerCutoff))
   );
   const c = {
     eligible: 0,
@@ -3648,7 +3657,8 @@ function deriveRetrospectiveCounts(prs, key) {
     not_evaluable: tally(TARGET_NOT_EVALUABLE_REASONS, notEvaluable),
     precision: ratio3(c.tp, c.tp + c.fp),
     recall: ratio3(c.tp, c.tp + c.fn),
-    flag_rate: ratio3(c.flagged, c.scored)
+    flag_rate: ratio3(c.flagged, c.scored),
+    base_rate: ratio3(c.positive, c.evaluable)
   };
 }
 function sortedJson(value) {
@@ -3754,7 +3764,7 @@ function invariantV2(report) {
   const keys = /* @__PURE__ */ new Set();
   retro.results.forEach((r, i) => {
     const path4 = `retrospective.results[${i}]`;
-    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}`;
+    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}/${r.period}`;
     if (keys.has(key)) add2("result_key_duplicate", path4);
     keys.add(key);
     if (!report.scan.horizons_days.includes(r.horizon_days))
@@ -3774,11 +3784,19 @@ function invariantV2(report) {
       add2("section_status_mismatch", path4);
     if (r.status === "shown" && !report.eligibility.retrospective)
       add2("model_table_ineligible_but_shown", path4);
-    const d = deriveRetrospectiveCounts(report.prs, r);
+    const cutoff = h?.reader?.knowledge_cutoff ?? null;
+    if (r.period === "after_reader_cutoff" && cutoff === null)
+      add2("reader_cutoff_missing", `${path4}.period`);
+    const d = deriveRetrospectiveCounts(report.prs, r, cutoff);
     const same = (a, b) => sortedJson(a) === sortedJson(b);
     if (!same(d.counts, r.counts) || !same(d.excluded, r.excluded) || !same(d.not_scored, r.not_scored) || !same(d.not_evaluable, r.not_evaluable))
       add2("result_counts_not_reproducible", `${path4}.counts`);
-    for (const m of ["precision", "recall", "flag_rate"]) {
+    for (const m of [
+      "precision",
+      "recall",
+      "flag_rate",
+      "base_rate"
+    ]) {
       const cell3 = r[m];
       checkCell(cell3, `${path4}.${m}`, "out_of_sample_prediction");
       if (r.status === "suppressed" && !cell3.suppressed)
@@ -3790,6 +3808,15 @@ function invariantV2(report) {
           add2("result_metric_mismatch", `${path4}.${m}`);
       }
     }
+  });
+  retro.results.forEach((r, i) => {
+    const reader = heads.get(
+      calibrations.get(r.calibration_ref)?.head_ref ?? ""
+    )?.reader;
+    if (reader && r.period === "all" && !keys.has(
+      `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}/after_reader_cutoff`
+    ))
+      add2("reader_period_missing", `retrospective.results[${i}]`);
   });
   return errors;
 }
@@ -18031,8 +18058,8 @@ function cell2(n, value, k, reasons2) {
     suppression_reasons: []
   };
 }
-function buildResult(rows, key, policy2) {
-  const d = deriveRetrospectiveCounts(rows, key);
+function buildResult(rows, key, policy2, readerCutoff) {
+  const d = deriveRetrospectiveCounts(rows, key, readerCutoff);
   const floor = policy2.min_reworked_for_retrospective;
   const whole = d.counts.positive < floor ? ["reworked_below_floor"] : [];
   const reasonsFor = (n, needsPositives) => [
@@ -18058,7 +18085,13 @@ function buildResult(rows, key, policy2) {
     d.counts.flagged,
     reasonsFor(d.flag_rate.n, false)
   );
-  const cells = [precision, recall, flag_rate];
+  const base_rate = cell2(
+    d.base_rate.n,
+    d.base_rate.value,
+    d.counts.positive,
+    reasonsFor(d.base_rate.n, false)
+  );
+  const cells = [precision, recall, flag_rate, base_rate];
   const suppressed = cells.every((c) => c.suppressed);
   return {
     ...key,
@@ -18071,7 +18104,8 @@ function buildResult(rows, key, policy2) {
     not_evaluable: d.not_evaluable,
     precision,
     recall,
-    flag_rate
+    flag_rate,
+    base_rate
   };
 }
 var SHA256 = /^[0-9a-f]{64}$/;
@@ -18082,7 +18116,7 @@ function provenanceGap(scoring, input) {
     return "target_not_supported";
   const t = head2.training;
   const available = calibrations.filter((c) => c.status === "available");
-  const complete = SHA256.test(head2.artifact_sha256) && SHA256.test(t.split_manifest_sha256) && Number.isFinite(Date.parse(t.rows_merged_before)) && Number.isFinite(Date.parse(t.labels_observed_by)) && Number.isFinite(Date.parse(head2.trained_at)) && available.length > 0 && new Set(calibrations.map((c) => c.calibration_ref)).size === calibrations.length && calibrations.every((c) => c.head_ref === head2.head_ref) && available.every((c) => c.threshold !== null && c.version !== null);
+  const complete = SHA256.test(head2.artifact_sha256) && (t.split_manifest_sha256 === null || SHA256.test(t.split_manifest_sha256)) && (t.dataset_version !== null || SHA256.test(t.dataset_sha256 ?? "")) && Number.isFinite(Date.parse(t.rows_merged_before)) && Number.isFinite(Date.parse(t.labels_observed_by)) && Number.isFinite(Date.parse(head2.trained_at)) && available.length > 0 && new Set(calibrations.map((c) => c.calibration_ref)).size === calibrations.length && calibrations.every((c) => c.head_ref === head2.head_ref) && available.every((c) => c.threshold !== null && c.version !== null);
   return complete ? null : "provenance_invalid";
 }
 function buildRetrospective(input) {
@@ -18102,6 +18136,7 @@ function buildRetrospective(input) {
   const bare = (pr2) => ({
     pr_number: pr2.pr_number,
     merge_sha: pr2.merge_sha,
+    merged_at: pr2.merged_at,
     agent_at_merge: agentAt.get(keyOf(pr2)) ?? "unknown",
     targets: [],
     predictions: []
@@ -18145,17 +18180,25 @@ function buildRetrospective(input) {
       predictions: predictions.get(keyOf(pr2)).map((p) => ({ ...p }))
     })
   );
+  const readerCutoff = head2.reader?.knowledge_cutoff ?? null;
+  const periods = RETROSPECTIVE_PERIODS.filter(
+    (period) => period === "all" || readerCutoff !== null
+  );
   const results = scoring.calibrations.filter((c) => c.status === "available").flatMap(
-    (c) => RETROSPECTIVE_SEGMENTS.map(
-      (segment) => buildResult(
-        prs,
-        {
-          target: head2.target,
-          horizon_days: head2.horizon_days,
-          calibration_ref: c.calibration_ref,
-          segment
-        },
-        policy2
+    (c) => periods.flatMap(
+      (period) => RETROSPECTIVE_SEGMENTS.map(
+        (segment) => buildResult(
+          prs,
+          {
+            target: head2.target,
+            horizon_days: head2.horizon_days,
+            calibration_ref: c.calibration_ref,
+            segment,
+            period
+          },
+          policy2,
+          readerCutoff
+        )
       )
     )
   );
@@ -19243,9 +19286,11 @@ function loadRetrospectiveScorer(input) {
     target: env.target,
     horizon_days: env.horizon_days,
     score_direction: "higher_is_riskier",
+    reader: null,
     training: {
       corpus_id: training.corpus_id,
       dataset_version: training.dataset_version,
+      dataset_sha256: null,
       repo_count: training.repo_count,
       repo_membership: split === "time_split" ? "included" : "excluded",
       split,
@@ -19391,6 +19436,7 @@ function retrospectiveStateConfig(head2) {
     split: head2.training.split,
     split_manifest_sha256: head2.training.split_manifest_sha256,
     dataset_version: head2.training.dataset_version,
+    dataset_sha256: head2.training.dataset_sha256,
     corrective_labeller: CORRECTIVE_LABELLER_VERSION
   };
 }

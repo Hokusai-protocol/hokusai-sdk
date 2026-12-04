@@ -2202,6 +2202,7 @@
               "target",
               "horizon_days",
               "score_direction",
+              "reader",
               "training",
               "trained_at"
             ],
@@ -2261,12 +2262,38 @@
               "score_direction": {
                 "const": "higher_is_riskier"
               },
+              "reader": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "model",
+                      "knowledge_cutoff"
+                    ],
+                    "properties": {
+                      "model": {
+                        "type": "string",
+                        "pattern": "^[a-z0-9][a-z0-9._:/@-]{0,119}$"
+                      },
+                      "knowledge_cutoff": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "training": {
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
                   "corpus_id",
                   "dataset_version",
+                  "dataset_sha256",
                   "repo_count",
                   "repo_membership",
                   "split",
@@ -2280,8 +2307,26 @@
                     "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
                   },
                   "dataset_version": {
-                    "type": "string",
-                    "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[A-Za-z0-9.-]+)?$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "dataset_sha256": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "repo_count": {
                     "type": "integer",
@@ -2300,8 +2345,15 @@
                     ]
                   },
                   "split_manifest_sha256": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{64}$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "rows_merged_before": {
                     "type": "string",
@@ -2461,6 +2513,7 @@
               "horizon_days",
               "calibration_ref",
               "segment",
+              "period",
               "basis",
               "status",
               "suppression_reasons",
@@ -2470,7 +2523,8 @@
               "not_evaluable",
               "precision",
               "recall",
-              "flag_rate"
+              "flag_rate",
+              "base_rate"
             ],
             "properties": {
               "target": {
@@ -2495,6 +2549,12 @@
                 "enum": [
                   "all",
                   "agent_attributed"
+                ]
+              },
+              "period": {
+                "enum": [
+                  "all",
+                  "after_reader_cutoff"
                 ]
               },
               "basis": {
@@ -2818,6 +2878,92 @@
                 }
               },
               "flag_rate": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "basis",
+                  "n",
+                  "value",
+                  "ci",
+                  "suppressed",
+                  "suppression_reasons"
+                ],
+                "properties": {
+                  "basis": {
+                    "enum": [
+                      "descriptive",
+                      "out_of_sample_prediction"
+                    ]
+                  },
+                  "n": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "value": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": -1000000000000000,
+                        "maximum": 1000000000000000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "ci": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "low",
+                          "high",
+                          "level"
+                        ],
+                        "properties": {
+                          "low": {
+                            "type": "number",
+                            "minimum": -1000000000000000,
+                            "maximum": 1000000000000000
+                          },
+                          "high": {
+                            "type": "number",
+                            "minimum": -1000000000000000,
+                            "maximum": 1000000000000000
+                          },
+                          "level": {
+                            "const": 0.95
+                          }
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "suppressed": {
+                    "type": "boolean"
+                  },
+                  "suppression_reasons": {
+                    "type": "array",
+                    "items": {
+                      "enum": [
+                        "n_below_floor",
+                        "agent_coverage_below_floor",
+                        "harness_coverage_below_floor",
+                        "exact_model_coverage_below_floor",
+                        "harness_only_evidence",
+                        "cost_coverage_below_floor",
+                        "reworked_below_floor",
+                        "no_model_provenance",
+                        "horizon_not_mature"
+                      ]
+                    }
+                  }
+                }
+              },
+              "base_rate": {
                 "type": "object",
                 "additionalProperties": false,
                 "required": [

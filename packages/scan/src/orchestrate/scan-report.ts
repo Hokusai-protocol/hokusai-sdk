@@ -76,6 +76,7 @@ export function retrospectiveStateConfig(head: RetrospectiveHeadV2) {
     split: head.training.split,
     split_manifest_sha256: head.training.split_manifest_sha256,
     dataset_version: head.training.dataset_version,
+    dataset_sha256: head.training.dataset_sha256,
     corrective_labeller: CORRECTIVE_LABELLER_VERSION,
   };
 }

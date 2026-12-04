@@ -12,9 +12,11 @@
  * - `retrospective.calibrations`: the portable prior and the repo-calibrated
  *   variant, each with its threshold and fit provenance, or a typed reason it
  *   is unavailable.
- * - `retrospective.results`: one per (target, horizon, calibration, segment),
- *   with confusion counts, exclusion reasons and precision/recall/flag-rate
- *   cells whose denominators are declared.
+ * - `retrospective.results`: one per (target, horizon, calibration, segment,
+ *   period), with confusion counts, exclusion reasons and precision, recall,
+ *   flag-rate and base-rate cells whose denominators are declared.
+ * - A head whose scores depend on a language model names that reader and its
+ *   knowledge cutoff, and every result is repeated for PRs merged after it.
  * - Per PR: target outcomes per (target, horizon), one prediction per
  *   calibration with its eligibility, and agent attribution as of merge.
  *
@@ -46,6 +48,12 @@ export const RETROSPECTIVE_TARGETS = Object.freeze(
 export type RetrospectiveTarget = string;
 export const RETROSPECTIVE_SEGMENTS = ['all', 'agent_attributed'] as const;
 export type RetrospectiveSegment = (typeof RETROSPECTIVE_SEGMENTS)[number];
+/**
+ * `after_reader_cutoff`: only PRs merged after the reader's knowledge cutoff.
+ * The reader cannot have seen those PRs, or what happened to them, in training.
+ */
+export const RETROSPECTIVE_PERIODS = ['all', 'after_reader_cutoff'] as const;
+export type RetrospectivePeriod = (typeof RETROSPECTIVE_PERIODS)[number];
 export const RETROSPECTIVE_CALIBRATION_KINDS = [
   'portable',
   'repo_calibrated',
@@ -99,6 +107,8 @@ export const ARBITER_REPORT_V2_INVARIANT_CODES = [
   'result_counts_not_reproducible',
   'result_metric_mismatch',
   'zero_denominator_shown',
+  'reader_cutoff_missing',
+  'reader_period_missing',
 ] as const;
 export type ArbiterReportV2InvariantCode =
   (typeof ARBITER_REPORT_V2_INVARIANT_CODES)[number];
@@ -117,14 +127,23 @@ export interface RetrospectiveHeadV2 {
   target: RetrospectiveTarget;
   horizon_days: 14 | 30 | 60;
   score_direction: 'higher_is_riskier';
+  /**
+   * The language model whose reading of each PR feeds the score, or null when
+   * the head uses none. PRs merged on or before `knowledge_cutoff` (a UTC
+   * date) may have been in the reader's own training data.
+   */
+  reader: { model: string; knowledge_cutoff: string } | null;
   training: {
     corpus_id: string;
-    dataset_version: string;
+    /** The training dataset: a version, a content hash, or both. */
+    dataset_version: string | null;
+    dataset_sha256: string | null;
     repo_count: number;
     /** Whether this report's repo is in the training, tuning or calibration data. */
     repo_membership: 'excluded' | 'included';
     split: 'leave_repo_out' | 'time_split';
-    split_manifest_sha256: string;
+    /** Null when the membership list is inside the artifact itself, which `artifact_sha256` covers. */
+    split_manifest_sha256: string | null;
     /** Latest merge time among training rows. */
     rows_merged_before: string;
     /** When the training labels were observed; later than every training merge. */
@@ -169,6 +188,7 @@ export interface RetrospectiveResultV2 {
   horizon_days: 14 | 30 | 60;
   calibration_ref: string;
   segment: RetrospectiveSegment;
+  period: RetrospectivePeriod;
   basis: 'out_of_sample_prediction';
   status: 'shown' | 'suppressed';
   suppression_reasons: SuppressionReason[];
@@ -182,6 +202,8 @@ export interface RetrospectiveResultV2 {
   recall: ReportCell;
   /** n = scored: flagged share of every scored PR, including immature ones. */
   flag_rate: ReportCell;
+  /** n = evaluable: the share of scored PRs with a known outcome that were reverted or repaired. */
+  base_rate: ReportCell;
 }
 
 export interface PrTargetV2 {
@@ -308,13 +330,15 @@ const head = k.obj({
   target,
   horizon_days: horizon,
   score_direction: { const: 'higher_is_riskier' },
+  reader: k.nullable(k.obj({ model: k.modelId, knowledge_cutoff: k.date })),
   training: k.obj({
     corpus_id: k.id,
-    dataset_version: k.semver,
+    dataset_version: k.nullable(k.semver),
+    dataset_sha256: k.nullable(sha256),
     repo_count: k.int(1),
     repo_membership: k.en(['excluded', 'included']),
     split: k.en(['leave_repo_out', 'time_split']),
-    split_manifest_sha256: sha256,
+    split_manifest_sha256: k.nullable(sha256),
     rows_merged_before: k.timestamp,
     labels_observed_by: k.timestamp,
   }),
@@ -345,6 +369,7 @@ const result = k.obj({
   horizon_days: horizon,
   calibration_ref: k.id,
   segment: k.en(RETROSPECTIVE_SEGMENTS),
+  period: k.en(RETROSPECTIVE_PERIODS),
   basis: { const: 'out_of_sample_prediction' },
   status: k.en(['shown', 'suppressed']),
   suppression_reasons: k.reasons,
@@ -365,6 +390,7 @@ const result = k.obj({
   precision: k.cell,
   recall: k.cell,
   flag_rate: k.cell,
+  base_rate: k.cell,
 });
 
 const keptProps = without(v1.properties, ['retrospective', 'model_provenance']);
@@ -393,7 +419,7 @@ export const ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
 /** The key of one retrospective result. */
 export type RetrospectiveKey = Pick<
   RetrospectiveResultV2,
-  'target' | 'horizon_days' | 'calibration_ref' | 'segment'
+  'target' | 'horizon_days' | 'calibration_ref' | 'segment' | 'period'
 >;
 
 export interface DerivedRetrospective {
@@ -405,13 +431,29 @@ export interface DerivedRetrospective {
   precision: { n: number; value: number | null };
   recall: { n: number; value: number | null };
   flag_rate: { n: number; value: number | null };
+  base_rate: { n: number; value: number | null };
 }
 
-/** The three per-PR fields the counts are derived from. A full {@link PrRowV2} qualifies. */
+/** The per-PR fields the counts are derived from. A full {@link PrRowV2} qualifies. */
 export type RetrospectiveCountRow = Pick<
   PrRowV2,
-  'agent_at_merge' | 'targets' | 'predictions'
+  'merged_at' | 'agent_at_merge' | 'targets' | 'predictions'
 >;
+
+/**
+ * True when a PR merged after the reader's knowledge cutoff, a UTC date: on a
+ * later UTC day. An unreadable merge time is never "after".
+ */
+export const mergedAfterReaderCutoff = (
+  mergedAt: string,
+  knowledgeCutoff: string,
+): boolean => {
+  const time = Date.parse(mergedAt);
+  return (
+    Number.isFinite(time) &&
+    new Date(time).toISOString().slice(0, 10) > knowledgeCutoff
+  );
+};
 
 const tally = <R extends string>(
   order: readonly R[],
@@ -426,14 +468,21 @@ const tally = <R extends string>(
  * The single definition of a result's counts, shared by the validator and the
  * scanner (HOK-2826 step 4). The agent segment is PRs attributed to an agent
  * at merge; unknown attribution is in neither the agent segment nor counted
- * as human. Unknown outcomes are never negatives.
+ * as human. Unknown outcomes are never negatives. The `after_reader_cutoff`
+ * period keeps only PRs merged after `readerCutoff`, the knowledge cutoff of
+ * the result's head; with no cutoff it is empty.
  */
 export function deriveRetrospectiveCounts(
   prs: readonly RetrospectiveCountRow[],
   key: RetrospectiveKey,
+  readerCutoff: string | null = null,
 ): DerivedRetrospective {
   const rows = prs.filter(
-    (pr) => key.segment === 'all' || pr.agent_at_merge === 'agent',
+    (pr) =>
+      (key.segment === 'all' || pr.agent_at_merge === 'agent') &&
+      (key.period === 'all' ||
+        (readerCutoff !== null &&
+          mergedAfterReaderCutoff(pr.merged_at, readerCutoff))),
   );
   const c: RetrospectiveCountsV2 = {
     eligible: 0,
@@ -495,6 +544,7 @@ export function deriveRetrospectiveCounts(
     precision: ratio(c.tp, c.tp + c.fp),
     recall: ratio(c.tp, c.tp + c.fn),
     flag_rate: ratio(c.flagged, c.scored),
+    base_rate: ratio(c.positive, c.evaluable),
   };
 }
 
@@ -679,7 +729,7 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
   const keys = new Set<string>();
   retro.results.forEach((r, i) => {
     const path = `retrospective.results[${i}]`;
-    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}`;
+    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}/${r.period}`;
     if (keys.has(key)) add('result_key_duplicate', path);
     keys.add(key);
     if (!report.scan.horizons_days.includes(r.horizon_days))
@@ -700,7 +750,10 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
     if (r.status === 'shown' && !report.eligibility.retrospective)
       add('model_table_ineligible_but_shown', path);
 
-    const d = deriveRetrospectiveCounts(report.prs, r);
+    const cutoff = h?.reader?.knowledge_cutoff ?? null;
+    if (r.period === 'after_reader_cutoff' && cutoff === null)
+      add('reader_cutoff_missing', `${path}.period`);
+    const d = deriveRetrospectiveCounts(report.prs, r, cutoff);
     // Key order is not part of a JSON value: a report re-read from sorted-key JSON must still match.
     const same = (a: unknown, b: unknown) => sortedJson(a) === sortedJson(b);
     if (
@@ -710,7 +763,12 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
       !same(d.not_evaluable, r.not_evaluable)
     )
       add('result_counts_not_reproducible', `${path}.counts`);
-    for (const m of ['precision', 'recall', 'flag_rate'] as const) {
+    for (const m of [
+      'precision',
+      'recall',
+      'flag_rate',
+      'base_rate',
+    ] as const) {
       const cell = r[m];
       checkCell(cell, `${path}.${m}`, 'out_of_sample_prediction');
       if (r.status === 'suppressed' && !cell.suppressed)
@@ -725,6 +783,20 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
           add('result_metric_mismatch', `${path}.${m}`);
       }
     }
+  });
+  // A head with a reader: every result is also given for PRs merged after the reader's cutoff.
+  retro.results.forEach((r, i) => {
+    const reader = heads.get(
+      calibrations.get(r.calibration_ref)?.head_ref ?? '',
+    )?.reader;
+    if (
+      reader &&
+      r.period === 'all' &&
+      !keys.has(
+        `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}/after_reader_cutoff`,
+      )
+    )
+      add('reader_period_missing', `retrospective.results[${i}]`);
   });
   return errors;
 }

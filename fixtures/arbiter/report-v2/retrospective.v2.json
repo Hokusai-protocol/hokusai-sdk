@@ -10884,9 +10884,11 @@
         "target": "cr-0.2.0",
         "horizon_days": 30,
         "score_direction": "higher_is_riskier",
+        "reader": null,
         "training": {
           "corpus_id": "fixture-corpus",
           "dataset_version": "1.0.0",
+          "dataset_sha256": null,
           "repo_count": 20,
           "repo_membership": "excluded",
           "split": "leave_repo_out",
@@ -10930,6 +10932,7 @@
         "horizon_days": 30,
         "calibration_ref": "portable",
         "segment": "all",
+        "period": "all",
         "basis": "out_of_sample_prediction",
         "status": "shown",
         "suppression_reasons": [],
@@ -10997,6 +11000,18 @@
           },
           "suppressed": false,
           "suppression_reasons": []
+        },
+        "base_rate": {
+          "basis": "out_of_sample_prediction",
+          "n": 94,
+          "value": 0.3404255319148936,
+          "ci": {
+            "low": 0.2526,
+            "high": 0.4408,
+            "level": 0.95
+          },
+          "suppressed": false,
+          "suppression_reasons": []
         }
       },
       {
@@ -11004,6 +11019,7 @@
         "horizon_days": 30,
         "calibration_ref": "portable",
         "segment": "agent_attributed",
+        "period": "all",
         "basis": "out_of_sample_prediction",
         "status": "shown",
         "suppression_reasons": [],
@@ -11062,6 +11078,18 @@
           "ci": {
             "low": 0.3795,
             "high": 0.5961,
+            "level": 0.95
+          },
+          "suppressed": false,
+          "suppression_reasons": []
+        },
+        "base_rate": {
+          "basis": "out_of_sample_prediction",
+          "n": 78,
+          "value": 0.34615384615384615,
+          "ci": {
+            "low": 0.2501,
+            "high": 0.4567,
             "level": 0.95
           },
           "suppressed": false,
