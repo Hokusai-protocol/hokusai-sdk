@@ -62,3 +62,18 @@ export function runnableRepos(manifest: CohortManifest, only?: string): CohortRe
   }
   return all.filter((r) => RUNNABLE_STATUSES.includes(r.status));
 }
+
+/**
+ * A manifest for one repository that is in no cohort (HOK-3552), so the corpus
+ * commands can collect it for a scored report. The window is whole UTC days:
+ * from the day `from` falls on, to the day after `until` falls on.
+ */
+export function oneRepoManifest(repo: string, window: { from: Date; until: Date }): CohortManifest {
+  const day = (date: Date, add = 0) => new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + add)).toISOString().slice(0, 10);
+  return parseCohortManifest({
+    manifest_version: 'one-repo/1.0.0',
+    window: { merged_from: day(window.from), merged_until: day(window.until, 1) },
+    repos: [{ repo, status: 'kept' }],
+    alternates: [],
+  });
+}

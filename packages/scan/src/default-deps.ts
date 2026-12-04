@@ -219,16 +219,38 @@ export function createOfflineGitHubClient(): SurvivalGitHubClient {
 }
 
 
+const GATEWAY_ERROR = /HTTP 50[234]/i;
+const GATEWAY_RETRY_WAITS_MS = [2_000, 10_000, 30_000];
+
+/**
+ * Wraps a `gh` runner so a gateway error (502, 503, 504) is retried a few times. A report
+ * scan makes thousands of calls and one transient failure otherwise ends it. Other failures,
+ * a 500 included, are returned at once.
+ */
+export function withGatewayRetry<A>(run: (args: A) => GhResult, sleep: (ms: number) => void = (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)): (args: A) => GhResult {
+  return (args) => {
+    for (let attempt = 0; ; attempt++) {
+      const result = run(args);
+      const wait = GATEWAY_RETRY_WAITS_MS[attempt];
+      if (result.exitCode === 0 || wait === undefined || !GATEWAY_ERROR.test(result.stderr)) return result;
+      sleep(wait);
+    }
+  };
+}
+
 /** GitHub API adapter for report scans. This ambient shell is the only place the token is read. */
 export function createDefaultScanGitHubClient(
   target: { owner: string; repo: string; repoDir: string; token?: string },
-  options: { rateLimitWait?: RateLimitWait | undefined; runGh?: ((args: readonly string[]) => GhResult) | undefined } = {},
+  options: { rateLimitWait?: RateLimitWait | undefined; runGh?: ((args: readonly string[]) => GhResult) | undefined; gatewaySleep?: ((ms: number) => void) | undefined } = {},
 ): ScanGitHubClient {
   const env = target.token ? { ...process.env, GH_TOKEN: target.token } : process.env;
-  const runGh = withRateLimitWait(
-    options.runGh ?? ((args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir, maxBuffer: 16 * 1024 * 1024 })),
-    options.rateLimitWait,
-    env,
+  const runGh = withGatewayRetry(
+    withRateLimitWait(
+      options.runGh ?? ((args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir, maxBuffer: 16 * 1024 * 1024 })),
+      options.rateLimitWait,
+      env,
+    ),
+    options.gatewaySleep,
   );
   const fail = (result: GhResult): never => {
     throw new ScanUpstreamError(classifyUpstreamFailure(result));

@@ -23,7 +23,11 @@ import { CI_FAILED_STATES, type CiEvidence, type PrEvidence } from './features.j
 
 export const EVIDENCE_BATCH_SIZE = 25;
 
-/** The probe found no retained CI before 2025Q4; this leaves a quarter of margin. */
+/**
+ * The corpus default for the earliest merge whose CI is captured. The cohort probe found no
+ * retained CI before 2025Q4; this leaves a quarter of margin. A run over another repo or window
+ * passes its own date (`corpus-features --ci-capture-from`).
+ */
 export const CI_CAPTURE_FROM = '2025-07-01T00:00:00Z';
 
 export type CaptureKind = 'evidence' | 'ci' | 'timeline';

@@ -98,6 +98,8 @@ export function retrospectiveStateConfig(head: RetrospectiveHeadV2, scoresSha256
 }
 export interface RunReportScanOptions {
   lookbackDays?: number; maxLookbackDays?: number; maxPrs?: number; horizons?: HorizonDays[];
+  /** The window ends this many days before the clock, so every PR in it can have an outcome. Default 0. */
+  minAgeDays?: number;
   attributionConfig?: AttributionConfig; staticAnalysis?: 'off' | 'committed'; policy?: ReportPolicy; scannerVersion: string; stateDir?: string;
   /** Allows the CLI to checkpoint only after it has successfully emitted the report. */
   onStateSave?: (save: () => void) => void;
@@ -122,6 +124,8 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   if (requested > maxLookback) deps.onDiagnostic?.(`warn: lookback clamped to ${maxLookback} days`);
   const maxPrs = options.maxPrs ?? 500;
   const from = new Date(now.getTime() - lookbackDays * 86_400_000);
+  // Outcomes are still observed up to `now`; only the PRs reported on end earlier.
+  const windowTo = new Date(now.getTime() - Math.max(0, options.minAgeDays ?? 0) * 86_400_000);
   // A pinned artifact is verified before any scan work, so a bad pin fails fast.
   let scorer: LoadedRetrospectiveScorer | null = null;
   const pin = options.retrospective?.pin ?? null;
@@ -170,11 +174,11 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head, pin && isScoresPin(pin) ? pin.scores_sha256 : null) } : {}) } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha) => isAncestor(deps.runGit, sha, target.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.('info: incremental cache invalidated; performing a full rescan');
-  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
+  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: windowTo, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
   let merges = enumerated.merges.map(associate);
   if (merges.length > maxPrs) { merges = merges.slice(-maxPrs); deps.onDiagnostic?.(`warn: capped report at newest ${maxPrs} PRs`); }
   const allLocal = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from: new Date(0), to: now }).merges.map(associate);
-  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(now.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
+  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(windowTo.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
   merges = merges.filter((merge) => reportMergeShas.has(merge.mergeSha));
   const config = resolveAttributionConfig(options.attributionConfig);
   const reportRows = new Map<string, ArbiterReportV1['prs'][number]>();
@@ -349,6 +353,6 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   return buildReportDraft({
     owner: target.owner, repo: target.repo, integrationBranch: target.integrationBranch,
     scannerVersion: options.scannerVersion, scannedAt: now.toISOString(), asOf: now.toISOString(), lookbackDays,
-    mergedFrom: dates[0] ?? from.toISOString(), mergedTo: now.toISOString(), horizons, prs: rows, ...(options.policy ? { policy: options.policy } : {}),
+    mergedFrom: dates[0] ?? from.toISOString(), mergedTo: windowTo.toISOString(), horizons, prs: rows, ...(options.policy ? { policy: options.policy } : {}),
   });
 }

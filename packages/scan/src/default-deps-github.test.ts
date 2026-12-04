@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   createDefaultScanGitHubClient,
+  withGatewayRetry,
   withRateLimitWait,
 } from './default-deps.js';
 
@@ -18,6 +19,40 @@ const err = (stderr: string): R => ({
   failed: false,
 });
 const LIMITED = err('gh: API rate limit exceeded for user ID 1. (HTTP 403)');
+
+describe('withGatewayRetry', () => {
+  it('retries a gateway error and then returns the answer', () => {
+    const slept: number[] = [];
+    const results = [
+      err('gh: Server Error (HTTP 502)'),
+      err('HTTP 504'),
+      ok('{}'),
+    ];
+    const run = withGatewayRetry(
+      () => results.shift()!,
+      (ms) => slept.push(ms),
+    );
+    expect(run([]).exitCode).toBe(0);
+    expect(slept).toEqual([2_000, 10_000]);
+  });
+
+  it('gives up after three retries, and never retries other failures', () => {
+    let calls = 0;
+    const down = withGatewayRetry(
+      () => (calls++, err('HTTP 502')),
+      () => undefined,
+    );
+    expect(down([]).exitCode).toBe(1);
+    expect(calls).toBe(4);
+    calls = 0;
+    const broken = withGatewayRetry(
+      () => (calls++, err('HTTP 500')),
+      () => undefined,
+    );
+    expect(broken([]).exitCode).toBe(1);
+    expect(calls).toBe(1);
+  });
+});
 
 describe('withRateLimitWait', () => {
   it('fails at once when waiting is not enabled', () => {

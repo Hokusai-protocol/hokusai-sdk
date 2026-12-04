@@ -1,18 +1,18 @@
 # Rework Risk example reports
 
-Status: selection, the batch command and the automated checks are built. Scoring, rendering and publishing wait on HOK-2826 and HOK-2828. HOK-3515.
+Status: selection, the batch command, scoring and the automated checks are built. No scored batch has been run yet. Review of scored (v2) reports is HOK-3553; rendering is HOK-2828. HOK-3515.
 
 The launch needs public example reports at `hokus.ai/r/{org}/{repo}`. This is
 the pipeline that makes them. Every step runs from a manifest and a command,
 so the first 5 reports go through the same path as the next 500.
 
-| Step         | What                                                    | Status                                                                   |
-| ------------ | ------------------------------------------------------- | ------------------------------------------------------------------------ |
-| 1. Select    | Manifest plus probe; eligible or not, with reasons      | Built                                                                    |
-| 2. Generate  | One batch command: scan, re-scan, score, render, review | Built; scoring (HOK-2826) and rendering (HOK-2828) are placeholder steps |
-| 3. Review    | Automated honesty checks, then human sign-off           | Automated checks built                                                   |
-| 4. Publish   | Batch visibility flip, opt-out, refresh                 | Not started                                                              |
-| 5. Unit cost | Compute, wall time, review minutes per report           | Wall time per step recorded                                              |
+| Step         | What                                                    | Status                                                                |
+| ------------ | ------------------------------------------------------- | --------------------------------------------------------------------- |
+| 1. Select    | Manifest plus probe; eligible or not, with reasons      | Built                                                                 |
+| 2. Generate  | One batch command: score, scan, re-scan, render, review | Built (scoring: HOK-3552); rendering (HOK-2828) is a placeholder step |
+| 3. Review    | Automated honesty checks, then human sign-off           | Automated checks built                                                |
+| 4. Publish   | Batch visibility flip, opt-out, refresh                 | Not started                                                           |
+| 5. Unit cost | Compute, wall time, review minutes per report           | Wall time per step and model spend per report recorded                |
 
 ## 1. Selection
 
@@ -81,13 +81,23 @@ They were labelled by people, not trained on, so those repos stay eligible.
 node packages/scan/dist/cli.js example-batch \
   --manifest fixtures/arbiter/example-reports/manifest.json \
   --probe fixtures/arbiter/example-reports/probe.json \
-  --batch first-5 --out <dir outside the repo> [--roles primary,swap] [--repo owner/name] [--force]
+  --batch first-5 --out <dir outside the repo> [--roles primary,swap] [--repo owner/name] [--force] \
+  [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo>]
 ```
 
 - Runs only repos the probe marked eligible, and never a corpus repo, even
   if the probe file says otherwise. Primaries by default.
-- For each repo: `report` scan, a second scan at the same `as_of`, scoring,
+- For each repo: scoring, a `report` scan, a second scan at the same `as_of`,
   rendering, then review. Outputs go to `<out>/<owner>__<name>/`.
+- Scoring runs when `--model`, `--pipeline-dir` and `--cap-usd` are given
+  (together or not at all). It is the `report-scored` path
+  ([scored-report.md](scored-report.md)) up to its scores file, under
+  `<out>/<owner>__<name>/scored/`. Both scans are then pinned to that file and
+  emit `arbiter_report/v2`. The cap is per repo. A repo whose scoring stops at
+  the cap is `partial`, is not scanned, and resumes on the next run. Without
+  the options the step records `unavailable` and the scans emit v1.
+- Unit cost: `batch-state.json` records, per repo, the `score` step's model
+  spend (`cost_usd`) and `totals` with wall time and spend.
 - Resumable and safe to re-run. `<out>/batch-state.json` records each
   step's status, exit code and wall time. A finished step is skipped unless
   `--force`. One output directory holds one batch at one `as_of`.
@@ -96,11 +106,13 @@ node packages/scan/dist/cli.js example-batch \
 - Versions: `<out>/run.json` records the scanner, labeller and normalization
   versions, the report policy, and the manifest and probe hashes. The payload
   carries the scanner version from `SCAN_VERSION`, which `pnpm sync:versions`
-  keeps equal to the package version. Model and label definition are null
-  until scoring exists.
-- Scoring and rendering are placeholders that record `unavailable`. The
-  payload keeps a null retrospective, so review fails `retrospective_present`
-  and nothing can be published by accident.
+  keeps equal to the package version. With scoring it also records the model
+  version, the model file's hash, the label definition and the scoring cap
+  and window.
+- Rendering is a placeholder that records `unavailable`. Review reads
+  `arbiter_report/v1` only, so a scored report fails `schema_valid` until
+  HOK-3553, and an unscored one fails `retrospective_present`. Nothing can be
+  published by accident.
 
 ## 3. Review
 

@@ -41,6 +41,34 @@ describe('runReportScan', () => {
   });
 });
 
+describe('a window that ends before the clock', () => {
+  it('reports only PRs old enough, and still dates outcomes from the clock', async () => {
+    const recent = 'e'.repeat(40);
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log'
+        ? [`${recent}\t${merge} ${head}\t1790812800\tMerge pull request #124 from org/agent`, `${merge}\t${parent} ${head}\t1780272000\tMerge pull request #123 from org/agent`].join('\n')
+        : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const scan = (minAgeDays: number) => runReportScan({ owner: 'org', repo: 'repo', repoDir: '/repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return { number, title: '', body: '', authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['']; }, async getCheckConclusion() { await Promise.resolve(); return 'success'; },
+      },
+      extract: () => completeCandidateFeaturesV1Fixture,
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', minAgeDays });
+    // #124 merged 15 days before the clock.
+    expect((await scan(0)).prs.map((pr) => pr.pr_number).sort()).toEqual([123, 124]);
+    const aged = await scan(30);
+    expect(aged.prs.map((pr) => pr.pr_number)).toEqual([123]);
+    expect(aged.scan.window.merged_to).toBe('2026-09-16T00:00:00.000Z');
+    expect(aged.scan.as_of).toBe('2026-10-16T00:00:00.000Z');
+  });
+});
+
 describe('incremental report cache', () => {
   it('reuses immutable metadata and matured labels while matching a full scan', async () => {
     const fs = await import('node:fs');
