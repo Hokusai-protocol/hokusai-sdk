@@ -8148,6 +8148,11 @@ var RETROSPECTIVE_UNAVAILABLE_REASONS = [
   "below_min_local_labels",
   "class_requirements_unmet"
 ];
+var SCORED_NOT_REPORTED_REASONS = [
+  "shared_landing_commit",
+  "outside_report_window",
+  "not_in_report"
+];
 var sha256 = reportSchemaKit.str("^[0-9a-f]{64}$");
 var counted = (values) => reportSchemaKit.arr(reportSchemaKit.obj({ reason: reportSchemaKit.en(values), count: reportSchemaKit.int(1) }));
 var horizon2 = reportSchemaKit.horizon;
@@ -8281,7 +8286,23 @@ var ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
       unavailable_reasons: unavailable,
       heads: reportSchemaKit.arr(head, 4),
       calibrations: reportSchemaKit.arr(calibration, 8),
-      results: reportSchemaKit.arr(result, 64)
+      results: reportSchemaKit.arr(result, 64),
+      scored_not_reported: reportSchemaKit.nullable(
+        reportSchemaKit.obj({
+          head_ref: reportSchemaKit.id,
+          calibration_ref: reportSchemaKit.id,
+          periods: reportSchemaKit.arr(
+            reportSchemaKit.obj({
+              period: reportSchemaKit.en(RETROSPECTIVE_PERIODS),
+              scored: reportSchemaKit.int(),
+              reported: reportSchemaKit.int(),
+              not_reported: counted(SCORED_NOT_REPORTED_REASONS),
+              not_reported_flagged: counted(SCORED_NOT_REPORTED_REASONS)
+            }),
+            RETROSPECTIVE_PERIODS.length
+          )
+        })
+      )
     })
   }),
   $defs: v1.$defs
