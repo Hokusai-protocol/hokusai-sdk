@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { completeCandidateFeaturesV1Fixture } from '../../../core/src/fixtures/candidate-features.js';
 import { harvestedSurvivalLabelFixture } from '../../../core/src/fixtures/arbiter-survival-label.js';
 import { runReportScan } from './scan-report.js';
+import { ScanUpstreamError } from '../default-deps.js';
 import type { MergeEvidenceResult } from './merge-evidence.js';
 import type { GitCommandResult } from '../survival-labeller.js';
 const merge = 'a'.repeat(40), parent = 'b'.repeat(40), head = 'c'.repeat(40);
@@ -133,5 +134,47 @@ describe('incremental report cache', () => {
       expect(incremental.coverage).toEqual(full.coverage);
       expect(incremental.prs).toEqual(full.prs);
     } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+  });
+});
+
+describe('an interrupted scan', () => {
+  it('resumes without repeating finished PRs and matches a single pass', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-report-resume-'));
+    const recent = 'e'.repeat(40);
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log'
+        ? [`${recent}\t${merge} ${head}\t1790812800\tMerge pull request #124 from org/agent`, `${merge}\t${parent} ${head}\t1780272000\tMerge pull request #123 from org/agent`].join('\n')
+        : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const extracted: number[] = [];
+    const scan = (stateDir: string, killAfter: number | null) => runReportScan({ owner: 'org', repo: 'repo', repoDir: '/repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return { number, title: '', body: '', authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['']; }, async getCheckConclusion() { await Promise.resolve(); return 'success'; },
+      },
+      extract: (pr) => { if (killAfter !== null && extracted.length >= killAfter) throw new ScanUpstreamError('killed'); extracted.push(pr.prNumber); return completeCandidateFeaturesV1Fixture; },
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', stateDir });
+    try {
+      const interrupted = path.join(root, 'interrupted');
+      await expect(scan(interrupted, 1)).rejects.toThrow(ScanUpstreamError);
+      expect(extracted).toHaveLength(1);
+      // Nothing that reads as a finished checkpoint, and no PR text.
+      expect(fs.existsSync(path.join(interrupted, 'state.json'))).toBe(false);
+      expect(fs.readFileSync(path.join(interrupted, 'progress.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+      const resumed = await scan(interrupted, null);
+      expect(extracted).toHaveLength(2);
+      expect(new Set(extracted).size).toBe(2);
+      expect(fs.existsSync(path.join(interrupted, 'state.json'))).toBe(true);
+      expect(fs.existsSync(path.join(interrupted, 'progress.jsonl'))).toBe(false);
+      const single = await scan(path.join(root, 'single'), null);
+      expect(resumed).toEqual(single);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });

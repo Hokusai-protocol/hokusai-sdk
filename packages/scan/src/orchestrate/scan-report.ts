@@ -13,7 +13,7 @@ import { NULL_STATIC_FEATURES } from '../shadow/scorer.js';
 import { isAncestor } from '../shadow/discover.js';
 import { SCAN_CONTRACT } from '../contract.js';
 import { ScanUpstreamError } from '../default-deps.js';
-import { readScanState, writeScanState, type ScanStateVersions } from './state.js';
+import { openScanProgress, readScanState, writeScanState, type ScanStateVersions } from './state.js';
 import { batchedEvidenceCapture, batchedLabellerGitHubClient, batchedScanGitHubClient } from './batched-github.js';
 import { collectMergeEvidence, discoverMergeAssociations, unavailableMergeEvidence, type MergeEvidenceResult } from './merge-evidence.js';
 import { collectCorrectiveLabels } from './corrective-labels.js';
@@ -187,6 +187,11 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     reportRows.set(row.merge_sha, { pr_number: row.pr_number, merged_at: row.merged_at, attribution: row.attribution, features: row.features, labels: Object.values(row.labels_by_horizon), cost: null, prediction: null });
   }
   const cachedBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
+  // Rows an interrupted scan finished are reused like checkpoint rows: metadata and mature labels are kept.
+  const progress = options.stateDir ? openScanProgress(options.stateDir, stateVersions, cached?.header?.last_seen_merge_sha ?? null) : null;
+  const inProgress = new Set<string>();
+  for (const row of progress?.rows ?? []) { inProgress.add(row.merge_sha); if (!cachedBySha.has(row.merge_sha)) cachedBySha.set(row.merge_sha, row); }
+  if (inProgress.size) deps.onDiagnostic?.(`info: resuming an interrupted scan; ${inProgress.size} PRs already done`);
   const stateBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
   const horizons = options.horizons ?? [14, 30, 60];
   const label = deps.label ?? labelMergedPr;
@@ -271,7 +276,9 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     const labels = horizons.map((horizon) => labelsByHorizon.get(horizon)).filter((item): item is ReturnType<typeof projectSurvivalLabel> => !!item);
     const reportRow: ArbiterReportV1['prs'][number] = { pr_number: prNumber, merged_at: mergedAt, attribution, features, labels, cost: null, prediction: null };
     reportRows.set(merge.mergeSha, reportRow);
-    stateBySha.set(merge.mergeSha, { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) });
+    const stateRow = { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) };
+    stateBySha.set(merge.mergeSha, stateRow);
+    if (progress && !inProgress.has(merge.mergeSha)) { progress.append(stateRow); inProgress.add(merge.mergeSha); }
     } catch (error) {
       if (error instanceof ScanUpstreamError) throw error;
       failedPrs++;
@@ -357,7 +364,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
-    const save = () => writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]);
+    const save = () => { writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]); progress?.clear(); };
     if (options.onStateSave) options.onStateSave(save);
     else save();
   }

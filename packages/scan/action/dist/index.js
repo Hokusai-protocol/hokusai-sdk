@@ -1,5 +1,5 @@
 // src/action-entry.ts
-import { appendFileSync } from "node:fs";
+import { appendFileSync as appendFileSync2 } from "node:fs";
 
 // src/action-io.ts
 import { isAbsolute, join } from "node:path";
@@ -66,7 +66,7 @@ function buildActionArgv(env) {
 }
 
 // src/cli-core.ts
-import { existsSync as existsSync13, mkdirSync as mkdirSync9, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync6, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
+import { existsSync as existsSync13, mkdirSync as mkdirSync9, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
 import { dirname as dirname5, join as join18, resolve as resolve8 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
 import { parseArgs as parseArgs6 } from "node:util";
@@ -18356,6 +18356,12 @@ function runScoredReport(opts, deps) {
 // src/scored-report/cli.ts
 var SCORED_REPORT_COMMANDS = ["report-scored"];
 var STEP_TIMEOUT_MS = 6 * 60 * 60 * 1e3;
+var REPORT_SCAN_MS_PER_PR = 3e4;
+function stepTimeoutMs(args) {
+  if (args[0] !== "report") return STEP_TIMEOUT_MS;
+  const maxPrs = Number(args[args.indexOf("--max-prs") + 1]);
+  return args.includes("--max-prs") && Number.isInteger(maxPrs) && maxPrs > 0 ? Math.max(STEP_TIMEOUT_MS, maxPrs * REPORT_SCAN_MS_PER_PR) : STEP_TIMEOUT_MS;
+}
 var OPTIONS2 = {
   out: { type: "string" },
   model: { type: "string" },
@@ -18403,12 +18409,12 @@ function defaultScoredReportDeps(input) {
   }
   const venv = join13(input.pipelineDir, "venv", "bin", "python");
   const python = input.python ?? (existsSync10(venv) ? venv : "python3");
-  const spawn = (command, args, cwd) => {
+  const spawn = (command, args, cwd, timeout = STEP_TIMEOUT_MS) => {
     const r = spawnSync2(command, [...args], {
       env,
       encoding: "utf8",
       maxBuffer: 256 * 1024 * 1024,
-      timeout: STEP_TIMEOUT_MS,
+      timeout,
       ...cwd ? { cwd } : {}
     });
     if (r.error)
@@ -18437,7 +18443,7 @@ function defaultScoredReportDeps(input) {
         ])
       );
     },
-    runCli: (args) => spawn(process.execPath, [cliPath, ...args]),
+    runCli: (args) => spawn(process.execPath, [cliPath, ...args], void 0, stepTimeoutMs(args)),
     runScorer: (args) => spawn(
       python,
       [
@@ -19600,6 +19606,46 @@ function writeScanState(dir, versions, lastSeenMergeSha, rows) {
   atomicWrite(path2.join(dir, "state.json"), `${JSON.stringify(header, null, 2)}
 `);
 }
+function openScanProgress(dir, versions, baseMergeSha) {
+  const headerPath = path2.join(dir, "progress.json");
+  const rowsPath = path2.join(dir, "progress.jsonl");
+  const header = { progress_version: 1, scanner_version: versions.scannerVersion, labeller_version: versions.labellerVersion, normalization_version: versions.normalizationVersion, config_hash: scanConfigHash(versions.config), integration_branch: versions.integrationBranch, base_merge_sha: baseMergeSha };
+  const rows = [];
+  let usable = false;
+  try {
+    if (fs2.existsSync(headerPath) && stableJson(JSON.parse(fs2.readFileSync(headerPath, "utf8"))) === stableJson(header)) {
+      const lines = fs2.existsSync(rowsPath) ? fs2.readFileSync(rowsPath, "utf8").split("\n") : [];
+      const complete = lines.slice(0, -1).filter(Boolean);
+      for (const line of complete) {
+        const row = JSON.parse(line);
+        if (!validRow(row)) throw new Error("invalid progress row");
+        rows.push(row);
+      }
+      if (lines.at(-1)) fs2.writeFileSync(rowsPath, complete.map((line) => `${line}
+`).join(""), { mode: 384 });
+      usable = true;
+    }
+  } catch {
+    rows.length = 0;
+  }
+  if (!usable) {
+    fs2.rmSync(rowsPath, { force: true });
+    atomicWrite(headerPath, `${JSON.stringify(header, null, 2)}
+`);
+  }
+  return {
+    rows,
+    append(row) {
+      if (!validRow(row)) throw new TypeError("Invalid derived scan cache row");
+      fs2.appendFileSync(rowsPath, `${JSON.stringify(row)}
+`, { mode: 384 });
+    },
+    clear() {
+      fs2.rmSync(headerPath, { force: true });
+      fs2.rmSync(rowsPath, { force: true });
+    }
+  };
+}
 
 // src/orchestrate/batched-github.ts
 var PULL_BATCH_SIZE = 25;
@@ -19706,7 +19752,7 @@ function batchedEvidenceCapture(repo, numbers, graphql) {
 }
 
 // src/orchestrate/merge-evidence.ts
-import { mkdtempSync as mkdtempSync2, rmSync as rmSync4 } from "node:fs";
+import { mkdtempSync as mkdtempSync2, rmSync as rmSync5 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join16 } from "node:path";
 import { spawnSync as spawnSync4 } from "node:child_process";
@@ -19842,7 +19888,7 @@ ${body}` : void 0;
     rows.sort((a, b) => a.pr_number - b.pr_number);
     return { rows, missing };
   } finally {
-    rmSync4(temp, { recursive: true, force: true });
+    rmSync5(temp, { recursive: true, force: true });
   }
 }
 
@@ -20689,6 +20735,13 @@ async function runReportScan(target2, deps, options) {
     reportRows.set(row.merge_sha, { pr_number: row.pr_number, merged_at: row.merged_at, attribution: row.attribution, features: row.features, labels: Object.values(row.labels_by_horizon), cost: null, prediction: null });
   }
   const cachedBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
+  const progress = options.stateDir ? openScanProgress(options.stateDir, stateVersions, cached?.header?.last_seen_merge_sha ?? null) : null;
+  const inProgress = /* @__PURE__ */ new Set();
+  for (const row of progress?.rows ?? []) {
+    inProgress.add(row.merge_sha);
+    if (!cachedBySha.has(row.merge_sha)) cachedBySha.set(row.merge_sha, row);
+  }
+  if (inProgress.size) deps.onDiagnostic?.(`info: resuming an interrupted scan; ${inProgress.size} PRs already done`);
   const stateBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
   const horizons = options.horizons ?? [14, 30, 60];
   const label2 = deps.label ?? labelMergedPr;
@@ -20794,7 +20847,12 @@ ${pr2.body ?? ""}` }
       const labels = horizons.map((horizon3) => labelsByHorizon.get(horizon3)).filter((item) => !!item);
       const reportRow = { pr_number: prNumber, merged_at: mergedAt, attribution, features, labels, cost: null, prediction: null };
       reportRows.set(merge.mergeSha, reportRow);
-      stateBySha.set(merge.mergeSha, { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) });
+      const stateRow = { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) };
+      stateBySha.set(merge.mergeSha, stateRow);
+      if (progress && !inProgress.has(merge.mergeSha)) {
+        progress.append(stateRow);
+        inProgress.add(merge.mergeSha);
+      }
     } catch (error) {
       if (error instanceof ScanUpstreamError) throw error;
       failedPrs++;
@@ -20886,7 +20944,10 @@ ${pr2.body ?? ""}` }
   }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
-    const save = () => writeScanState(options.stateDir, stateVersions, lastSeen, [...stateBySha.values()]);
+    const save = () => {
+      writeScanState(options.stateDir, stateVersions, lastSeen, [...stateBySha.values()]);
+      progress?.clear();
+    };
     if (options.onStateSave) options.onStateSave(save);
     else save();
   }
@@ -21420,7 +21481,7 @@ async function runReportCli(argv, io) {
     diag.error(`unexpected: ${error.message}`);
     return { exitCode: EXIT_INTERNAL, rowCount: 0, outputPath: null, summaryLines: [] };
   } finally {
-    if (temporaryRepo) rmSync6(temporaryRepo, { recursive: true, force: true });
+    if (temporaryRepo) rmSync7(temporaryRepo, { recursive: true, force: true });
   }
 }
 function parsePositiveInteger(value, fallback, name, maximum) {
@@ -21578,7 +21639,7 @@ function runCombinedScan(context, params) {
 // src/action-entry.ts
 function writeGithubKeyValue(file, key, value) {
   if (!file) return;
-  appendFileSync(file, `${key}=${value}
+  appendFileSync2(file, `${key}=${value}
 `);
 }
 async function main() {
@@ -21616,7 +21677,7 @@ async function main() {
         ...result2.summaryLines.map((line) => `- ${line}`),
         ""
       ].join("\n");
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}
+      appendFileSync2(process.env.GITHUB_STEP_SUMMARY, `${summary}
 `);
     }
   }
