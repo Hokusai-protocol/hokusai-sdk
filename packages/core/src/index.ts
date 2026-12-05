@@ -409,6 +409,7 @@ export {
   RETROSPECTIVE_SEGMENTS,
   RETROSPECTIVE_TARGETS,
   RETROSPECTIVE_UNAVAILABLE_REASONS,
+  SCORED_NOT_REPORTED_REASONS,
   TARGET_NOT_EVALUABLE_REASONS,
   deriveRetrospectiveCounts,
   isFlaggedAtThreshold,
@@ -428,8 +429,11 @@ export {
   type RetrospectiveCountsV2,
   type RetrospectiveHeadV2,
   type RetrospectiveKey,
+  type RetrospectivePeriod,
   type RetrospectiveResultV2,
   type RetrospectiveSegment,
+  type ScoredNotReportedReason,
+  type ScoredNotReportedV2,
   type RetrospectiveUnavailableReason,
 } from './arbiter-report-v2.js';
 export {

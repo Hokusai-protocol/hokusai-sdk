@@ -28,6 +28,7 @@ import {
   mergedAtOrBeforeCutoff,
   type PrPredictionV2,
   type RetrospectiveCalibrationV2,
+  type ScoredNotReportedV2,
   type RetrospectiveHeadV2,
   type RetrospectiveUnavailableReason,
 } from '@hokusai/core';
@@ -178,6 +179,14 @@ export interface RetrospectiveScoringOk {
   head: RetrospectiveHeadV2;
   calibrations: RetrospectiveCalibrationV2[];
   prs: PrScoring[];
+  /** What became of every PR in a file of scores. Absent when the scores are computed here. */
+  scored_not_reported?: ScoredNotReportedV2 | null;
+}
+
+/** The report's window, so a file of scores can say which of its PRs fall outside it. */
+export interface ScoringWindow {
+  merged_from: string;
+  merged_to: string;
 }
 export interface RetrospectiveScoringUnavailable {
   status: 'unavailable';
@@ -198,6 +207,7 @@ export interface LoadedRetrospectiveScorer {
   score(
     prs: readonly ScorablePr[],
     evidence: readonly MergeEvidenceRow[],
+    window?: ScoringWindow,
   ): RetrospectiveScoringOk;
 }
 

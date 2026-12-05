@@ -376,6 +376,7 @@ export function buildRetrospective(
       heads: [],
       calibrations: [],
       results: [],
+      scored_not_reported: null,
     },
     prs: input.prs.map(bare),
     eligibility: { retrospective: false, reasons: ['no_model_provenance'] },
@@ -448,6 +449,7 @@ export function buildRetrospective(
       heads: [structuredClone(head)],
       calibrations: structuredClone(scoring.calibrations),
       results,
+      scored_not_reported: structuredClone(scoring.scored_not_reported ?? null),
     },
     prs,
     eligibility: {

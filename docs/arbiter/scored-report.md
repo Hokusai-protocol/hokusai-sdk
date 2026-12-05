@@ -174,9 +174,12 @@ file and the report hold numbers and hashes. Nothing is uploaded.
 
 - **PRs that share a landing commit.** The report scan has one row per commit
   that landed on the default branch. The scorer has one row per PR. When
-  several PRs land in one commit, the report keeps one of them. In the first
-  real report 50 of 2,000 scored PRs were left out this way, 27 of them
-  flagged, and 48 merged after the reader's cutoff.
+  several PRs land in one commit, the report has a row for one of them. The
+  others are counted in `retrospective.scored_not_reported` by reason
+  (HOK-3596), and are in no result. In the first real report 49 of 2,000
+  scored PRs had no row for this reason, 27 of them flagged, and 47 merged
+  after the reader's cutoff: there the report's results cover 18 flagged PRs
+  and the scores file has 45.
 - **The report step is the slow one.** It reads GitHub in batches (HOK-3594).
   On the first real repository that took it from 3 hours 43 minutes to about
   40 minutes for 1,683 PRs. About half of what remains is the survival label,

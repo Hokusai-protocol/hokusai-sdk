@@ -3064,7 +3064,8 @@
             "suppression_reasons": []
           }
         }
-      ]
+      ],
+      "scored_not_reported": null
     }
   }
 }

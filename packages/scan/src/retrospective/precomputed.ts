@@ -28,9 +28,14 @@ import { createHash } from 'node:crypto';
 import {
   RETROSPECTIVE_TARGETS,
   REWORK_RISK_FEATURE_MANIFEST_VERSION,
+  SCORED_NOT_REPORTED_REASONS,
   isFlaggedAtThreshold,
+  mergedAfterReaderCutoff,
   type PrPredictionV2,
   type RetrospectiveCalibrationV2,
+  type RetrospectivePeriod,
+  type ScoredNotReportedReason,
+  type ScoredNotReportedV2,
   type RetrospectiveHeadV2,
 } from '@hokusai/core';
 import { repoKey } from '../repo-identity.js';
@@ -43,6 +48,7 @@ import {
   type RetrospectiveScoringUnavailable,
   type ScorablePr,
   type ScorerLoadCheck,
+  type ScoringWindow,
 } from './scorer.js';
 
 /** The scores schema this scanner reads. 1.0.0 lacks the model file hash and the per-row `as_of`. */
@@ -368,14 +374,87 @@ export function loadPrecomputedScores(
     };
   };
 
+  /**
+   * Every row of the file is either a row of the report or counted under a
+   * reason. The report has one row per landing commit, so PRs that landed
+   * together are not all in it (HOK-3596).
+   */
+  const account = (
+    prs: readonly ScorablePr[],
+    window: ScoringWindow | undefined,
+  ): ScoredNotReportedV2 => {
+    const reportedKeys = new Set(
+      prs.map((pr) => `${pr.pr_number}:${pr.merge_sha}`),
+    );
+    const landed = new Set(prs.map((pr) => pr.merge_sha));
+    const from = window ? Date.parse(window.merged_from) : NaN;
+    const to = window ? Date.parse(window.merged_to) : NaN;
+    const periods: RetrospectivePeriod[] = ['all', 'after_reader_cutoff'];
+    return {
+      head_ref: HEAD_REF,
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      periods: periods.map((period) => {
+        let scored = 0;
+        let reported = 0;
+        const missing: ScoredNotReportedReason[] = [];
+        const flagged: ScoredNotReportedReason[] = [];
+        for (const [prNumber, row] of rows) {
+          // The file's `as_of` is the merge time the score was built for.
+          if (
+            period === 'after_reader_cutoff' &&
+            !mergedAfterReaderCutoff(
+              new Date(row.as_of).toISOString(),
+              head.reader!.knowledge_cutoff,
+            )
+          )
+            continue;
+          scored++;
+          if (reportedKeys.has(`${prNumber}:${row.merge_sha}`)) {
+            reported++;
+            continue;
+          }
+          const reason: ScoredNotReportedReason = landed.has(row.merge_sha)
+            ? 'shared_landing_commit'
+            : (Number.isFinite(from) && row.as_of < from) ||
+                (Number.isFinite(to) && row.as_of > to)
+              ? 'outside_report_window'
+              : 'not_in_report';
+          missing.push(reason);
+          if (
+            row.model_answer_obtained &&
+            isFlaggedAtThreshold(row.probability, fixed)
+          )
+            flagged.push(reason);
+        }
+        const tally = (seen: readonly ScoredNotReportedReason[]) =>
+          SCORED_NOT_REPORTED_REASONS.flatMap((reason) => {
+            const count = seen.filter((item) => item === reason).length;
+            return count ? [{ reason, count }] : [];
+          });
+        return {
+          period,
+          scored,
+          reported,
+          not_reported: tally(missing),
+          not_reported_flagged: tally(flagged),
+        };
+      }),
+    };
+  };
+
   return Object.freeze({
     status: 'ok' as const,
     data_origin: 'scan' as const,
     head,
     calibrations,
-    score(prs: readonly ScorablePr[]): RetrospectiveScoringOk {
+    score(
+      prs: readonly ScorablePr[],
+      _evidence?: unknown,
+      window?: ScoringWindow,
+    ): RetrospectiveScoringOk {
       const seen = new Set<string>();
       return {
+        scored_not_reported: account(prs, window),
         status: 'ok',
         data_origin: 'scan',
         head,

@@ -352,3 +352,101 @@ describe('precomputed scores: load checks', () => {
     ).toEqual(['artifact_malformed']);
   });
 });
+
+describe('precomputed scores: every scored PR is accounted for', () => {
+  // Five PRs scored. #1 and #4 landed in one commit; #5 merged before the window; #6 landed in a commit the report does not have.
+  const rows: ScoresFixtureRow[] = [
+    ...ROWS,
+    { pr_number: 4, merge_sha: sha(1), as_of: MERGED, probability: 0.8 },
+    {
+      pr_number: 5,
+      merge_sha: sha(5),
+      as_of: '2025-01-01T00:00:00Z',
+      probability: 0.7,
+    },
+    { pr_number: 6, merge_sha: sha(6), as_of: MERGED, probability: 0.2 },
+  ];
+  const loaded = load(undefined, {}, rows);
+  if (loaded.status !== 'ok') throw new Error('expected a loaded scores file');
+  const window = {
+    merged_from: '2026-01-01T00:00:00Z',
+    merged_to: '2026-03-01T00:00:00Z',
+  };
+
+  it('counts a scored PR without a row under a named reason, flagged ones apart', () => {
+    const out = loaded.score(cohort([1, 2, 3]), [], window);
+    const all = out.scored_not_reported!.periods.find(
+      (p) => p.period === 'all',
+    )!;
+    expect(all).toEqual({
+      period: 'all',
+      scored: 6,
+      reported: 3,
+      not_reported: [
+        { reason: 'shared_landing_commit', count: 1 },
+        { reason: 'outside_report_window', count: 1 },
+        { reason: 'not_in_report', count: 1 },
+      ],
+      not_reported_flagged: [
+        { reason: 'shared_landing_commit', count: 1 },
+        { reason: 'outside_report_window', count: 1 },
+      ],
+    });
+    expect(out.scored_not_reported).toMatchObject({
+      head_ref: out.head.head_ref,
+      calibration_ref: 'portable',
+    });
+  });
+
+  it('gives the same account for PRs merged after the reader cutoff', () => {
+    const cutoff = loaded.head.reader!.knowledge_cutoff;
+    const out = loaded.score(cohort([1, 2, 3]), [], window);
+    const after = out.scored_not_reported!.periods.find(
+      (p) => p.period === 'after_reader_cutoff',
+    )!;
+    const expected = rows.filter(
+      (row) => row.as_of.slice(0, 10) > cutoff,
+    ).length;
+    expect(after.scored).toBe(expected);
+    expect(after.scored).toBe(
+      after.reported +
+        after.not_reported.reduce((sum, item) => sum + item.count, 0),
+    );
+  });
+
+  it('leaves only the PR that shared a landing commit once the others have rows', () => {
+    const out = loaded.score(
+      cohort([1, 2, 3]).concat([
+        { pr_number: 5, merge_sha: sha(5), merged_at: MERGED },
+        { pr_number: 6, merge_sha: sha(6), merged_at: MERGED },
+      ]),
+      [],
+      window,
+    );
+    const all = out.scored_not_reported!.periods[0]!;
+    expect(all.reported).toBe(5);
+    expect(all.not_reported).toEqual([
+      { reason: 'shared_landing_commit', count: 1 },
+    ]);
+  });
+
+  it('does not count a score the reader never answered for as flagged', () => {
+    const fallback = load(undefined, {}, [
+      ROWS[0]!,
+      {
+        pr_number: 4,
+        merge_sha: sha(1),
+        as_of: MERGED,
+        probability: 0.8,
+        model_answer_obtained: false,
+      },
+    ]);
+    if (fallback.status !== 'ok') throw new Error('expected ok');
+    const all = fallback.score(cohort([1]), [], window).scored_not_reported!
+      .periods[0]!;
+    expect(all.not_reported).toEqual([
+      { reason: 'shared_landing_commit', count: 1 },
+    ]);
+    expect(all.not_reported_flagged).toEqual([]);
+  });
+});

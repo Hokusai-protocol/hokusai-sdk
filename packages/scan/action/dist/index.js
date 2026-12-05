@@ -3448,6 +3448,11 @@ var RETROSPECTIVE_UNAVAILABLE_REASONS = [
   "below_min_local_labels",
   "class_requirements_unmet"
 ];
+var SCORED_NOT_REPORTED_REASONS = [
+  "shared_landing_commit",
+  "outside_report_window",
+  "not_in_report"
+];
 var sha256 = reportSchemaKit.str("^[0-9a-f]{64}$");
 var counted = (values) => reportSchemaKit.arr(reportSchemaKit.obj({ reason: reportSchemaKit.en(values), count: reportSchemaKit.int(1) }));
 var horizon2 = reportSchemaKit.horizon;
@@ -3581,7 +3586,23 @@ var ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
       unavailable_reasons: unavailable,
       heads: reportSchemaKit.arr(head, 4),
       calibrations: reportSchemaKit.arr(calibration, 8),
-      results: reportSchemaKit.arr(result, 64)
+      results: reportSchemaKit.arr(result, 64),
+      scored_not_reported: reportSchemaKit.nullable(
+        reportSchemaKit.obj({
+          head_ref: reportSchemaKit.id,
+          calibration_ref: reportSchemaKit.id,
+          periods: reportSchemaKit.arr(
+            reportSchemaKit.obj({
+              period: reportSchemaKit.en(RETROSPECTIVE_PERIODS),
+              scored: reportSchemaKit.int(),
+              reported: reportSchemaKit.int(),
+              not_reported: counted(SCORED_NOT_REPORTED_REASONS),
+              not_reported_flagged: counted(SCORED_NOT_REPORTED_REASONS)
+            }),
+            RETROSPECTIVE_PERIODS.length
+          )
+        })
+      )
     })
   }),
   $defs: v1.$defs
@@ -3681,6 +3702,36 @@ function invariantV2(report) {
   const { checkCell } = descriptiveInvariants(report, hasProvenance, add2);
   if (retro.status === "available" ? retro.unavailable_reasons.length > 0 || !retro.heads.length || !retro.calibrations.length || !retro.results.length : !retro.unavailable_reasons.length || retro.results.length > 0)
     add2("retrospective_status_mismatch", "retrospective");
+  const unreported = retro.scored_not_reported;
+  if (unreported) {
+    const path4 = "retrospective.scored_not_reported";
+    const head2 = retro.heads.find((h) => h.head_ref === unreported.head_ref);
+    const calibration2 = retro.calibrations.find(
+      (c) => c.calibration_ref === unreported.calibration_ref
+    );
+    if (!head2) add2("reference_unknown", `${path4}.head_ref`);
+    if (!calibration2 || calibration2.head_ref !== unreported.head_ref || calibration2.status !== "available")
+      add2("reference_unknown", `${path4}.calibration_ref`);
+    const cutoff = head2?.reader?.knowledge_cutoff ?? null;
+    const wanted = RETROSPECTIVE_PERIODS.filter(
+      (period) => period === "all" || cutoff !== null
+    );
+    const total = (counts) => counts.reduce((sum, item) => sum + item.count, 0);
+    const of = (counts, reason) => counts.find((item) => item.reason === reason)?.count ?? 0;
+    const ordered3 = (counts) => counts.map((item) => SCORED_NOT_REPORTED_REASONS.indexOf(item.reason)).every((index, i, all2) => i === 0 || index > all2[i - 1]);
+    if (unreported.periods.length !== wanted.length || unreported.periods.some((p, i) => p.period !== wanted[i]))
+      add2("scored_not_reported_inconsistent", `${path4}.periods`);
+    const all = unreported.periods.find((p) => p.period === "all");
+    unreported.periods.forEach((p, i) => {
+      const inPeriod = report.prs.filter(
+        (pr2) => p.period === "all" || cutoff !== null && mergedAfterReaderCutoff(pr2.merged_at, cutoff)
+      ).length;
+      if (p.scored !== p.reported + total(p.not_reported) || p.reported > inPeriod || !ordered3(p.not_reported) || !ordered3(p.not_reported_flagged) || SCORED_NOT_REPORTED_REASONS.some(
+        (reason) => of(p.not_reported_flagged, reason) > of(p.not_reported, reason) || all !== void 0 && (of(p.not_reported, reason) > of(all.not_reported, reason) || of(p.not_reported_flagged, reason) > of(all.not_reported_flagged, reason))
+      ) || all !== void 0 && (p.scored > all.scored || p.reported > all.reported))
+        add2("scored_not_reported_inconsistent", `${path4}.periods[${i}]`);
+    });
+  }
   const heads = /* @__PURE__ */ new Map();
   retro.heads.forEach((h, i) => {
     if (heads.has(h.head_ref))
@@ -18978,7 +19029,8 @@ function buildRetrospective(input) {
       unavailable_reasons: reasons2,
       heads: [],
       calibrations: [],
-      results: []
+      results: [],
+      scored_not_reported: null
     },
     prs: input.prs.map(bare),
     eligibility: { retrospective: false, reasons: ["no_model_provenance"] }
@@ -19040,7 +19092,8 @@ function buildRetrospective(input) {
       unavailable_reasons: [],
       heads: [structuredClone(head2)],
       calibrations: structuredClone(scoring.calibrations),
-      results
+      results,
+      scored_not_reported: structuredClone(scoring.scored_not_reported ?? null)
     },
     prs,
     eligibility: {
@@ -20598,14 +20651,61 @@ function loadPrecomputedScores(input) {
       flagged: isFlaggedAtThreshold(row.probability, fixed)
     };
   };
+  const account = (prs, window) => {
+    const reportedKeys = new Set(
+      prs.map((pr2) => `${pr2.pr_number}:${pr2.merge_sha}`)
+    );
+    const landed = new Set(prs.map((pr2) => pr2.merge_sha));
+    const from = window ? Date.parse(window.merged_from) : NaN;
+    const to = window ? Date.parse(window.merged_to) : NaN;
+    const periods = ["all", "after_reader_cutoff"];
+    return {
+      head_ref: HEAD_REF2,
+      calibration_ref: PORTABLE_CALIBRATION_REF,
+      periods: periods.map((period) => {
+        let scored = 0;
+        let reported = 0;
+        const missing = [];
+        const flagged = [];
+        for (const [prNumber, row] of rows) {
+          if (period === "after_reader_cutoff" && !mergedAfterReaderCutoff(
+            new Date(row.as_of).toISOString(),
+            head2.reader.knowledge_cutoff
+          ))
+            continue;
+          scored++;
+          if (reportedKeys.has(`${prNumber}:${row.merge_sha}`)) {
+            reported++;
+            continue;
+          }
+          const reason = landed.has(row.merge_sha) ? "shared_landing_commit" : Number.isFinite(from) && row.as_of < from || Number.isFinite(to) && row.as_of > to ? "outside_report_window" : "not_in_report";
+          missing.push(reason);
+          if (row.model_answer_obtained && isFlaggedAtThreshold(row.probability, fixed))
+            flagged.push(reason);
+        }
+        const tally2 = (seen) => SCORED_NOT_REPORTED_REASONS.flatMap((reason) => {
+          const count = seen.filter((item) => item === reason).length;
+          return count ? [{ reason, count }] : [];
+        });
+        return {
+          period,
+          scored,
+          reported,
+          not_reported: tally2(missing),
+          not_reported_flagged: tally2(flagged)
+        };
+      })
+    };
+  };
   return Object.freeze({
     status: "ok",
     data_origin: "scan",
     head: head2,
     calibrations,
-    score(prs) {
+    score(prs, _evidence, window) {
       const seen = /* @__PURE__ */ new Set();
       return {
+        scored_not_reported: account(prs, window),
         status: "ok",
         data_origin: "scan",
         head: head2,
@@ -20924,7 +21024,7 @@ ${pr2.body ?? ""}` }
         }
       }
       try {
-        scoring = scorer.score(cohort, evidence3.rows);
+        scoring = scorer.score(cohort, evidence3.rows, { merged_from: from.toISOString(), merged_to: windowTo.toISOString() });
       } catch (error) {
         if (error instanceof ScoreAfterMergeError) throw new RetrospectiveUnavailableError(["provenance_invalid"], error.failedChecks);
         throw error;

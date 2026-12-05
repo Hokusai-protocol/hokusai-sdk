@@ -3077,7 +3077,51 @@
             "suppression_reasons": []
           }
         }
-      ]
+      ],
+      "scored_not_reported": {
+        "head_ref": "head-1",
+        "calibration_ref": "portable",
+        "periods": [
+          {
+            "period": "all",
+            "scored": 27,
+            "reported": 24,
+            "not_reported": [
+              {
+                "reason": "shared_landing_commit",
+                "count": 2
+              },
+              {
+                "reason": "outside_report_window",
+                "count": 1
+              }
+            ],
+            "not_reported_flagged": [
+              {
+                "reason": "shared_landing_commit",
+                "count": 1
+              }
+            ]
+          },
+          {
+            "period": "after_reader_cutoff",
+            "scored": 18,
+            "reported": 16,
+            "not_reported": [
+              {
+                "reason": "shared_landing_commit",
+                "count": 2
+              }
+            ],
+            "not_reported_flagged": [
+              {
+                "reason": "shared_landing_commit",
+                "count": 1
+              }
+            ]
+          }
+        ]
+      }
     }
   }
 }
