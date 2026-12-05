@@ -18039,6 +18039,14 @@ var scoredReportPaths = (outDir, repo) => {
     logs: join12(outDir, "logs")
   };
 };
+function scoredReportWindow(asOf, plan) {
+  const asOfSeconds = Math.floor(Date.parse(asOf) / 1e3);
+  const second = (s) => new Date(s * 1e3).toISOString().replace(".000Z", "Z");
+  return {
+    from: second(asOfSeconds - plan.lookback_days * 86400),
+    until: second(asOfSeconds - (plan.min_age_days ?? 0) * 86400 + 1)
+  };
+}
 function chooseLookback(maxDays, maxPrs, count, minDays = 1) {
   const whole = count(maxDays);
   if (whole <= maxPrs) return { days: maxDays, prs: whole };
@@ -18254,6 +18262,7 @@ function runScoredReport(opts, deps) {
     save();
   }
   const plan = state2.plan;
+  const scorerWindow = scoredReportWindow(state2.as_of, plan);
   if (plan.visibility === "private" && !opts.consent)
     throw new ScoredReportRefusal(
       "consent_required",
@@ -18340,9 +18349,9 @@ function runScoredReport(opts, deps) {
           "--model",
           opts.model,
           "--from",
-          plan.collect_from,
+          scorerWindow.from,
           "--until",
-          plan.collect_until,
+          scorerWindow.until,
           "--cache-dir",
           paths.scoreCache,
           "--cap-usd",

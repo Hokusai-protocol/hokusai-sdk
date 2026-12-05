@@ -79,7 +79,11 @@ export interface ScoredReportPlan {
   min_age_days?: number;
   /** Merged PRs GitHub counts in that window, on any branch. An upper bound on the report's PRs. */
   merged_prs_in_window: number;
-  /** The corpus window, in whole UTC days around the report's window. */
+  /**
+   * The corpus window, in whole UTC days around the report's window. Collection only: the
+   * scorer reads the report's window itself (`scoredReportWindow`), so it pays for no PR
+   * the report leaves out.
+   */
   collect_from: string;
   collect_until: string;
 }
@@ -182,6 +186,20 @@ export const scoredReportPaths = (outDir: string, repo: string) => {
     logs: join(outDir, 'logs'),
   };
 };
+
+/**
+ * The PRs a report covers, as the scorer's `--from` and `--until` arguments. The report scan
+ * keeps merges from `lookback_days` to `min_age_days` before `as_of`, both ends included, to
+ * the second. The scorer keeps `from <= merged < until`, so `until` is one second past the end.
+ */
+export function scoredReportWindow(asOf: string, plan: Pick<ScoredReportPlan, 'lookback_days' | 'min_age_days'>): { from: string; until: string } {
+  const asOfSeconds = Math.floor(Date.parse(asOf) / 1000);
+  const second = (s: number) => new Date(s * 1000).toISOString().replace('.000Z', 'Z');
+  return {
+    from: second(asOfSeconds - plan.lookback_days * 86_400),
+    until: second(asOfSeconds - (plan.min_age_days ?? 0) * 86_400 + 1),
+  };
+}
 
 /**
  * The longest lookback, up to `maxDays`, whose merged-PR count fits `maxPrs`.
@@ -462,6 +480,7 @@ export function runScoredReport(
     save();
   }
   const plan = state.plan;
+  const scorerWindow = scoredReportWindow(state.as_of, plan);
   // A consent record can be withdrawn between runs: a private repository needs it on every run.
   if (plan.visibility === 'private' && !opts.consent)
     throw new ScoredReportRefusal(
@@ -584,9 +603,9 @@ export function runScoredReport(
             '--model',
             opts.model,
             '--from',
-            plan.collect_from,
+            scorerWindow.from,
             '--until',
-            plan.collect_until,
+            scorerWindow.until,
             '--cache-dir',
             paths.scoreCache,
             '--cap-usd',
