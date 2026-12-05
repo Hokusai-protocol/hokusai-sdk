@@ -37,6 +37,8 @@ export interface StepState {
   wall_ms?: number;
   /** The `score` step: what its model readings cost, over every run. */
   cost_usd?: number;
+  /** The `score` step: the scores file both scans are pinned to. A new one makes the scans stale. */
+  scores_sha256?: string;
   exit_code?: number;
   detail?: string;
   at: string;
@@ -66,6 +68,13 @@ export interface ScoredInputs {
   scores: string;
   scoresSha256: string;
   lookbackDays: number;
+  /** The window ends this many days before the clock, as in `report-scored`. */
+  minAgeDays: number;
+}
+/** Where one scan keeps its checkpoint, so an interrupted scan resumes, and its whole stderr. */
+export interface ScanFiles {
+  stateDir: string;
+  logPath: string;
 }
 export interface ScoreOutcome {
   status: 'done' | 'failed' | 'partial';
@@ -80,7 +89,7 @@ export interface ScoreOutcome {
 
 export interface BatchDeps {
   /** Runs one report scan of `repo` at `asOf` into `outPath`. With `scored`, the scan is pinned to that scores file and emits v2. */
-  runScan(repo: string, asOf: string, outPath: string, scored?: ScoredInputs): { exitCode: number; stderrTail: string };
+  runScan(repo: string, asOf: string, outPath: string, scored?: ScoredInputs, files?: ScanFiles): { exitCode: number; stderrTail: string };
   /**
    * Collects and scores `repo` under `dir`. Resumable: finished work is not
    * repeated and paid readings are not requested again. Absent: no model is
@@ -151,10 +160,11 @@ export function runExampleBatch(opts: BatchOptions, deps: BatchDeps): BatchState
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`score ${repo}`);
       const outcome = deps.runScore(repo, opts.asOf, join(dir, 'scored'), opts.force === true);
-      const previous = rs.steps.score?.cost_usd;
-      rs.steps.score = { status: outcome.status, wall_ms: outcome.wallMs, cost_usd: outcome.costUsd, at: stamp(), ...(outcome.detail ? { detail: outcome.detail.slice(-400) } : {}) };
-      // New scores make the earlier scans stale.
-      if (previous !== undefined && previous !== outcome.costUsd) { delete rs.steps.scan; delete rs.steps.rescan; }
+      const previous = rs.steps.score?.scores_sha256;
+      const sha = outcome.scored?.scoresSha256;
+      rs.steps.score = { status: outcome.status, wall_ms: outcome.wallMs, cost_usd: outcome.costUsd, ...(sha ? { scores_sha256: sha } : {}), at: stamp(), ...(outcome.detail ? { detail: outcome.detail.slice(-400) } : {}) };
+      // New scores make the earlier scans stale, whatever they cost.
+      if (sha !== undefined && previous !== sha) { delete rs.steps.scan; delete rs.steps.rescan; }
       scored = outcome.status === 'done' ? outcome.scored : undefined;
       save();
       if (!scored) {
@@ -172,7 +182,8 @@ export function runExampleBatch(opts: BatchOptions, deps: BatchDeps): BatchState
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`${step} ${repo}`);
       const started = deps.now();
-      const result = deps.runScan(repo, opts.asOf, paths[step], scored);
+      // Each scan has its own checkpoint: the re-scan must not reuse the scan's work.
+      const result = deps.runScan(repo, opts.asOf, paths[step], scored, { stateDir: join(dir, `${step}-state`), logPath: join(dir, 'logs', `${step}.log`) });
       const ok = result.exitCode === 0 && existsSync(paths[step]);
       rs.steps[step] = { status: ok ? 'done' : 'failed', wall_ms: deps.now() - started, exit_code: result.exitCode, at: stamp(), ...(ok ? {} : { detail: result.stderrTail.slice(-400) }) };
       save();

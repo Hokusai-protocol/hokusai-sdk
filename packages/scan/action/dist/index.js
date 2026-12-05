@@ -17863,9 +17863,10 @@ function runExampleBatch(opts, deps) {
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`score ${repo}`);
       const outcome2 = deps.runScore(repo, opts.asOf, join11(dir, "scored"), opts.force === true);
-      const previous = rs.steps.score?.cost_usd;
-      rs.steps.score = { status: outcome2.status, wall_ms: outcome2.wallMs, cost_usd: outcome2.costUsd, at: stamp(), ...outcome2.detail ? { detail: outcome2.detail.slice(-400) } : {} };
-      if (previous !== void 0 && previous !== outcome2.costUsd) {
+      const previous = rs.steps.score?.scores_sha256;
+      const sha2 = outcome2.scored?.scoresSha256;
+      rs.steps.score = { status: outcome2.status, wall_ms: outcome2.wallMs, cost_usd: outcome2.costUsd, ...sha2 ? { scores_sha256: sha2 } : {}, at: stamp(), ...outcome2.detail ? { detail: outcome2.detail.slice(-400) } : {} };
+      if (sha2 !== void 0 && previous !== sha2) {
         delete rs.steps.scan;
         delete rs.steps.rescan;
       }
@@ -17885,7 +17886,7 @@ function runExampleBatch(opts, deps) {
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`${step} ${repo}`);
       const started = deps.now();
-      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored);
+      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored, { stateDir: join11(dir, `${step}-state`), logPath: join11(dir, "logs", `${step}.log`) });
       const ok = result2.exitCode === 0 && existsSync8(paths[step]);
       rs.steps[step] = { status: ok ? "done" : "failed", wall_ms: deps.now() - started, exit_code: result2.exitCode, at: stamp(), ...ok ? {} : { detail: result2.stderrTail.slice(-400) } };
       save();
@@ -18419,6 +18420,12 @@ function runScoredReport(opts, deps) {
 var SCORED_REPORT_COMMANDS = ["report-scored"];
 var STEP_TIMEOUT_MS = 6 * 60 * 60 * 1e3;
 var REPORT_SCAN_MS_PER_PR = 3e4;
+function appendStepLog(logPath, r) {
+  mkdirSync8(dirname3(logPath), { recursive: true });
+  appendFileSync(logPath, `--- ${(/* @__PURE__ */ new Date()).toISOString()} exit ${r.error ? "none" : r.status ?? "none"}
+${r.stderr ?? ""}${r.error ? `did not finish: ${r.error.message}
+` : ""}`);
+}
 function stepTimeoutMs(args) {
   if (args[0] !== "report") return STEP_TIMEOUT_MS;
   const maxPrs = Number(args[args.indexOf("--max-prs") + 1]);
@@ -18479,12 +18486,7 @@ function defaultScoredReportDeps(input) {
       timeout,
       ...cwd ? { cwd } : {}
     });
-    if (logPath) {
-      mkdirSync8(dirname3(logPath), { recursive: true });
-      appendFileSync(logPath, `--- ${(/* @__PURE__ */ new Date()).toISOString()} exit ${r.error ? "none" : r.status ?? "none"}
-${r.stderr ?? ""}${r.error ? `did not finish: ${r.error.message}
-` : ""}`);
-    }
+    if (logPath) appendStepLog(logPath, r);
     if (r.error)
       return { exitCode: 1, stderrTail: `did not finish: ${r.error.message}` };
     return { exitCode: r.status ?? 1, stderrTail: tail(r.stderr) };
@@ -18629,7 +18631,6 @@ full output: ${join13(scoredReportPaths(outDir, repo).logs, `${failed[0]}.log`)}
 }
 
 // src/example-reports/cli.ts
-var SCAN_TIMEOUT_MS = 4 * 60 * 60 * 1e3;
 var EXAMPLE_COMMANDS = ["example-review", "example-batch"];
 var OPTIONS3 = {
   report: { type: "string" },
@@ -18649,7 +18650,9 @@ var OPTIONS3 = {
   "cap-usd": { type: "string" },
   python: { type: "string" },
   "lookback-days": { type: "string" },
-  "max-prs": { type: "string" }
+  "min-age-days": { type: "string" },
+  "max-prs": { type: "string" },
+  "cap-usd-for": { type: "string", multiple: true }
 };
 var sha256File2 = (p) => createHash12("sha256").update(readFileSync11(p)).digest("hex");
 var readJson = (p) => JSON.parse(readFileSync11(p, "utf8"));
@@ -18726,6 +18729,17 @@ function runExampleCli(command, argv, io) {
     return { exitCode: 2 };
   }
   const scoring = modelPath && pipelineDir ? { model: modelPath, pipelineDir, capUsd: Number(values["cap-usd"]) } : null;
+  const capFor = /* @__PURE__ */ new Map();
+  for (const spec of values["cap-usd-for"] ?? []) {
+    const match = /^([^=\s]+\/[^=\s]+)=(\d+(?:\.\d+)?)$/.exec(spec);
+    if (!scoring || !match) {
+      io.writeStderr(`error: --cap-usd-for takes owner/name=dollars and needs scoring options; got ${spec}
+`);
+      return { exitCode: 2 };
+    }
+    capFor.set(match[1].toLowerCase(), Number(match[2]));
+  }
+  const capOf = (repo) => capFor.get(repo.toLowerCase()) ?? scoring.capUsd;
   if (scoring && (!existsSync11(scoring.model) || !existsSync11(join14(scoring.pipelineDir, "scripts", "arbiter", "rework_risk.py")) || !Number.isFinite(scoring.capUsd) || scoring.capUsd < 0)) {
     io.writeStderr("error: --model must be the fitted model file, --pipeline-dir a hokusai-data-pipeline checkout, and --cap-usd a number of dollars\n");
     return { exitCode: 2 };
@@ -18733,6 +18747,11 @@ function runExampleCli(command, argv, io) {
   const whole = (key, fallback) => typeof values[key] === "string" ? Number(values[key]) : fallback;
   const lookbackDays = whole("lookback-days", SCORED_REPORT_DEFAULTS.lookbackDays);
   const maxPrs = whole("max-prs", SCORED_REPORT_DEFAULTS.maxPrs);
+  const minAgeDays = whole("min-age-days", SCORED_REPORT_HORIZON_DAYS);
+  if (!Number.isInteger(minAgeDays) || minAgeDays < 0 || minAgeDays >= lookbackDays) {
+    io.writeStderr("error: --min-age-days must be a whole number of days, shorter than --lookback-days\n");
+    return { exitCode: 2 };
+  }
   const exclusionArgs = exclusionPaths.flatMap((p) => ["--exclude-corpus-manifest", p]);
   const env = { ...io.env };
   if (!env.GITHUB_TOKEN) {
@@ -18758,7 +18777,7 @@ function runExampleCli(command, argv, io) {
         report_policy: DEFAULT_REPORT_POLICY.policy_version,
         model: scoring ? { version: "rework-risk/0.2.0", file_sha256: sha256File2(scoring.model) } : null,
         label_definition: scoring ? SCORED_REPORT_TARGET : null,
-        ...scoring ? { scoring: { cap_usd_per_repo: scoring.capUsd, lookback_days: lookbackDays, max_prs: maxPrs } } : {},
+        ...scoring ? { scoring: { cap_usd_per_repo: scoring.capUsd, ...capFor.size ? { cap_usd_for: Object.fromEntries(capFor) } : {}, lookback_days: lookbackDays, min_age_days: minAgeDays, max_prs: maxPrs } } : {},
         manifest_sha256: sha256File2(manifestPath),
         probe_sha256: sha256File2(probePath)
       },
@@ -18769,9 +18788,11 @@ function runExampleCli(command, argv, io) {
     {
       // Example repos merge PRs into the default branch (the probe's base_is_default bar), so the scan runs in direct mode.
       // One large scan can spend most of an hour's REST budget, so scans wait out rate limits rather than lose their work.
-      runScan: (repo, at3, outPath, scored) => {
-        const args = scored ? scoredReportScanArgs({ repo, asOf: at3, lookbackDays: scored.lookbackDays, maxPrs, scores: scored.scores, scoresSha256: scored.scoresSha256, exclusionArgs, out: outPath }) : ["report", repo, "--integration-mode", "direct", "--as-of", at3, "--out", outPath, "--no-state", "--wait-on-rate-limit"];
-        const r = spawnSync3(process.execPath, [cliPath, ...args], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: SCAN_TIMEOUT_MS });
+      // A scored scan is the `report-scored` report step: same window, a checkpoint to resume from, and a limit that grows with the window.
+      runScan: (repo, at3, outPath, scored, files) => {
+        const args = scored ? scoredReportScanArgs({ repo, asOf: at3, lookbackDays: scored.lookbackDays, minAgeDays: scored.minAgeDays, maxPrs, scores: scored.scores, scoresSha256: scored.scoresSha256, exclusionArgs, out: outPath, ...files ? { stateDir: files.stateDir } : {} }) : ["report", repo, "--integration-mode", "direct", "--as-of", at3, "--out", outPath, "--no-state", "--wait-on-rate-limit"];
+        const r = spawnSync3(process.execPath, [cliPath, ...args], { env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: stepTimeoutMs(args) });
+        if (files) appendStepLog(files.logPath, r);
         if (r.error) return { exitCode: 1, stderrTail: `scan did not finish: ${r.error.message}` };
         return { exitCode: r.status ?? 1, stderrTail: (r.stderr ?? "").split("\n").slice(-5).join("\n") };
       },
@@ -18779,14 +18800,14 @@ function runExampleCli(command, argv, io) {
         runScore: (repo, at3, dir, force) => {
           try {
             const { exitCode, state: scoredState } = runScoredReport(
-              { repo, outDir: dir, asOf: at3, capUsd: scoring.capUsd, model: scoring.model, exclusion, exclusionArgs, lookbackDays, maxPrs, report: false, force },
+              { repo, outDir: dir, asOf: at3, capUsd: capOf(repo), model: scoring.model, exclusion, exclusionArgs, lookbackDays, minAgeDays, maxPrs, report: false, force },
               defaultScoredReportDeps({ env, pipelineDir: scoring.pipelineDir, ...typeof values.python === "string" ? { python: values.python } : {}, log: (line) => io.writeStderr(`  ${line}
 `) })
             );
             const failed = Object.entries(scoredState.steps).find(([, step]) => step.status !== "done");
             const base = { wallMs: scoredState.totals.wall_ms, costUsd: scoredState.totals.cost_usd };
             if (exitCode !== 0 || !scoredState.scoring || !scoredState.plan) return { ...base, status: exitCode === 2 ? "partial" : "failed", detail: failed ? `${failed[0]}: ${failed[1].detail ?? failed[1].status}` : "scoring did not finish" };
-            return { ...base, status: "done", scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days } };
+            return { ...base, status: "done", scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days, minAgeDays: scoredState.plan.min_age_days ?? 0 } };
           } catch (error) {
             return { status: "failed", wallMs: 0, costUsd: 0, detail: error instanceof ScoredReportRefusal ? `${error.code}: ${error.message}` : error.message };
           }
@@ -21217,6 +21238,8 @@ report-scored    <owner/name> --out <dir outside git> --model <fitted model> --p
                  (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
                   see docs/arbiter/scored-report.md)
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
+                 [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo> [--cap-usd-for <owner/name>=<dollars>]...
+                  [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>]]
                  (scan, re-scan and review every eligible repo of a batch; resumable; HOK-3515)
 `;
 var OPTION_SPEC = {

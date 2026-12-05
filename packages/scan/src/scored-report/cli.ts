@@ -30,6 +30,12 @@ const STEP_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 /** The slowest real report scan took 22.5 s per PR, sharing GitHub's rate limit with another scan. */
 const REPORT_SCAN_MS_PER_PR = 30_000;
 
+/** Appends one run's whole stderr to a step's log, under a dated line with its exit code. */
+export function appendStepLog(logPath: string, r: { status: number | null; stderr?: string | null; error?: Error }): void {
+  mkdirSync(dirname(logPath), { recursive: true });
+  appendFileSync(logPath, `--- ${new Date().toISOString()} exit ${r.error ? 'none' : (r.status ?? 'none')}\n${r.stderr ?? ''}${r.error ? `did not finish: ${r.error.message}\n` : ''}`);
+}
+
 /**
  * The time limit for one step. The report scan's work grows with the PRs in
  * its window, so its limit does too; a fixed limit killed two real scans that
@@ -130,10 +136,7 @@ export function defaultScoredReportDeps(input: {
       timeout,
       ...(cwd ? { cwd } : {}),
     });
-    if (logPath) {
-      mkdirSync(dirname(logPath), { recursive: true });
-      appendFileSync(logPath, `--- ${new Date().toISOString()} exit ${r.error ? 'none' : (r.status ?? 'none')}\n${r.stderr ?? ''}${r.error ? `did not finish: ${r.error.message}\n` : ''}`);
-    }
+    if (logPath) appendStepLog(logPath, r);
     if (r.error)
       return { exitCode: 1, stderrTail: `did not finish: ${r.error.message}` };
     return { exitCode: r.status ?? 1, stderrTail: tail(r.stderr) };

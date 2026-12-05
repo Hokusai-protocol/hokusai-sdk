@@ -161,6 +161,8 @@ report-scored    <owner/name> --out <dir outside git> --model <fitted model> --p
                  (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
                   see docs/arbiter/scored-report.md)
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
+                 [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo> [--cap-usd-for <owner/name>=<dollars>]...
+                  [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>]]
                  (scan, re-scan and review every eligible repo of a batch; resumable; HOK-3515)
 `;
 
