@@ -20848,7 +20848,8 @@ async function runReportScan(target2, deps, options) {
         else bySha.set(item.mergeSha, item.prNumber);
         byPr.set(item.prNumber, item.mergeSha);
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ScanUpstreamError) throw error;
       throw new Error("Unable to discover historical PR landings");
     }
   }
@@ -21032,7 +21033,8 @@ ${pr2.body ?? ""}` }
       const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
       evidence3 = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...deps.evidenceCapture ?? batchedEvidenceCapture(repoName, prs.map((pr2) => pr2.pr_number), deps.github.graphql) }) : unavailableMergeEvidence(prs);
       options.onMergeEvidence?.(evidence3);
-    } catch {
+    } catch (error) {
+      if (error instanceof ScanUpstreamError) throw error;
       throw new Error("Unable to reconstruct historical evidence");
     }
   }
@@ -21060,7 +21062,8 @@ ${pr2.body ?? ""}` }
             return prUrl && label3 ? [{ pr_number: row.pr_number, merge_sha, pr_url: prUrl, computed_at: null, label: label3 }] : [];
           });
           labels = { s2Labels, repairPairs: detected.repairPairs, envelope: detected.envelope };
-        } catch {
+        } catch (error) {
+          if (error instanceof ScanUpstreamError) throw error;
           throw new Error("Unable to derive corrective-rework labels");
         }
       }

@@ -164,7 +164,11 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
         else bySha.set(item.mergeSha, item.prNumber);
         byPr.set(item.prNumber, item.mergeSha);
       }
-    } catch { throw new Error('Unable to discover historical PR landings'); }
+    } catch (error) {
+      // A GitHub failure keeps its classified message and exit code; a scan with a checkpoint resumes.
+      if (error instanceof ScanUpstreamError) throw error;
+      throw new Error('Unable to discover historical PR landings');
+    }
   }
   const associate = (merge: WindowMerge): WindowMerge => {
     const mapped = ambiguous.has(merge.mergeSha) ? undefined : bySha.get(merge.mergeSha);
@@ -321,7 +325,8 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
       evidence = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...(deps.evidenceCapture ?? batchedEvidenceCapture(repoName, prs.map((pr) => pr.pr_number), deps.github.graphql)) }) : unavailableMergeEvidence(prs);
       options.onMergeEvidence?.(evidence);
-    } catch {
+    } catch (error) {
+      if (error instanceof ScanUpstreamError) throw error;
       throw new Error('Unable to reconstruct historical evidence');
     }
   }
@@ -345,7 +350,9 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
             return prUrl && label ? [{ pr_number: row.pr_number, merge_sha, pr_url: prUrl, computed_at: null, label }] : [];
           });
           labels = { s2Labels, repairPairs: detected.repairPairs, envelope: detected.envelope };
-        } catch {
+        } catch (error) {
+          // Seen on cli/cli: a transient GraphQL failure here was reported as an internal error, with nothing to say it was GitHub.
+          if (error instanceof ScanUpstreamError) throw error;
           throw new Error('Unable to derive corrective-rework labels');
         }
       }
