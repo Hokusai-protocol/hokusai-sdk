@@ -76,6 +76,18 @@ wall time, the plan, what scoring cost, and totals. A finished step whose
 output exists is skipped. A different repository, clock or window in the same
 `--out` is refused.
 
+**Each step keeps its whole output.** `<out>/logs/<step>.log` holds the step's
+stderr, with every run appended under a dated line. The state file keeps only
+the last lines of a failed step. A PR the report scan skipped
+(`warn: GitHub could not find PR #N; skipped`) can be traced in
+`logs/report.log`.
+
+**A PR closed without merging is reported.** Some PRs land in a commit a
+maintainer made by hand, or a merge bot closes them rather than merges them.
+GitHub records no merge time for these. When a commit on the default branch
+names such a PR, the report dates it by that commit, as the corpus does. Only a
+PR GitHub does not have at all is skipped.
+
 **An interrupted report scan resumes.** The scan records each PR it finishes
 in `<out>/scan-state/progress.jsonl` as it goes. Run the same command again
 and it skips those PRs. The progress file is separate from the scan's finished

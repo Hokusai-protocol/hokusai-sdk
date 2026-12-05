@@ -62,7 +62,7 @@ const PULL_FIELDS = 'number title body author{ login __typename } headRefName he
  */
 function toScanPull(raw: RawPull | null | undefined, number: number): { pull: ScanPullRequest; commits: string[] | null } | null {
   if (!raw || raw.number !== number || typeof raw.title !== 'string' || (raw.body !== null && typeof raw.body !== 'string')) return null;
-  if (typeof raw.headRefName !== 'string' || !raw.headRefName || typeof raw.headRefOid !== 'string' || !raw.headRefOid || typeof raw.mergedAt !== 'string') return null;
+  if (typeof raw.headRefName !== 'string' || !raw.headRefName || typeof raw.headRefOid !== 'string' || !raw.headRefOid || (raw.mergedAt !== null && typeof raw.mergedAt !== 'string')) return null;
   // A deleted account is `ghost` over REST and absent here: the per-PR call answers.
   if (!raw.author || typeof raw.author.login !== 'string' || typeof raw.author.__typename !== 'string') return null;
   if (!raw.labels || raw.labels.pageInfo?.hasNextPage !== false || !Array.isArray(raw.labels.nodes)) return null;

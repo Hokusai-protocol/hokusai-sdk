@@ -402,6 +402,21 @@ describe('report-scored', () => {
     expect(stepsRun(w)).toEqual(['timeline', 'extract', 'report']);
   });
 
+  it('gives each step its own log under <out>/logs, so a skipped PR can be traced', () => {
+    const out = tmp();
+    const w = world(out);
+    const logs: string[] = [];
+    const deps = { ...w.deps };
+    w.deps.runCli = (args, log) => (logs.push(log!), deps.runCli(args));
+    w.deps.runScorer = (args, log) => (logs.push(log!), deps.runScorer(args));
+    expect(runScoredReport(options(out), w.deps).exitCode).toBe(0);
+    const logDir = scoredReportPaths(out, REPO).logs;
+    expect(logs.every((log) => log.startsWith(`${logDir}/`))).toBe(true);
+    expect(logs.at(-1)).toBe(join(logDir, 'report.log'));
+    expect(logs).toContain(join(logDir, 'score.log'));
+    expect(logs).toContain(join(logDir, 'timeline.log'));
+  });
+
   it('shortens the window when it holds more PRs than the cap', () => {
     const out = tmp();
     const w = world(out);

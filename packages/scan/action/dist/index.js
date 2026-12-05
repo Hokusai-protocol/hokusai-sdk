@@ -1,5 +1,5 @@
 // src/action-entry.ts
-import { appendFileSync as appendFileSync2 } from "node:fs";
+import { appendFileSync as appendFileSync3 } from "node:fs";
 
 // src/action-io.ts
 import { isAbsolute, join } from "node:path";
@@ -66,8 +66,8 @@ function buildActionArgv(env) {
 }
 
 // src/cli-core.ts
-import { existsSync as existsSync13, mkdirSync as mkdirSync9, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
-import { dirname as dirname5, join as join18, resolve as resolve8 } from "node:path";
+import { existsSync as existsSync13, mkdirSync as mkdirSync10, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
+import { dirname as dirname6, join as join18, resolve as resolve8 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
 import { parseArgs as parseArgs6 } from "node:util";
 
@@ -11929,8 +11929,8 @@ function createDefaultScanGitHubClient(target2, options = {}) {
   };
   const toPull = (raw) => {
     if (!raw) return null;
-    if (!raw.number || !raw.head?.ref || !raw.head.sha || !raw.merged_at) return null;
-    return { number: raw.number, title: raw.title ?? "", body: raw.body ?? null, authorLogin: raw.user?.login ?? null, authorType: raw.user?.type ?? null, headRef: raw.head.ref, headSha: raw.head.sha, labels: (raw.labels ?? []).flatMap((label2) => label2.name ? [label2.name] : []), mergedAt: raw.merged_at };
+    if (!raw.number || !raw.head?.ref || !raw.head.sha) return null;
+    return { number: raw.number, title: raw.title ?? "", body: raw.body ?? null, authorLogin: raw.user?.login ?? null, authorType: raw.user?.type ?? null, headRef: raw.head.ref, headSha: raw.head.sha, labels: (raw.labels ?? []).flatMap((label2) => label2.name ? [label2.name] : []), mergedAt: raw.merged_at ?? null };
   };
   const pullViaGraphql = (number) => {
     const query = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){number title body author{login __typename} headRefName headRefOid labels(first:100){nodes{name}} mergedAt}}}";
@@ -17446,7 +17446,7 @@ var SCAN_VERSION = "0.9.0";
 import { execFileSync as execFileSync3, spawnSync as spawnSync3 } from "node:child_process";
 import { createHash as createHash12 } from "node:crypto";
 import { existsSync as existsSync11, readFileSync as readFileSync11, writeFileSync as writeFileSync8 } from "node:fs";
-import { dirname as dirname3, join as join14, resolve as resolve7 } from "node:path";
+import { dirname as dirname4, join as join14, resolve as resolve7 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs as parseArgs5 } from "node:util";
 
@@ -17869,8 +17869,8 @@ function waitForRateLimit(deps, minRemaining) {
 
 // src/scored-report/cli.ts
 import { execFileSync as execFileSync2, spawnSync as spawnSync2 } from "node:child_process";
-import { existsSync as existsSync10, readFileSync as readFileSync10 } from "node:fs";
-import { join as join13, resolve as resolve6 } from "node:path";
+import { appendFileSync, existsSync as existsSync10, mkdirSync as mkdirSync8, readFileSync as readFileSync10 } from "node:fs";
+import { dirname as dirname3, join as join13, resolve as resolve6 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs as parseArgs4 } from "node:util";
 
@@ -17983,7 +17983,9 @@ var scoredReportPaths = (outDir, repo) => {
     repoDir: join12(corpus, repo.replace("/", "__")),
     scoreCache: join12(outDir, "score-cache"),
     scores: join12(outDir, "scores.json"),
-    report: join12(outDir, "report.json")
+    report: join12(outDir, "report.json"),
+    /** One file per step, `<step>.log`: the step's whole stderr, every run appended. */
+    logs: join12(outDir, "logs")
   };
 };
 function chooseLookback(maxDays, maxPrs, count, minDays = 1) {
@@ -18241,7 +18243,7 @@ function runScoredReport(opts, deps) {
   const run = (step, output, exec, partialOn = null) => {
     deps.log(`${step} ${repo}`);
     const started = deps.now();
-    const result2 = exec();
+    const result2 = exec(join12(paths.logs, `${step}.log`));
     const status = result2.exitCode === 0 && existsSync9(output) ? "done" : result2.exitCode === partialOn ? "partial" : "failed";
     state2.steps[step] = {
       status,
@@ -18255,7 +18257,7 @@ function runScoredReport(opts, deps) {
   };
   for (const [step, args, output] of collect) {
     if (finished(step, output)) continue;
-    if (run(step, output, () => deps.runCli(args)) !== "done")
+    if (run(step, output, (log) => deps.runCli(args, log)) !== "done")
       return { exitCode: 1, state: state2 };
     for (const later2 of SCORED_REPORT_STEPS.slice(
       SCORED_REPORT_STEPS.indexOf(step) + 1
@@ -18276,7 +18278,7 @@ function runScoredReport(opts, deps) {
       const status = run(
         "score",
         paths.scores,
-        () => deps.runScorer([
+        (log) => deps.runScorer([
           "--repo",
           repo,
           "--visibility",
@@ -18296,7 +18298,7 @@ function runScoredReport(opts, deps) {
           String(passCap),
           "--out",
           paths.scores
-        ]),
+        ], log),
         2
       );
       const after = status === "failed" ? null : readHeader();
@@ -18347,7 +18349,7 @@ function runScoredReport(opts, deps) {
       // A scan of 2,000 PRs takes minutes of GitHub calls: a failed one resumes.
       stateDir: join12(opts.outDir, "scan-state")
     });
-    if (run("report", paths.report, () => deps.runCli(args)) !== "done")
+    if (run("report", paths.report, (log) => deps.runCli(args, log)) !== "done")
       return { exitCode: 1, state: state2 };
   }
   return { exitCode: 0, state: state2 };
@@ -18409,7 +18411,7 @@ function defaultScoredReportDeps(input) {
   }
   const venv = join13(input.pipelineDir, "venv", "bin", "python");
   const python = input.python ?? (existsSync10(venv) ? venv : "python3");
-  const spawn = (command, args, cwd, timeout = STEP_TIMEOUT_MS) => {
+  const spawn = (command, args, cwd, timeout = STEP_TIMEOUT_MS, logPath) => {
     const r = spawnSync2(command, [...args], {
       env,
       encoding: "utf8",
@@ -18417,6 +18419,12 @@ function defaultScoredReportDeps(input) {
       timeout,
       ...cwd ? { cwd } : {}
     });
+    if (logPath) {
+      mkdirSync8(dirname3(logPath), { recursive: true });
+      appendFileSync(logPath, `--- ${(/* @__PURE__ */ new Date()).toISOString()} exit ${r.error ? "none" : r.status ?? "none"}
+${r.stderr ?? ""}${r.error ? `did not finish: ${r.error.message}
+` : ""}`);
+    }
     if (r.error)
       return { exitCode: 1, stderrTail: `did not finish: ${r.error.message}` };
     return { exitCode: r.status ?? 1, stderrTail: tail(r.stderr) };
@@ -18443,15 +18451,17 @@ function defaultScoredReportDeps(input) {
         ])
       );
     },
-    runCli: (args) => spawn(process.execPath, [cliPath, ...args], void 0, stepTimeoutMs(args)),
-    runScorer: (args) => spawn(
+    runCli: (args, logPath) => spawn(process.execPath, [cliPath, ...args], void 0, stepTimeoutMs(args), logPath),
+    runScorer: (args, logPath) => spawn(
       python,
       [
         join13(input.pipelineDir, "scripts", "arbiter", "rework_risk.py"),
         "score",
         ...args
       ],
-      input.pipelineDir
+      input.pipelineDir,
+      STEP_TIMEOUT_MS,
+      logPath
     ),
     insideGitWorkTree: (dir) => spawnSync2("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"], {
       encoding: "utf8"
@@ -18543,6 +18553,7 @@ function runScoredReportCli(command, argv, io) {
       io.writeStderr(
         `error: step ${failed[0]} failed${failed[1].detail ? `:
 ${failed[1].detail}` : ""}
+full output: ${join13(scoredReportPaths(outDir, repo).logs, `${failed[0]}.log`)}
 `
       );
     io.writeStdout(
@@ -18584,8 +18595,8 @@ var sha256File2 = (p) => createHash12("sha256").update(readFileSync11(p)).digest
 var readJson = (p) => JSON.parse(readFileSync11(p, "utf8"));
 function loadExclusion(manifest, manifestPath) {
   const ex = new TrainingExclusion();
-  let root = dirname3(manifestPath);
-  for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync11(resolve7(root, rel))); i++) root = dirname3(root);
+  let root = dirname4(manifestPath);
+  for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync11(resolve7(root, rel))); i++) root = dirname4(root);
   const paths = manifest.exclude_corpus_manifests.map((rel) => resolve7(root, rel));
   for (const path4 of paths) ex.addCorpusManifest(readJson(path4));
   return { exclusion: ex, paths };
@@ -19673,7 +19684,7 @@ function chunked(numbers, size, load) {
 var PULL_FIELDS = "number title body author{ login __typename } headRefName headRefOid mergedAt labels(first:100){ pageInfo{ hasNextPage } nodes{ name } } commits(first:100){ pageInfo{ hasNextPage } nodes{ commit{ message } } }";
 function toScanPull(raw, number) {
   if (!raw || raw.number !== number || typeof raw.title !== "string" || raw.body !== null && typeof raw.body !== "string") return null;
-  if (typeof raw.headRefName !== "string" || !raw.headRefName || typeof raw.headRefOid !== "string" || !raw.headRefOid || typeof raw.mergedAt !== "string") return null;
+  if (typeof raw.headRefName !== "string" || !raw.headRefName || typeof raw.headRefOid !== "string" || !raw.headRefOid || raw.mergedAt !== null && typeof raw.mergedAt !== "string") return null;
   if (!raw.author || typeof raw.author.login !== "string" || typeof raw.author.__typename !== "string") return null;
   if (!raw.labels || raw.labels.pageInfo?.hasNextPage !== false || !Array.isArray(raw.labels.nodes)) return null;
   const isBot = raw.author.__typename === "Bot";
@@ -20786,8 +20797,8 @@ async function runReportScan(target2, deps, options) {
         }
         const pr2 = apiPr ?? { number: merge.prNumber, title: "", body: null, authorLogin: null, authorType: null, headRef: "", headSha: merge.headSha, labels: [], mergedAt: new Date(merge.mergedAtEpoch * 1e3).toISOString() };
         const commits = deps.github.offline ? deps.runGit(["log", "--format=%B", `${merge.parentSha}..${merge.mergeSha}`]).stdout.split("\n\n").filter(Boolean) : await github.listPullCommits(pr2.number);
-        attribution = toReportAttribution(attributePullRequest({ ...pr2, commitMessages: commits }, config));
-        mergedAt = pr2.mergedAt;
+        mergedAt = pr2.mergedAt ?? new Date(merge.mergedAtEpoch * 1e3).toISOString();
+        attribution = toReportAttribution(attributePullRequest({ ...pr2, mergedAt, commitMessages: commits }, config));
         if (deps.extract) {
           features = deps.extract({ ...merge, prNumber: merge.prNumber }, { taskText: `${pr2.title}
 
@@ -21243,7 +21254,7 @@ function runScanCli(argv, io) {
       io.writeStdout(output);
     } else {
       outputPath = resolve8(outSpec);
-      mkdirSync9(dirname5(outputPath), { recursive: true });
+      mkdirSync10(dirname6(outputPath), { recursive: true });
       writeFileSync10(outputPath, output);
     }
     context.summaryLines.unshift(`contract ${scanContractVersion()}`, `rows ${rowCount}`);
@@ -21443,7 +21454,7 @@ async function runReportCli(argv, io) {
       if (values["dry-run"] === true) {
         if (outSpec === "-") io.writeStdout(built.body);
         else {
-          mkdirSync9(dirname5(outputPath), { recursive: true });
+          mkdirSync10(dirname6(outputPath), { recursive: true });
           writeFileSync10(outputPath, built.body);
         }
       } else {
@@ -21453,13 +21464,13 @@ async function runReportCli(argv, io) {
         const transport = (input, init) => fetch(input, init);
         await submitReport(transport, built, { baseUrl: io.env.HOKUSAI_BASE_URL ?? "https://api.hokus.ai", apiKey });
         if (outSpec !== "-") {
-          mkdirSync9(dirname5(outputPath), { recursive: true });
+          mkdirSync10(dirname6(outputPath), { recursive: true });
           writeFileSync10(outputPath, output);
         }
       }
     } else if (outSpec === "-") io.writeStdout(output);
     else {
-      mkdirSync9(dirname5(outputPath), { recursive: true });
+      mkdirSync10(dirname6(outputPath), { recursive: true });
       writeFileSync10(outputPath, output);
     }
     try {
@@ -21639,7 +21650,7 @@ function runCombinedScan(context, params) {
 // src/action-entry.ts
 function writeGithubKeyValue(file, key, value) {
   if (!file) return;
-  appendFileSync2(file, `${key}=${value}
+  appendFileSync3(file, `${key}=${value}
 `);
 }
 async function main() {
@@ -21677,7 +21688,7 @@ async function main() {
         ...result2.summaryLines.map((line) => `- ${line}`),
         ""
       ].join("\n");
-      appendFileSync2(process.env.GITHUB_STEP_SUMMARY, `${summary}
+      appendFileSync3(process.env.GITHUB_STEP_SUMMARY, `${summary}
 `);
     }
   }
