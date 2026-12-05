@@ -10,8 +10,8 @@
  *     4 when scoring stopped at the cap (run again to resume), 3 when a step failed.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { TrainingExclusion } from '../example-reports/select.js';
@@ -119,8 +119,10 @@ export function defaultScoredReportDeps(input: {
     args: readonly string[],
     cwd?: string,
     timeout: number = STEP_TIMEOUT_MS,
+    logPath?: string,
   ): CommandResult => {
-    // Step output is progress, not a result: it goes to the terminal and only the tail is kept.
+    // The state file keeps the tail of a failed step. The whole stderr goes to the step's log,
+    // so a PR the scan skipped can be traced afterwards.
     const r = spawnSync(command, [...args], {
       env,
       encoding: 'utf8',
@@ -128,6 +130,10 @@ export function defaultScoredReportDeps(input: {
       timeout,
       ...(cwd ? { cwd } : {}),
     });
+    if (logPath) {
+      mkdirSync(dirname(logPath), { recursive: true });
+      appendFileSync(logPath, `--- ${new Date().toISOString()} exit ${r.error ? 'none' : (r.status ?? 'none')}\n${r.stderr ?? ''}${r.error ? `did not finish: ${r.error.message}\n` : ''}`);
+    }
     if (r.error)
       return { exitCode: 1, stderrTail: `did not finish: ${r.error.message}` };
     return { exitCode: r.status ?? 1, stderrTail: tail(r.stderr) };
@@ -158,8 +164,8 @@ export function defaultScoredReportDeps(input: {
         ]),
       );
     },
-    runCli: (args) => spawn(process.execPath, [cliPath, ...args], undefined, stepTimeoutMs(args)),
-    runScorer: (args) =>
+    runCli: (args, logPath) => spawn(process.execPath, [cliPath, ...args], undefined, stepTimeoutMs(args), logPath),
+    runScorer: (args, logPath) =>
       spawn(
         python,
         [
@@ -168,6 +174,8 @@ export function defaultScoredReportDeps(input: {
           ...args,
         ],
         input.pipelineDir,
+        STEP_TIMEOUT_MS,
+        logPath,
       ),
     insideGitWorkTree: (dir) =>
       spawnSync('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree'], {
@@ -274,7 +282,7 @@ export function runScoredReportCli(
     );
     if (failed)
       io.writeStderr(
-        `error: step ${failed[0]} failed${failed[1].detail ? `:\n${failed[1].detail}` : ''}\n`,
+        `error: step ${failed[0]} failed${failed[1].detail ? `:\n${failed[1].detail}` : ''}\nfull output: ${join(scoredReportPaths(outDir, repo).logs, `${failed[0]}.log`)}\n`,
       );
     io.writeStdout(
       `${JSON.stringify({ repo: state.repo, as_of: state.as_of, lookback_days: state.plan?.lookback_days ?? null, min_age_days: state.plan?.min_age_days ?? 0, steps: Object.fromEntries(Object.entries(state.steps).map(([name, step]) => [name, step.status])), scoring: state.scoring, totals: state.totals, report: exitCode === 0 && values['no-report'] !== true ? scoredReportPaths(outDir, repo).report : null })}\n`,

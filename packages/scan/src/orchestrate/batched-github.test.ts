@@ -57,6 +57,13 @@ describe('batched pull requests', () => {
     expect(calls).toEqual(['pull:1', 'pull:2', 'commits:3', 'pull:4']);
   });
 
+  it('answers a PR closed without merging, with no merge time, instead of asking per PR', async () => {
+    const calls: string[] = [];
+    const client = batchedScanGitHubClient(liveClient((query) => ({ repository: Object.fromEntries(aliases(query).map(({ alias, number }) => [alias, rawPull(number, { mergedAt: null })])) }), calls), 'example/repo', [1]);
+    expect(await client.getPullRequest(1)).toMatchObject({ title: 'title 1', mergedAt: null });
+    expect(calls).toEqual([]);
+  });
+
   it('falls back to the per-PR calls when the batch query fails, without surfacing its error', async () => {
     const calls: string[] = [];
     let queries = 0;

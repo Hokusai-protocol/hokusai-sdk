@@ -284,8 +284,8 @@ export function createDefaultScanGitHubClient(
   const parse = <T>(text: string): T | null => { try { return text ? JSON.parse(text) as T : null; } catch { throw new ScanUpstreamError('GitHub returned malformed JSON'); } };
   const toPull = (raw: { number?: number; title?: string; body?: string | null; user?: { login?: string; type?: string } | null; head?: { ref?: string; sha?: string }; labels?: { name?: string }[]; merged_at?: string | null } | null): ScanPullRequest | null => {
     if (!raw) return null;
-    if (!raw.number || !raw.head?.ref || !raw.head.sha || !raw.merged_at) return null;
-    return { number: raw.number, title: raw.title ?? '', body: raw.body ?? null, authorLogin: raw.user?.login ?? null, authorType: raw.user?.type ?? null, headRef: raw.head.ref, headSha: raw.head.sha, labels: (raw.labels ?? []).flatMap((label) => label.name ? [label.name] : []), mergedAt: raw.merged_at };
+    if (!raw.number || !raw.head?.ref || !raw.head.sha) return null;
+    return { number: raw.number, title: raw.title ?? '', body: raw.body ?? null, authorLogin: raw.user?.login ?? null, authorType: raw.user?.type ?? null, headRef: raw.head.ref, headSha: raw.head.sha, labels: (raw.labels ?? []).flatMap((label) => label.name ? [label.name] : []), mergedAt: raw.merged_at ?? null };
   };
   /**
    * REST `pulls/{n}` answers 422 for a PR that changed too many files (it

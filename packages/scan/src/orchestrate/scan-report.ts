@@ -229,8 +229,9 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       if (!apiPr && !deps.github.offline) { deps.onDiagnostic?.(`warn: GitHub could not find PR #${merge.prNumber}; skipped`); continue; }
       const pr = apiPr ?? { number: merge.prNumber, title: '', body: null, authorLogin: null, authorType: null, headRef: '', headSha: merge.headSha, labels: [], mergedAt: new Date(merge.mergedAtEpoch * 1000).toISOString() };
       const commits = deps.github.offline ? deps.runGit(['log', '--format=%B', `${merge.parentSha}..${merge.mergeSha}`]).stdout.split('\n\n').filter(Boolean) : await github.listPullCommits(pr.number);
-      attribution = toReportAttribution(attributePullRequest({ ...pr, commitMessages: commits }, config));
-      mergedAt = pr.mergedAt;
+      // A PR closed without merging landed in this commit: its time is the landing commit's, as in the corpus.
+      mergedAt = pr.mergedAt ?? new Date(merge.mergedAtEpoch * 1000).toISOString();
+      attribution = toReportAttribution(attributePullRequest({ ...pr, mergedAt, commitMessages: commits }, config));
       if (deps.extract) {
         features = deps.extract({ ...merge, prNumber: merge.prNumber }, { taskText: `${pr.title}\n\n${pr.body ?? ''}` });
       } else if (options.staticAnalysis === 'off') {

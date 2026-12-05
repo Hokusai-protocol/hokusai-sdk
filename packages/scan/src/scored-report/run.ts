@@ -117,10 +117,10 @@ export interface ScoredReportDeps {
   visibility(repo: string): 'public' | 'private';
   /** Merged PRs between two instants, on any branch. */
   countMergedPrs(repo: string, from: Date, until: Date): number;
-  /** Runs one `hokusai-scan` command. */
-  runCli(args: readonly string[]): CommandResult;
+  /** Runs one `hokusai-scan` command. Its whole stderr is appended to `logPath` when given. */
+  runCli(args: readonly string[], logPath?: string): CommandResult;
   /** Runs the data pipeline's scorer with the arguments after `score`. Exit 2: stopped at the cap, resumable. */
-  runScorer(args: readonly string[]): CommandResult;
+  runScorer(args: readonly string[], logPath?: string): CommandResult;
   insideGitWorkTree(dir: string): boolean;
   now(): number;
   log(line: string): void;
@@ -178,6 +178,8 @@ export const scoredReportPaths = (outDir: string, repo: string) => {
     scoreCache: join(outDir, 'score-cache'),
     scores: join(outDir, 'scores.json'),
     report: join(outDir, 'report.json'),
+    /** One file per step, `<step>.log`: the step's whole stderr, every run appended. */
+    logs: join(outDir, 'logs'),
   };
 };
 
@@ -502,12 +504,12 @@ export function runScoredReport(
   const run = (
     step: ScoredReportStep,
     output: string,
-    exec: () => CommandResult,
+    exec: (logPath: string) => CommandResult,
     partialOn: number | null = null,
   ): 'done' | 'failed' | 'partial' => {
     deps.log(`${step} ${repo}`);
     const started = deps.now();
-    const result = exec();
+    const result = exec(join(paths.logs, `${step}.log`));
     const status =
       result.exitCode === 0 && existsSync(output)
         ? 'done'
@@ -530,7 +532,7 @@ export function runScoredReport(
   };
   for (const [step, args, output] of collect) {
     if (finished(step, output)) continue;
-    if (run(step, output, () => deps.runCli(args)) !== 'done')
+    if (run(step, output, (log) => deps.runCli(args, log)) !== 'done')
       return { exitCode: 1, state };
     // Later steps were built on this one's output.
     for (const later of SCORED_REPORT_STEPS.slice(
@@ -570,7 +572,7 @@ export function runScoredReport(
       const status = run(
         'score',
         paths.scores,
-        () =>
+        (log) =>
           deps.runScorer([
             '--repo',
             repo,
@@ -591,7 +593,7 @@ export function runScoredReport(
             String(passCap),
             '--out',
             paths.scores,
-          ]),
+          ], log),
         2,
       );
       // The scorer writes what it has even when it stops at the cap.
@@ -647,7 +649,7 @@ export function runScoredReport(
       // A scan of 2,000 PRs takes minutes of GitHub calls: a failed one resumes.
       stateDir: join(opts.outDir, 'scan-state'),
     });
-    if (run('report', paths.report, () => deps.runCli(args)) !== 'done')
+    if (run('report', paths.report, (log) => deps.runCli(args, log)) !== 'done')
       return { exitCode: 1, state };
   }
   return { exitCode: 0, state };

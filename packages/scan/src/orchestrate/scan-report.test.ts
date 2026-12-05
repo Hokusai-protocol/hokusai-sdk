@@ -92,6 +92,32 @@ describe('a window that ends before the clock', () => {
   });
 });
 
+describe('a PR closed without merging whose change landed', () => {
+  it('is reported, dated by its landing commit; a PR GitHub does not have is still skipped', async () => {
+    const other = 'e'.repeat(40);
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log'
+        ? [`${other}\t${merge} ${head}\t1780358400\tAdd a thing (#999)`, `${merge}\t${parent} ${head}\t1780272000\tDeclare undeclared deps (#123)`].join('\n')
+        : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const diagnostics: string[] = [];
+    const draft = await runReportScan({ owner: 'org', repo: 'repo', repoDir: '/repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return number === 123 ? { number, title: 't', body: null, authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: null } : null; },
+        async listPullCommits() { await Promise.resolve(); return ['m']; }, async getCheckConclusion() { await Promise.resolve(); return 'success'; },
+      },
+      extract: () => completeCandidateFeaturesV1Fixture,
+      label: () => [harvestedSurvivalLabelFixture],
+      onDiagnostic: (line) => diagnostics.push(line),
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0' });
+    expect(draft.prs.map((pr) => [pr.pr_number, pr.merged_at])).toEqual([[123, '2026-06-01T00:00:00.000Z']]);
+    expect(diagnostics).toContain('warn: GitHub could not find PR #999; skipped');
+  });
+});
+
 describe('incremental report cache', () => {
   it('reuses immutable metadata and matured labels while matching a full scan', async () => {
     const fs = await import('node:fs');

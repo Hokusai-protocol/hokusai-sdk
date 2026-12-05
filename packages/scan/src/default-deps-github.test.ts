@@ -156,6 +156,17 @@ describe('createDefaultScanGitHubClient', () => {
     ]);
   });
 
+  it('returns a PR closed without merging, with no merge time, and null only for a 404', async () => {
+    // tldraw/tldraw#10830: closed unmerged, its change landed in a maintainer's commit.
+    const closed = createDefaultScanGitHubClient(target, {
+      runGh: () =>
+        ok(JSON.stringify({ number: 9, title: 't', body: 'b', user: { login: 'a', type: 'User' }, head: { ref: 'f', sha: 'abc' }, labels: [], state: 'closed', merged: false, merged_at: null })),
+    });
+    await expect(closed.getPullRequest(9)).resolves.toMatchObject({ number: 9, mergedAt: null });
+    const missing = createDefaultScanGitHubClient(target, { runGh: () => err('gh: Not Found (HTTP 404)') });
+    await expect(missing.getPullRequest(9)).resolves.toBeNull();
+  });
+
   it('returns the stable repository ID from getRepo, or null when GitHub gives none', async () => {
     const withBody = (body: object) =>
       createDefaultScanGitHubClient(target, {
