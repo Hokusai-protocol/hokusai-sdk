@@ -13,7 +13,8 @@ import { NULL_STATIC_FEATURES } from '../shadow/scorer.js';
 import { isAncestor } from '../shadow/discover.js';
 import { SCAN_CONTRACT } from '../contract.js';
 import { ScanUpstreamError } from '../default-deps.js';
-import { readScanState, writeScanState, type ScanStateVersions } from './state.js';
+import { openScanProgress, readScanState, writeScanState, type ScanStateVersions } from './state.js';
+import { batchedEvidenceCapture, batchedLabellerGitHubClient, batchedScanGitHubClient } from './batched-github.js';
 import { collectMergeEvidence, discoverMergeAssociations, unavailableMergeEvidence, type MergeEvidenceResult } from './merge-evidence.js';
 import { collectCorrectiveLabels } from './corrective-labels.js';
 import type { CiEvidence, PrEvidence } from '../corpus/features.js';
@@ -186,6 +187,11 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     reportRows.set(row.merge_sha, { pr_number: row.pr_number, merged_at: row.merged_at, attribution: row.attribution, features: row.features, labels: Object.values(row.labels_by_horizon), cost: null, prediction: null });
   }
   const cachedBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
+  // Rows an interrupted scan finished are reused like checkpoint rows: metadata and mature labels are kept.
+  const progress = options.stateDir ? openScanProgress(options.stateDir, stateVersions, cached?.header?.last_seen_merge_sha ?? null) : null;
+  const inProgress = new Set<string>();
+  for (const row of progress?.rows ?? []) { inProgress.add(row.merge_sha); if (!cachedBySha.has(row.merge_sha)) cachedBySha.set(row.merge_sha, row); }
+  if (inProgress.size) deps.onDiagnostic?.(`info: resuming an interrupted scan; ${inProgress.size} PRs already done`);
   const stateBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
   const horizons = options.horizons ?? [14, 30, 60];
   const label = deps.label ?? labelMergedPr;
@@ -196,6 +202,13 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     mergedAtEpoch: merge.mergedAtEpoch, subject: `#${merge.prNumber}`,
   }]);
   const refBySha = new Map(refs.map((ref) => [ref.mergeSha, ref]));
+  // One query answers a batch of PRs; anything a batch cannot answer is asked per PR as before.
+  const repoName = `${target.owner}/${target.repo}`;
+  const batchGraphql = deps.github.offline ? undefined : deps.github.graphql;
+  const github = batchedScanGitHubClient(deps.github, repoName, merges.flatMap((merge) => merge.prNumber === null || cachedBySha.has(merge.mergeSha) ? [] : [merge.prNumber]));
+  const labeller: SurvivalLabellerDeps = batchGraphql
+    ? { ...deps.labeller, github: batchedLabellerGitHubClient(deps.labeller.github, repoName, refs.map((ref) => ref.prNumber), batchGraphql) }
+    : deps.labeller;
   let failedPrs = 0;
   const attemptedPrs = merges.filter((merge) => merge.prNumber !== null).length;
   for (const merge of merges) {
@@ -212,14 +225,20 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       attribution = previous.attribution;
       features = previous.features;
     } else {
-      const apiPr = await deps.github.getPullRequest(merge.prNumber);
+      const apiPr = await github.getPullRequest(merge.prNumber);
       if (!apiPr && !deps.github.offline) { deps.onDiagnostic?.(`warn: GitHub could not find PR #${merge.prNumber}; skipped`); continue; }
       const pr = apiPr ?? { number: merge.prNumber, title: '', body: null, authorLogin: null, authorType: null, headRef: '', headSha: merge.headSha, labels: [], mergedAt: new Date(merge.mergedAtEpoch * 1000).toISOString() };
-      const commits = deps.github.offline ? deps.runGit(['log', '--format=%B', `${merge.parentSha}..${merge.mergeSha}`]).stdout.split('\n\n').filter(Boolean) : await deps.github.listPullCommits(pr.number);
+      const commits = deps.github.offline ? deps.runGit(['log', '--format=%B', `${merge.parentSha}..${merge.mergeSha}`]).stdout.split('\n\n').filter(Boolean) : await github.listPullCommits(pr.number);
       attribution = toReportAttribution(attributePullRequest({ ...pr, commitMessages: commits }, config));
       mergedAt = pr.mergedAt;
       if (deps.extract) {
         features = deps.extract({ ...merge, prNumber: merge.prNumber }, { taskText: `${pr.title}\n\n${pr.body ?? ''}` });
+      } else if (options.staticAnalysis === 'off') {
+        // Without static analysis the features are diff statistics, which git reads from its objects: no checkout.
+        features = extractCandidateFeatures({ checkoutDir: target.repoDir, prNumber: pr.number, baseRef: merge.parentSha, headRef: merge.mergeSha, offline: true,
+          staticFeatures: NULL_STATIC_FEATURES,
+          contract: { taskText: `${pr.title}\n\n${pr.body ?? ''}` },
+        });
       } else {
         const checkoutParent = fs.mkdtempSync(path.join(os.tmpdir(), 'hokusai-scan-report-'));
         const checkoutDir = path.join(checkoutParent, 'checkout');
@@ -230,7 +249,6 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
             if (deps.runGit(args).exitCode !== 0) throw new Error('Unable to check out PR merge');
           }
           features = extractCandidateFeatures({ checkoutDir, prNumber: pr.number, baseRef: merge.parentSha, offline: true,
-            staticFeatures: options.staticAnalysis === 'off' ? NULL_STATIC_FEATURES : undefined,
             contract: { taskText: `${pr.title}\n\n${pr.body ?? ''}` },
           });
         } finally {
@@ -238,7 +256,6 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
           fs.rmSync(checkoutParent, { recursive: true, force: true });
         }
       }
-      await deps.github.getCheckConclusion(pr.headSha);
     }
     const ref = refBySha.get(merge.mergeSha)!;
     const labelCache = previous?.labels_by_horizon ?? {};
@@ -249,7 +266,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       if (old && matured && !old.outcome.reason_codes.includes('missing_horizon')) labelsByHorizon.set(horizon, old);
     }
     if (horizons.some((horizon) => !labelsByHorizon.has(horizon))) {
-      const fresh = label(labellerTarget, deps.labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
+      const fresh = label(labellerTarget, labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
       for (const item of fresh) {
         const old = labelCache[String(item.horizon_days)];
         const matured = merge.mergedAtEpoch + item.horizon_days * 86_400 <= Math.floor(now.getTime() / 1000);
@@ -259,7 +276,9 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     const labels = horizons.map((horizon) => labelsByHorizon.get(horizon)).filter((item): item is ReturnType<typeof projectSurvivalLabel> => !!item);
     const reportRow: ArbiterReportV1['prs'][number] = { pr_number: prNumber, merged_at: mergedAt, attribution, features, labels, cost: null, prediction: null };
     reportRows.set(merge.mergeSha, reportRow);
-    stateBySha.set(merge.mergeSha, { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) });
+    const stateRow = { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) };
+    stateBySha.set(merge.mergeSha, stateRow);
+    if (progress && !inProgress.has(merge.mergeSha)) { progress.append(stateRow); inProgress.add(merge.mergeSha); }
     } catch (error) {
       if (error instanceof ScanUpstreamError) throw error;
       failedPrs++;
@@ -281,7 +300,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       if (old && matured && !old.outcome.reason_codes.includes('missing_horizon')) labelsByHorizon.set(horizon, old);
     }
     if (horizons.some((horizon) => !labelsByHorizon.has(horizon))) {
-      const fresh = label(labellerTarget, deps.labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
+      const fresh = label(labellerTarget, labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
       for (const item of fresh) {
         const old = previous.labels_by_horizon[String(item.horizon_days)];
         const matured = previous.merged_at_epoch + item.horizon_days * 86_400 <= Math.floor(now.getTime() / 1000);
@@ -299,7 +318,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   if (rows.length || options.onMergeEvidence) {
     try {
       const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
-      evidence = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...(deps.evidenceCapture ?? {}) }) : unavailableMergeEvidence(prs);
+      evidence = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...(deps.evidenceCapture ?? batchedEvidenceCapture(repoName, prs.map((pr) => pr.pr_number), deps.github.graphql)) }) : unavailableMergeEvidence(prs);
       options.onMergeEvidence?.(evidence);
     } catch {
       throw new Error('Unable to reconstruct historical evidence');
@@ -345,7 +364,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
-    const save = () => writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]);
+    const save = () => { writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]); progress?.clear(); };
     if (options.onStateSave) options.onStateSave(save);
     else save();
   }

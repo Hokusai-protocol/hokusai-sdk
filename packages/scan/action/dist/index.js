@@ -1,5 +1,5 @@
 // src/action-entry.ts
-import { appendFileSync } from "node:fs";
+import { appendFileSync as appendFileSync2 } from "node:fs";
 
 // src/action-io.ts
 import { isAbsolute, join } from "node:path";
@@ -66,7 +66,7 @@ function buildActionArgv(env) {
 }
 
 // src/cli-core.ts
-import { existsSync as existsSync13, mkdirSync as mkdirSync9, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync6, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
+import { existsSync as existsSync13, mkdirSync as mkdirSync9, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
 import { dirname as dirname5, join as join18, resolve as resolve8 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
 import { parseArgs as parseArgs6 } from "node:util";
@@ -10781,7 +10781,7 @@ function extractCandidateFeatures(options) {
   const prNumber = String(options.prNumber);
   const prEvidence = options.offline ? null : safe(() => fetchPullRequestEvidence(prNumber, repoDir), null);
   const baseRef = resolveBaseRef(checkoutDir, prEvidence?.baseRefName, options.baseRef);
-  const diffStats = safe(() => collectDiffStats(checkoutDir, baseRef), null);
+  const diffStats = safe(() => collectDiffStats(checkoutDir, baseRef, options.headRef ?? "HEAD"), null);
   const staticFeatures = options.staticFeatures ?? collectStaticFeatures({
     checkoutDir,
     prNumber,
@@ -10834,12 +10834,12 @@ function validateCandidateFeatures(value) {
   if (result2.ok) return [];
   return result2.errors.map((error) => ({ field: error.path, message: error.message }));
 }
-function collectDiffStats(checkoutDir, baseRef) {
+function collectDiffStats(checkoutDir, baseRef, headRef) {
   if (!baseRef || !isExistingDir(checkoutDir)) return null;
-  const mergeBase = runGit2(checkoutDir, ["merge-base", baseRef, "HEAD"]);
+  const mergeBase = runGit2(checkoutDir, ["merge-base", baseRef, headRef]);
   if (!mergeBase) return null;
-  const numstat = runGit2(checkoutDir, ["diff", "--numstat", "--find-renames", `${mergeBase}...HEAD`]);
-  const names = runGit2(checkoutDir, ["diff", "--name-only", "--find-renames", `${mergeBase}...HEAD`]);
+  const numstat = runGit2(checkoutDir, ["diff", "--numstat", "--find-renames", `${mergeBase}...${headRef}`]);
+  const names = runGit2(checkoutDir, ["diff", "--name-only", "--find-renames", `${mergeBase}...${headRef}`]);
   if (numstat === null || names === null) return null;
   const changedFiles2 = names.split("\n").map((line) => line.trim()).filter(Boolean).sort();
   let linesAdded = 0;
@@ -11806,6 +11806,8 @@ function withRateLimitWait(run, wait, env) {
     }
   };
 }
+var CROSS_REFERENCE_LIMIT = 100;
+var CROSS_REFERENCE_MAX_PAGES = 50;
 function createDefaultDeps(target2, options = {}) {
   const env = target2.token ? { ...process.env, GH_TOKEN: target2.token } : process.env;
   const strict = options.strictUpstream === true;
@@ -11814,7 +11816,7 @@ function createDefaultDeps(target2, options = {}) {
     maxBuffer: GIT_OUTPUT_MAX_BUFFER
   });
   const runGh = withRateLimitWait(
-    (args) => execArgvCommand("gh", [...args], { env, cwd: target2.repoDir }),
+    options.runGh ?? ((args) => execArgvCommand("gh", [...args], { env, cwd: target2.repoDir })),
     options.rateLimitWait,
     env
   );
@@ -11847,27 +11849,34 @@ function createDefaultDeps(target2, options = {}) {
       }
     },
     listCrossReferences(prNumber) {
-      const result2 = runGh([
-        "api",
-        `repos/${target2.owner}/${target2.repo}/issues/${prNumber}/timeline?per_page=100`,
-        "-H",
-        "Accept: application/vnd.github+json"
-      ]);
-      if (result2.exitCode !== 0) {
-        return [];
-      }
-      try {
-        const events17 = JSON.parse(result2.stdout);
-        return events17.filter((event17) => event17.event === "cross-referenced" && event17.created_at).map((event17) => ({
+      const refs = [];
+      for (let page = 1; page <= CROSS_REFERENCE_MAX_PAGES && refs.length < CROSS_REFERENCE_LIMIT; page++) {
+        const result2 = runGh([
+          "api",
+          `repos/${target2.owner}/${target2.repo}/issues/${prNumber}/timeline?per_page=100${page > 1 ? `&page=${page}` : ""}`,
+          "-H",
+          "Accept: application/vnd.github+json"
+        ]);
+        if (result2.exitCode !== 0) {
+          return [];
+        }
+        let events17;
+        try {
+          events17 = JSON.parse(result2.stdout);
+          if (!Array.isArray(events17)) return [];
+        } catch {
+          return [];
+        }
+        refs.push(...events17.filter((event17) => event17.event === "cross-referenced" && event17.created_at).map((event17) => ({
           createdAtEpoch: Math.floor(Date.parse(event17.created_at) / 1e3),
           url: event17.source?.issue?.html_url ?? "",
           // The timeline does not carry a referencing PR's base branch; sourceBaseRef stays unknown.
           sourceAuthorLogin: event17.source?.issue?.user?.login ?? null,
           sourceAuthorType: event17.source?.issue?.user?.type ?? null
-        })).filter((ref3) => Number.isFinite(ref3.createdAtEpoch));
-      } catch {
-        return [];
+        })).filter((ref3) => Number.isFinite(ref3.createdAtEpoch)));
+        if (events17.length < 100) break;
       }
+      return refs.slice(0, CROSS_REFERENCE_LIMIT);
     }
   };
   return { runGit: runGit3, github, now: options.now ?? (() => /* @__PURE__ */ new Date()) };
@@ -13524,19 +13533,51 @@ function drainContexts(pr2, repo, graphql) {
     info = next.pageInfo;
   }
 }
+function finishStrictEvidence(pr2, timeline, number, repo, graphql) {
+  if (!pr2 || !timeline) return null;
+  drainCompleteConnections(pr2, repo, graphql, FOLLOW_UPS);
+  drainCompleteConnections(timeline, repo, graphql, TIMELINE_FOLLOW_UP);
+  if (pr2.number !== number || timeline.number !== number || typeof pr2["title"] !== "string" || pr2["body"] !== null && typeof pr2["body"] !== "string") return null;
+  if (present(timeline["timelineItems"]).some((event17) => event17.__typename === "RenamedTitleEvent" && (typeof event17.previousTitle !== "string" || typeof event17.currentTitle !== "string"))) return null;
+  return { ...normalizeEvidence(pr2), ...normalizeTimeline(timeline), history_complete: { title: true, body: true } };
+}
 function capturePrEvidence(repo, number, graphql) {
   try {
     const pr2 = runQuery(graphql, repo, `pr: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`)["pr"];
     const timeline = runQuery(graphql, repo, `pr: pullRequest(number:${number}){ ${TIMELINE_FIELDS} }`)["pr"];
-    if (!pr2 || !timeline) return null;
-    drainCompleteConnections(pr2, repo, graphql, FOLLOW_UPS);
-    drainCompleteConnections(timeline, repo, graphql, TIMELINE_FOLLOW_UP);
-    if (pr2.number !== number || timeline.number !== number || typeof pr2["title"] !== "string" || pr2["body"] !== null && typeof pr2["body"] !== "string") return null;
-    if (present(timeline["timelineItems"]).some((event17) => event17.__typename === "RenamedTitleEvent" && (typeof event17.previousTitle !== "string" || typeof event17.currentTitle !== "string"))) return null;
-    return { ...normalizeEvidence(pr2), ...normalizeTimeline(timeline), history_complete: { title: true, body: true } };
+    return finishStrictEvidence(pr2, timeline, number, repo, graphql);
   } catch {
     return null;
   }
+}
+function capturePrEvidenceBatch(repo, numbers, graphql) {
+  const out = /* @__PURE__ */ new Map();
+  if (numbers.length === 0) return out;
+  if (numbers.length === 1) return out.set(numbers[0], capturePrEvidence(repo, numbers[0], graphql));
+  const split = () => {
+    const middle = numbers.length >>> 1;
+    return new Map([...capturePrEvidenceBatch(repo, numbers.slice(0, middle), graphql), ...capturePrEvidenceBatch(repo, numbers.slice(middle), graphql)]);
+  };
+  let prs;
+  let timelines;
+  try {
+    prs = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`).join("\n"));
+    timelines = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${TIMELINE_FIELDS} }`).join("\n"));
+    const nodes = numbers.reduce((sum, number) => sum + (timelines[`pr${number}`]?.["timelineItems"]?.nodes ?? []).length, 0);
+    if (nodes >= TIMELINE_SPLIT_NODES) return split();
+  } catch {
+    return split();
+  }
+  for (const number of numbers) {
+    let value;
+    try {
+      value = finishStrictEvidence(prs[`pr${number}`], timelines[`pr${number}`], number, repo, graphql);
+    } catch {
+      value = null;
+    }
+    out.set(number, value ?? capturePrEvidence(repo, number, graphql));
+  }
+  return out;
 }
 function captureCommitCi(repo, number, sha2, graphql) {
   if (!/^[0-9a-f]{40}$/i.test(sha2)) throw new TypeError("Invalid commit SHA");
@@ -13558,6 +13599,34 @@ function captureCommitCi(repo, number, sha2, graphql) {
     if (cursor !== null) seen.add(cursor);
   } while (cursor !== null);
   return { pr_number: number, contexts };
+}
+function captureCommitCiBatch(repo, items, graphql) {
+  const out = /* @__PURE__ */ new Map();
+  const valid = items.filter((item) => /^[0-9a-f]{40}$/i.test(item.sha));
+  if (valid.length === 0) return out;
+  let result2;
+  try {
+    result2 = runQuery(graphql, repo, valid.map((item, index) => `c${index}: object(oid:${JSON.stringify(item.sha)}){ ... on Commit { statusCheckRollup { contexts(first:100){ ${CONTEXTS} } } } }`).join("\n"));
+  } catch {
+    if (valid.length === 1) return out;
+    const middle = valid.length >>> 1;
+    return new Map([...captureCommitCiBatch(repo, valid.slice(0, middle), graphql), ...captureCommitCiBatch(repo, valid.slice(middle), graphql)]);
+  }
+  valid.forEach((item, index) => {
+    const commit = result2[`c${index}`];
+    if (commit === void 0) return;
+    const connection = commit?.statusCheckRollup?.contexts;
+    if (!connection) {
+      out.set(`${item.number}:${item.sha}`, null);
+      return;
+    }
+    if (!connection.pageInfo || connection.pageInfo.hasNextPage !== false) return;
+    out.set(`${item.number}:${item.sha}`, {
+      pr_number: item.number,
+      contexts: (connection.nodes ?? []).filter((node) => node !== null).map((context) => ({ at: context.completedAt ?? context.createdAt ?? null, failed: CI_FAILED_STATES.includes(context.conclusion ?? context.state ?? "") }))
+    });
+  });
+  return out;
 }
 function fetchBatch(kind, repo, numbers, graphql, log) {
   if (kind === "timeline") return fetchTimeline(repo, numbers, graphql, log);
@@ -18287,6 +18356,12 @@ function runScoredReport(opts, deps) {
 // src/scored-report/cli.ts
 var SCORED_REPORT_COMMANDS = ["report-scored"];
 var STEP_TIMEOUT_MS = 6 * 60 * 60 * 1e3;
+var REPORT_SCAN_MS_PER_PR = 3e4;
+function stepTimeoutMs(args) {
+  if (args[0] !== "report") return STEP_TIMEOUT_MS;
+  const maxPrs = Number(args[args.indexOf("--max-prs") + 1]);
+  return args.includes("--max-prs") && Number.isInteger(maxPrs) && maxPrs > 0 ? Math.max(STEP_TIMEOUT_MS, maxPrs * REPORT_SCAN_MS_PER_PR) : STEP_TIMEOUT_MS;
+}
 var OPTIONS2 = {
   out: { type: "string" },
   model: { type: "string" },
@@ -18334,12 +18409,12 @@ function defaultScoredReportDeps(input) {
   }
   const venv = join13(input.pipelineDir, "venv", "bin", "python");
   const python = input.python ?? (existsSync10(venv) ? venv : "python3");
-  const spawn = (command, args, cwd) => {
+  const spawn = (command, args, cwd, timeout = STEP_TIMEOUT_MS) => {
     const r = spawnSync2(command, [...args], {
       env,
       encoding: "utf8",
       maxBuffer: 256 * 1024 * 1024,
-      timeout: STEP_TIMEOUT_MS,
+      timeout,
       ...cwd ? { cwd } : {}
     });
     if (r.error)
@@ -18368,7 +18443,7 @@ function defaultScoredReportDeps(input) {
         ])
       );
     },
-    runCli: (args) => spawn(process.execPath, [cliPath, ...args]),
+    runCli: (args) => spawn(process.execPath, [cliPath, ...args], void 0, stepTimeoutMs(args)),
     runScorer: (args) => spawn(
       python,
       [
@@ -19531,9 +19606,153 @@ function writeScanState(dir, versions, lastSeenMergeSha, rows) {
   atomicWrite(path2.join(dir, "state.json"), `${JSON.stringify(header, null, 2)}
 `);
 }
+function openScanProgress(dir, versions, baseMergeSha) {
+  const headerPath = path2.join(dir, "progress.json");
+  const rowsPath = path2.join(dir, "progress.jsonl");
+  const header = { progress_version: 1, scanner_version: versions.scannerVersion, labeller_version: versions.labellerVersion, normalization_version: versions.normalizationVersion, config_hash: scanConfigHash(versions.config), integration_branch: versions.integrationBranch, base_merge_sha: baseMergeSha };
+  const rows = [];
+  let usable = false;
+  try {
+    if (fs2.existsSync(headerPath) && stableJson(JSON.parse(fs2.readFileSync(headerPath, "utf8"))) === stableJson(header)) {
+      const lines = fs2.existsSync(rowsPath) ? fs2.readFileSync(rowsPath, "utf8").split("\n") : [];
+      const complete = lines.slice(0, -1).filter(Boolean);
+      for (const line of complete) {
+        const row = JSON.parse(line);
+        if (!validRow(row)) throw new Error("invalid progress row");
+        rows.push(row);
+      }
+      if (lines.at(-1)) fs2.writeFileSync(rowsPath, complete.map((line) => `${line}
+`).join(""), { mode: 384 });
+      usable = true;
+    }
+  } catch {
+    rows.length = 0;
+  }
+  if (!usable) {
+    fs2.rmSync(rowsPath, { force: true });
+    atomicWrite(headerPath, `${JSON.stringify(header, null, 2)}
+`);
+  }
+  return {
+    rows,
+    append(row) {
+      if (!validRow(row)) throw new TypeError("Invalid derived scan cache row");
+      fs2.appendFileSync(rowsPath, `${JSON.stringify(row)}
+`, { mode: 384 });
+    },
+    clear() {
+      fs2.rmSync(headerPath, { force: true });
+      fs2.rmSync(rowsPath, { force: true });
+    }
+  };
+}
+
+// src/orchestrate/batched-github.ts
+var PULL_BATCH_SIZE = 25;
+function chunked(numbers, size, load) {
+  const unique2 = [...new Set(numbers)].sort((a, b) => a - b);
+  const chunkOf = /* @__PURE__ */ new Map();
+  for (let i = 0; i < unique2.length; i += size) {
+    const chunk = unique2.slice(i, i + size);
+    for (const number of chunk) chunkOf.set(number, chunk);
+  }
+  const loaded = /* @__PURE__ */ new Set();
+  const values = /* @__PURE__ */ new Map();
+  return (number) => {
+    const chunk = chunkOf.get(number);
+    if (chunk && !loaded.has(chunk)) {
+      loaded.add(chunk);
+      try {
+        for (const [key, value] of load(chunk)) values.set(key, value);
+      } catch {
+      }
+    }
+    return values.get(number);
+  };
+}
+var PULL_FIELDS = "number title body author{ login __typename } headRefName headRefOid mergedAt labels(first:100){ pageInfo{ hasNextPage } nodes{ name } } commits(first:100){ pageInfo{ hasNextPage } nodes{ commit{ message } } }";
+function toScanPull(raw, number) {
+  if (!raw || raw.number !== number || typeof raw.title !== "string" || raw.body !== null && typeof raw.body !== "string") return null;
+  if (typeof raw.headRefName !== "string" || !raw.headRefName || typeof raw.headRefOid !== "string" || !raw.headRefOid || typeof raw.mergedAt !== "string") return null;
+  if (!raw.author || typeof raw.author.login !== "string" || typeof raw.author.__typename !== "string") return null;
+  if (!raw.labels || raw.labels.pageInfo?.hasNextPage !== false || !Array.isArray(raw.labels.nodes)) return null;
+  const isBot = raw.author.__typename === "Bot";
+  const pull = {
+    number,
+    title: raw.title,
+    body: raw.body || null,
+    authorLogin: isBot && !/\[bot\]$/i.test(raw.author.login) ? `${raw.author.login}[bot]` : raw.author.login,
+    authorType: raw.author.__typename,
+    headRef: raw.headRefName,
+    headSha: raw.headRefOid,
+    labels: raw.labels.nodes.flatMap((label2) => typeof label2?.name === "string" ? [label2.name] : []),
+    mergedAt: raw.mergedAt
+  };
+  const complete = raw.commits?.pageInfo?.hasNextPage === false && Array.isArray(raw.commits.nodes) && raw.commits.nodes.every((node) => typeof node?.commit?.message === "string");
+  const commits = complete ? raw.commits.nodes.flatMap((node) => node.commit.message ? [node.commit.message] : []) : null;
+  return { pull, commits };
+}
+function batchedScanGitHubClient(live, repo, numbers) {
+  const graphql = live.graphql;
+  if (!graphql || live.offline) return live;
+  const [owner, name] = repo.split("/");
+  const lookup = chunked(numbers, PULL_BATCH_SIZE, (chunk) => {
+    const fields = chunk.map((number) => `pr${number}: pullRequest(number:${number}){ ${PULL_FIELDS} }`).join("\n");
+    const data = graphql(`query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ ${fields} } }`, { owner, name });
+    const out = /* @__PURE__ */ new Map();
+    for (const number of chunk) {
+      const found = toScanPull(data?.repository?.[`pr${number}`], number);
+      if (found) out.set(number, found);
+    }
+    return out;
+  });
+  return {
+    ...live,
+    async getPullRequest(number) {
+      return lookup(number)?.pull ?? live.getPullRequest(number);
+    },
+    async listPullCommits(number) {
+      return lookup(number)?.commits ?? live.listPullCommits(number);
+    }
+  };
+}
+function batchedLabellerGitHubClient(live, repo, numbers, graphql) {
+  const lookup = chunked(numbers, CROSS_REFERENCE_BATCH, (chunk) => {
+    const found = prefetchCrossReferences(repo, chunk, graphql);
+    return new Map([...found].map(([number, refs]) => [number, refs.map((ref3) => ({ createdAtEpoch: ref3.createdAtEpoch, url: ref3.url, sourceAuthorLogin: ref3.sourceAuthorLogin ?? null, sourceAuthorType: ref3.sourceAuthorType ?? null }))]));
+  });
+  return { ...live, listCrossReferences: (prNumber) => lookup(prNumber) ?? live.listCrossReferences(prNumber) };
+}
+function batchedEvidenceCapture(repo, numbers, graphql) {
+  const unique2 = [...new Set(numbers)].sort((a, b) => a - b);
+  const evidence3 = chunked(unique2, EVIDENCE_BATCH_SIZE, (chunk) => capturePrEvidenceBatch(repo, chunk, graphql));
+  const capture = (number) => {
+    const found = evidence3(number);
+    return found === void 0 ? capturePrEvidence(repo, number, graphql) : found;
+  };
+  const ci2 = /* @__PURE__ */ new Map();
+  const asked = /* @__PURE__ */ new Set();
+  return {
+    capture,
+    captureCi(number, sha2) {
+      const key = `${number}:${sha2}`;
+      if (!ci2.has(key) && !asked.has(number)) {
+        const start = unique2.indexOf(number);
+        const chunk = start < 0 ? [] : unique2.slice(start, start + EVIDENCE_BATCH_SIZE).filter((n) => n !== number && !asked.has(n));
+        const items = [{ number, sha: sha2 }, ...chunk.flatMap((n) => {
+          const head2 = capture(n)?.commits.at(-1)?.oid;
+          return head2 ? [{ number: n, sha: head2 }] : [];
+        })];
+        for (const item of items) asked.add(item.number);
+        for (const [k, value] of captureCommitCiBatch(repo, items, graphql)) ci2.set(k, value);
+      }
+      return ci2.has(key) ? ci2.get(key) : captureCommitCi(repo, number, sha2, graphql);
+    }
+  };
+}
 
 // src/orchestrate/merge-evidence.ts
-import { mkdtempSync as mkdtempSync2, rmSync as rmSync4 } from "node:fs";
+import { mkdtempSync as mkdtempSync2, rmSync as rmSync5 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
 import { join as join16 } from "node:path";
 import { spawnSync as spawnSync4 } from "node:child_process";
@@ -19669,7 +19888,7 @@ ${body}` : void 0;
     rows.sort((a, b) => a.pr_number - b.pr_number);
     return { rows, missing };
   } finally {
-    rmSync4(temp, { recursive: true, force: true });
+    rmSync5(temp, { recursive: true, force: true });
   }
 }
 
@@ -20516,6 +20735,13 @@ async function runReportScan(target2, deps, options) {
     reportRows.set(row.merge_sha, { pr_number: row.pr_number, merged_at: row.merged_at, attribution: row.attribution, features: row.features, labels: Object.values(row.labels_by_horizon), cost: null, prediction: null });
   }
   const cachedBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
+  const progress = options.stateDir ? openScanProgress(options.stateDir, stateVersions, cached?.header?.last_seen_merge_sha ?? null) : null;
+  const inProgress = /* @__PURE__ */ new Set();
+  for (const row of progress?.rows ?? []) {
+    inProgress.add(row.merge_sha);
+    if (!cachedBySha.has(row.merge_sha)) cachedBySha.set(row.merge_sha, row);
+  }
+  if (inProgress.size) deps.onDiagnostic?.(`info: resuming an interrupted scan; ${inProgress.size} PRs already done`);
   const stateBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
   const horizons = options.horizons ?? [14, 30, 60];
   const label2 = deps.label ?? labelMergedPr;
@@ -20530,6 +20756,10 @@ async function runReportScan(target2, deps, options) {
     subject: `#${merge.prNumber}`
   }]);
   const refBySha = new Map(refs.map((ref3) => [ref3.mergeSha, ref3]));
+  const repoName = `${target2.owner}/${target2.repo}`;
+  const batchGraphql = deps.github.offline ? void 0 : deps.github.graphql;
+  const github = batchedScanGitHubClient(deps.github, repoName, merges.flatMap((merge) => merge.prNumber === null || cachedBySha.has(merge.mergeSha) ? [] : [merge.prNumber]));
+  const labeller = batchGraphql ? { ...deps.labeller, github: batchedLabellerGitHubClient(deps.labeller.github, repoName, refs.map((ref3) => ref3.prNumber), batchGraphql) } : deps.labeller;
   let failedPrs = 0;
   const attemptedPrs = merges.filter((merge) => merge.prNumber !== null).length;
   for (const merge of merges) {
@@ -20549,19 +20779,31 @@ async function runReportScan(target2, deps, options) {
         attribution = previous.attribution;
         features = previous.features;
       } else {
-        const apiPr = await deps.github.getPullRequest(merge.prNumber);
+        const apiPr = await github.getPullRequest(merge.prNumber);
         if (!apiPr && !deps.github.offline) {
           deps.onDiagnostic?.(`warn: GitHub could not find PR #${merge.prNumber}; skipped`);
           continue;
         }
         const pr2 = apiPr ?? { number: merge.prNumber, title: "", body: null, authorLogin: null, authorType: null, headRef: "", headSha: merge.headSha, labels: [], mergedAt: new Date(merge.mergedAtEpoch * 1e3).toISOString() };
-        const commits = deps.github.offline ? deps.runGit(["log", "--format=%B", `${merge.parentSha}..${merge.mergeSha}`]).stdout.split("\n\n").filter(Boolean) : await deps.github.listPullCommits(pr2.number);
+        const commits = deps.github.offline ? deps.runGit(["log", "--format=%B", `${merge.parentSha}..${merge.mergeSha}`]).stdout.split("\n\n").filter(Boolean) : await github.listPullCommits(pr2.number);
         attribution = toReportAttribution(attributePullRequest({ ...pr2, commitMessages: commits }, config));
         mergedAt = pr2.mergedAt;
         if (deps.extract) {
           features = deps.extract({ ...merge, prNumber: merge.prNumber }, { taskText: `${pr2.title}
 
 ${pr2.body ?? ""}` });
+        } else if (options.staticAnalysis === "off") {
+          features = extractCandidateFeatures({
+            checkoutDir: target2.repoDir,
+            prNumber: pr2.number,
+            baseRef: merge.parentSha,
+            headRef: merge.mergeSha,
+            offline: true,
+            staticFeatures: NULL_STATIC_FEATURES,
+            contract: { taskText: `${pr2.title}
+
+${pr2.body ?? ""}` }
+          });
         } else {
           const checkoutParent = fs3.mkdtempSync(path3.join(os.tmpdir(), "hokusai-scan-report-"));
           const checkoutDir = path3.join(checkoutParent, "checkout");
@@ -20576,7 +20818,6 @@ ${pr2.body ?? ""}` });
               prNumber: pr2.number,
               baseRef: merge.parentSha,
               offline: true,
-              staticFeatures: options.staticAnalysis === "off" ? NULL_STATIC_FEATURES : void 0,
               contract: { taskText: `${pr2.title}
 
 ${pr2.body ?? ""}` }
@@ -20586,7 +20827,6 @@ ${pr2.body ?? ""}` }
             fs3.rmSync(checkoutParent, { recursive: true, force: true });
           }
         }
-        await deps.github.getCheckConclusion(pr2.headSha);
       }
       const ref3 = refBySha.get(merge.mergeSha);
       const labelCache = previous?.labels_by_horizon ?? {};
@@ -20597,7 +20837,7 @@ ${pr2.body ?? ""}` }
         if (old && matured && !old.outcome.reason_codes.includes("missing_horizon")) labelsByHorizon.set(horizon3, old);
       }
       if (horizons.some((horizon3) => !labelsByHorizon.has(horizon3))) {
-        const fresh = label2(labellerTarget, deps.labeller, ref3, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
+        const fresh = label2(labellerTarget, labeller, ref3, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
         for (const item of fresh) {
           const old = labelCache[String(item.horizon_days)];
           const matured = merge.mergedAtEpoch + item.horizon_days * 86400 <= Math.floor(now.getTime() / 1e3);
@@ -20607,7 +20847,12 @@ ${pr2.body ?? ""}` }
       const labels = horizons.map((horizon3) => labelsByHorizon.get(horizon3)).filter((item) => !!item);
       const reportRow = { pr_number: prNumber, merged_at: mergedAt, attribution, features, labels, cost: null, prediction: null };
       reportRows.set(merge.mergeSha, reportRow);
-      stateBySha.set(merge.mergeSha, { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) });
+      const stateRow = { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) };
+      stateBySha.set(merge.mergeSha, stateRow);
+      if (progress && !inProgress.has(merge.mergeSha)) {
+        progress.append(stateRow);
+        inProgress.add(merge.mergeSha);
+      }
     } catch (error) {
       if (error instanceof ScanUpstreamError) throw error;
       failedPrs++;
@@ -20626,7 +20871,7 @@ ${pr2.body ?? ""}` }
       if (old && matured && !old.outcome.reason_codes.includes("missing_horizon")) labelsByHorizon.set(horizon3, old);
     }
     if (horizons.some((horizon3) => !labelsByHorizon.has(horizon3))) {
-      const fresh = label2(labellerTarget, deps.labeller, ref3, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
+      const fresh = label2(labellerTarget, labeller, ref3, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
       for (const item of fresh) {
         const old = previous.labels_by_horizon[String(item.horizon_days)];
         const matured = previous.merged_at_epoch + item.horizon_days * 86400 <= Math.floor(now.getTime() / 1e3);
@@ -20644,7 +20889,7 @@ ${pr2.body ?? ""}` }
   if (rows.length || options.onMergeEvidence) {
     try {
       const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
-      evidence3 = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...deps.evidenceCapture ?? {} }) : unavailableMergeEvidence(prs);
+      evidence3 = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...deps.evidenceCapture ?? batchedEvidenceCapture(repoName, prs.map((pr2) => pr2.pr_number), deps.github.graphql) }) : unavailableMergeEvidence(prs);
       options.onMergeEvidence?.(evidence3);
     } catch {
       throw new Error("Unable to reconstruct historical evidence");
@@ -20699,7 +20944,10 @@ ${pr2.body ?? ""}` }
   }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
-    const save = () => writeScanState(options.stateDir, stateVersions, lastSeen, [...stateBySha.values()]);
+    const save = () => {
+      writeScanState(options.stateDir, stateVersions, lastSeen, [...stateBySha.values()]);
+      progress?.clear();
+    };
     if (options.onStateSave) options.onStateSave(save);
     else save();
   }
@@ -21233,7 +21481,7 @@ async function runReportCli(argv, io) {
     diag.error(`unexpected: ${error.message}`);
     return { exitCode: EXIT_INTERNAL, rowCount: 0, outputPath: null, summaryLines: [] };
   } finally {
-    if (temporaryRepo) rmSync6(temporaryRepo, { recursive: true, force: true });
+    if (temporaryRepo) rmSync7(temporaryRepo, { recursive: true, force: true });
   }
 }
 function parsePositiveInteger(value, fallback, name, maximum) {
@@ -21391,7 +21639,7 @@ function runCombinedScan(context, params) {
 // src/action-entry.ts
 function writeGithubKeyValue(file, key, value) {
   if (!file) return;
-  appendFileSync(file, `${key}=${value}
+  appendFileSync2(file, `${key}=${value}
 `);
 }
 async function main() {
@@ -21429,7 +21677,7 @@ async function main() {
         ...result2.summaryLines.map((line) => `- ${line}`),
         ""
       ].join("\n");
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}
+      appendFileSync2(process.env.GITHUB_STEP_SUMMARY, `${summary}
 `);
     }
   }

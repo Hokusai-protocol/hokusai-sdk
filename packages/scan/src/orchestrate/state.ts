@@ -102,3 +102,56 @@ export function writeScanState(dir: string, versions: ScanStateVersions, lastSee
   atomicWrite(path.join(dir, 'prs.jsonl'), rows.map((row) => JSON.stringify(row)).join('\n') + (rows.length ? '\n' : ''));
   atomicWrite(path.join(dir, 'state.json'), `${JSON.stringify(header, null, 2)}\n`);
 }
+
+/**
+ * Progress of a scan that has not finished: the rows it has completed so far.
+ *
+ * It lives in its own files (`progress.json`, `progress.jsonl`), so
+ * `readScanState` never sees it and an interrupted scan is never read as a
+ * finished one. A later scan with the same versions, config and starting
+ * cursor picks the rows up and does not repeat those PRs. A finished scan
+ * clears it when it saves its checkpoint.
+ */
+export interface ScanProgress {
+  /** Rows a previous, interrupted scan completed. Empty on a fresh start. */
+  readonly rows: readonly ScanStateRow[];
+  /** Record one completed PR. Written through at once, so a kill loses at most the PR in hand. */
+  append(row: ScanStateRow): void;
+  /** Remove the progress files once the finished checkpoint is saved. */
+  clear(): void;
+}
+interface ScanProgressHeader extends Omit<ScanStateHeader, 'state_version' | 'last_seen_merge_sha'> { progress_version: 1; base_merge_sha: string | null }
+
+export function openScanProgress(dir: string, versions: ScanStateVersions, baseMergeSha: string | null): ScanProgress {
+  const headerPath = path.join(dir, 'progress.json');
+  const rowsPath = path.join(dir, 'progress.jsonl');
+  const header: ScanProgressHeader = { progress_version: 1, scanner_version: versions.scannerVersion, labeller_version: versions.labellerVersion, normalization_version: versions.normalizationVersion, config_hash: scanConfigHash(versions.config), integration_branch: versions.integrationBranch, base_merge_sha: baseMergeSha };
+  const rows: ScanStateRow[] = [];
+  let usable = false;
+  try {
+    if (fs.existsSync(headerPath) && stableJson(JSON.parse(fs.readFileSync(headerPath, 'utf8'))) === stableJson(header)) {
+      const lines = fs.existsSync(rowsPath) ? fs.readFileSync(rowsPath, 'utf8').split('\n') : [];
+      // A kill can cut the last line short. Only a complete line (one followed by a newline) counts.
+      const complete = lines.slice(0, -1).filter(Boolean);
+      for (const line of complete) { const row: unknown = JSON.parse(line); if (!validRow(row)) throw new Error('invalid progress row'); rows.push(row); }
+      // Drop the cut-off tail so the next append starts on a fresh line.
+      if (lines.at(-1)) fs.writeFileSync(rowsPath, complete.map((line) => `${line}\n`).join(''), { mode: 0o600 });
+      usable = true;
+    }
+  } catch { rows.length = 0; }
+  if (!usable) {
+    fs.rmSync(rowsPath, { force: true });
+    atomicWrite(headerPath, `${JSON.stringify(header, null, 2)}\n`);
+  }
+  return {
+    rows,
+    append(row) {
+      if (!validRow(row)) throw new TypeError('Invalid derived scan cache row');
+      fs.appendFileSync(rowsPath, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+    },
+    clear() {
+      fs.rmSync(headerPath, { force: true });
+      fs.rmSync(rowsPath, { force: true });
+    },
+  };
+}

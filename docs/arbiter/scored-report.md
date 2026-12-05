@@ -74,8 +74,20 @@ already in the cache are counted before any are bought.
 `<out>/scored-report-state.json` records each step's status, exit code and
 wall time, the plan, what scoring cost, and totals. A finished step whose
 output exists is skipped. A different repository, clock or window in the same
-`--out` is refused. The report scan checkpoints under `<out>/scan-state/`, so a
-scan that GitHub interrupts resumes too.
+`--out` is refused.
+
+**An interrupted report scan resumes.** The scan records each PR it finishes
+in `<out>/scan-state/progress.jsonl` as it goes. Run the same command again
+and it skips those PRs. The progress file is separate from the scan's finished
+checkpoint and is removed when the scan finishes, so an interrupted scan is
+never read as a finished one. It holds only what the checkpoint holds: merge
+keys and derived report fields, no PR text. Two things are not saved and are
+done again on a resume: the clone, and the merge-time evidence, which is raw
+PR history and is kept in memory only.
+
+Every step has a 6-hour limit. The report scan's limit grows with its window:
+30 seconds per PR when that is more than 6 hours (16 hours 40 minutes for
+2,000 PRs).
 
 **Outcome labels are not a step.** The report scan derives them itself with
 the corrective-rework detection it already runs for any pinned head
@@ -165,6 +177,11 @@ file and the report hold numbers and hashes. Nothing is uploaded.
   several PRs land in one commit, the report keeps one of them. In the first
   real report 50 of 2,000 scored PRs were left out this way, 27 of them
   flagged, and 48 merged after the reader's cutoff.
+- **The report step is the slow one.** It reads GitHub in batches (HOK-3594).
+  On the first real repository that took it from 3 hours 43 minutes to about
+  40 minutes for 1,683 PRs. About half of what remains is the survival label,
+  which reads each PR's later history from the local clone; the rest is
+  GitHub queries and the clone itself.
 - **A wider window needs a new directory.** The scan's checkpoint only extends
   forward in time. The command refuses a changed window in the same `--out`
   for this reason.
