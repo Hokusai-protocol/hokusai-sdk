@@ -115,6 +115,15 @@ before they start. Outcomes are still observed up to `--as-of`. The choice is st
 collected in whole UTC days around the window. CI is captured from the
 window's first day (`--ci-capture-from`), not from the corpus's fixed date.
 
+**The scorer reads the report's window, to the second.** Its `--from` and
+`--until` are the window's ends (`scoredReportWindow`), not the whole days
+collected around it, so it pays for no PR the report leaves out. The scan
+includes its window's last second and the scorer stops before `--until`, so
+`--until` is one second past the end. Before this, a clock at 23:00 UTC left
+up to 23 hours of PRs scored and paid for but outside the report: 6 to 72 PRs
+per repository in the first batch. A scores file written before this change
+still counts those PRs under `outside_report_window`.
+
 ## What the report scan checks
 
 `--retrospective-scores` pins a scores file by SHA-256, with the target and

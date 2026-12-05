@@ -15,6 +15,7 @@ import {
   chooseLookback,
   runScoredReport,
   scoredReportPaths,
+  scoredReportWindow,
   scoredReportScanArgs,
   type ScoredReportDeps,
   type ScoredReportOptions,
@@ -220,9 +221,11 @@ describe('report-scored', () => {
     const arg = (name: string, args = scorer) => args[args.indexOf(name) + 1];
     expect(arg('--visibility')).toBe('public');
     expect(scorer).not.toContain('--consent');
+    // The scorer reads the report's window to the second, not the whole days collected around it,
+    // so it pays for no PR the report leaves out. The scan includes its last second.
     expect([arg('--from'), arg('--until'), arg('--cap-usd')]).toEqual([
-      '2025-12-01T00:00:00Z',
-      '2026-12-02T00:00:00Z',
+      '2025-12-01T12:00:00Z',
+      '2026-12-01T12:00:01Z',
       '40',
     ]);
 
@@ -349,6 +352,11 @@ describe('report-scored', () => {
     expect(state.plan!.lookback_days).toBe(230);
     expect(state.plan!.min_age_days).toBe(30);
     expect(state.plan!.collect_until).toBe('2026-11-02T00:00:00Z');
+    const scorer = w.scorer[0]!;
+    expect([scorer[scorer.indexOf('--from') + 1], scorer[scorer.indexOf('--until') + 1]]).toEqual([
+      '2026-04-15T12:00:00Z',
+      '2026-11-01T12:00:01Z',
+    ]);
     const report = w.cli.at(-1)!;
     expect([
       report[report.indexOf('--lookback-days') + 1],
@@ -552,6 +560,13 @@ describe('report-scored: refusals', () => {
         runScoredReport(options(out, { repo: 'other/repo' }), w.deps),
       ),
     ).toBe('state_mismatch');
+  });
+});
+
+describe('scoredReportWindow', () => {
+  it('is the report scan\'s window to the second, with the end one second past its last merge', () => {
+    expect(scoredReportWindow('2026-12-01T23:00:00.000Z', { lookback_days: 281 })).toEqual({ from: '2026-02-23T23:00:00Z', until: '2026-12-01T23:00:01Z' });
+    expect(scoredReportWindow('2026-12-01T23:00:00.750Z', { lookback_days: 10, min_age_days: 3 })).toEqual({ from: '2026-11-21T23:00:00Z', until: '2026-11-28T23:00:01Z' });
   });
 });
 
