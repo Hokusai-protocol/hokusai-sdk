@@ -2,7 +2,7 @@
   "schema_version": "arbiter_shadow_state/v1",
   "repo": "Hokusai-protocol/hokusai-sdk",
   "last_seen_merge_sha": "98efe62c91a5f990cca7da61acb2b4650debe020",
-  "last_run_at": "2026-12-06T07:41:07.946Z",
+  "last_run_at": "2026-12-06T11:49:44.963Z",
   "last_run_status": "ok",
   "last_error_code": null,
   "scorer_id": "baseline-v0",
