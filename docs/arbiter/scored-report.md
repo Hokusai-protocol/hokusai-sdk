@@ -1,9 +1,8 @@
 # One command from a repository to a scored report (HOK-3552)
 
-**Status: built and tested with simulated scoring. One real report exists,
-built by the report step from an existing scores file (HOK-3549's readings of
-one public repository). The command has not yet run end to end with paid
-scoring.** The report it writes is the proposed
+**Status: built, and run end to end with paid scoring on six public
+repositories (2026-12-03); a seventh report was built from HOK-3549's
+readings. None is published.** The report it writes is the proposed
 `arbiter_report/v2`, which the site (HOK-2828) and the store (HOK-3217) have
 not accepted, so nothing should consume the output yet.
 

@@ -1,6 +1,6 @@
 # Rework Risk example reports
 
-Status: selection, the batch command, scoring and the automated checks are built. No scored batch has been run yet. Review of scored (v2) reports is HOK-3553; rendering is HOK-2828. HOK-3515.
+Status: selection, the batch command, scoring and the automated checks are built. The first scored batch (`first-5`, as of 2026-12-01T23:00Z, window ending 30 days back) ran on 2026-12-05 for $0.99 of new model spend: every scan and re-scan is byte-identical, and each report matches `hokusai-scan report-scored`'s byte for byte (HOK-3599). The automated review still checks only `arbiter_report/v1`, so it fails every scored report on `schema_valid`; review of scored (v2) reports is HOK-3553, rendering is HOK-2828. Nothing is published. HOK-3515.
 
 The launch needs public example reports at `hokus.ai/r/{org}/{repo}`. This is
 the pipeline that makes them. Every step runs from a manifest and a command,
@@ -82,7 +82,8 @@ node packages/scan/dist/cli.js example-batch \
   --manifest fixtures/arbiter/example-reports/manifest.json \
   --probe fixtures/arbiter/example-reports/probe.json \
   --batch first-5 --out <dir outside the repo> [--roles primary,swap] [--repo owner/name] [--force] \
-  [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo>]
+  [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo> \
+   [--cap-usd-for owner/name=<dollars>]... [--lookback-days 365] [--min-age-days 30] [--max-prs 2000]]
 ```
 
 - Runs only repos the probe marked eligible, and never a corpus repo, even
@@ -93,9 +94,18 @@ node packages/scan/dist/cli.js example-batch \
   (together or not at all). It is the `report-scored` path
   ([scored-report.md](scored-report.md)) up to its scores file, under
   `<out>/<owner>__<name>/scored/`. Both scans are then pinned to that file and
-  emit `arbiter_report/v2`. The cap is per repo. A repo whose scoring stops at
-  the cap is `partial`, is not scanned, and resumes on the next run. Without
-  the options the step records `unavailable` and the scans emit v1.
+  emit `arbiter_report/v2`. The cap is per repo; `--cap-usd-for owner/name=N`
+  sets one repo's cap, because readings cost $0.013 to $0.029 a PR across
+  repos. A repo whose scoring stops at the cap is `partial`, is not scanned,
+  and resumes on the next run. Without the options the step records
+  `unavailable` and the scans emit v1.
+- A scored scan is `report-scored`'s report step: the same window, ending
+  `--min-age-days` (default 30) before the clock, and the same time limit,
+  which grows with the window. The scan and the re-scan each keep a checkpoint
+  in `<repo dir>/scan-state/` and `rescan-state/`, so an interrupted scan
+  resumes and the re-scan never reuses the scan's work. Each keeps its whole
+  stderr in `<repo dir>/logs/`. New scores make both scans stale, even when
+  they cost the same.
 - Unit cost: `batch-state.json` records, per repo, the `score` step's model
   spend (`cost_usd`) and `totals` with wall time and spend.
 - Resumable and safe to re-run. `<out>/batch-state.json` records each

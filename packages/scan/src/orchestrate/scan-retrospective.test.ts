@@ -41,6 +41,7 @@ import {
   type ScanReportDeps,
 } from './scan-report.js';
 import { scanConfigHash } from './state.js';
+import { ScanUpstreamError } from '../default-deps.js';
 
 // A synthetic repo, a synthetic artifact and synthetic outcomes. The report
 // built here is `data_origin: fixture` and its metrics describe nothing real.
@@ -495,6 +496,25 @@ describe('report scan with a pinned fixture artifact (fixture-only metrics)', ()
         failedChecks: ['horizon_mismatch'],
       },
     );
+  }, 60_000);
+
+  it('reports a GitHub failure during outcome labelling as a GitHub failure, not an internal error', async () => {
+    // Discovery, evidence and labelling each enumerate the window with the same two searches.
+    // Count the searches of a whole scan, then fail one of the last two: the labelling step's.
+    let searches = 0;
+    const counting = deps();
+    const count = counting.github.graphql!;
+    counting.github.graphql = (query, variables) => { if (query.includes('search(')) searches++; return count(query, variables); };
+    await scanV2(pinOf(), {}, counting);
+    expect(searches).toBeGreaterThanOrEqual(6);
+    let seen = 0;
+    const failing = deps();
+    const live = failing.github.graphql!;
+    failing.github.graphql = (query, variables) => {
+      if (query.includes('search(') && ++seen > searches - 2) throw new ScanUpstreamError('GitHub GraphQL failed');
+      return live(query, variables);
+    };
+    await expect(scanV2(pinOf(), {}, failing)).rejects.toBeInstanceOf(ScanUpstreamError);
   }, 60_000);
 
   it('without an artifact, v2 carries an unavailable retrospective and no predictions', async () => {
