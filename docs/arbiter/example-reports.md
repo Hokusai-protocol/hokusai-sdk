@@ -1,6 +1,6 @@
 # Rework Risk example reports
 
-Status: selection, the batch command, scoring and the automated checks are built. No scored batch has been run yet. Review of scored (v2) reports is HOK-3553; rendering is HOK-2828. HOK-3515.
+Status: selection, the batch command, scoring and the automated checks are built. The first scored batch (`first-5`, as of 2026-12-01T23:00Z, window ending 30 days back) ran on 2026-12-05 for $0.99 of new model spend: every scan and re-scan is byte-identical, and each report matches `hokusai-scan report-scored`'s byte for byte (HOK-3599). The automated review still checks only `arbiter_report/v1`, so it fails every scored report on `schema_valid`; review of scored (v2) reports is HOK-3553, rendering is HOK-2828. Nothing is published. HOK-3515.
 
 The launch needs public example reports at `hokus.ai/r/{org}/{repo}`. This is
 the pipeline that makes them. Every step runs from a manifest and a command,
