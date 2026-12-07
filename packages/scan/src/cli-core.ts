@@ -60,6 +60,7 @@ import { runShadowCli } from './shadow/cli.js';
 import { runCorpusCli } from './corpus/cli.js';
 import { SCAN_VERSION } from './version.js';
 import { runExampleCli } from './example-reports/cli.js';
+import { runExamplePublishCli } from './example-reports/publish.js';
 import { runScoredReportCli } from './scored-report/cli.js';
 import { createOfflineScanGitHubClient } from './orchestrate/github.js';
 import { IntegrationBranchError, resolveIntegrationBranch } from './orchestrate/integration-branch.js';
@@ -160,6 +161,7 @@ report-scored    <owner/name> --out <dir outside git> --model <fitted model> --p
                  [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
                  (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
                   see docs/arbiter/scored-report.md)
+example-publish  --manifest <example manifest> --opt-outs <json> [--out <batch dir> | --withdraw-only] [--approvals <json>] [--site <origin>] [--apply | --refresh-plan | --capture-previews]
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
                  [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo> [--cap-usd-for <owner/name>=<dollars>]...
                   [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>]]
@@ -394,6 +396,10 @@ function parseRetrospectivePin(values: Record<string, string | boolean | string[
 
 /** Async entry point for report scans; existing commands keep their synchronous API. */
 export async function runScanCliAsync(argv: readonly string[], io: CliIo): Promise<CliRunResult> {
+  if (argv[0] === 'example-publish') {
+    const result = await runExamplePublishCli(argv.slice(1), { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
+    return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
+  }
   if (argv[0] !== 'report') return runScanCli(argv, io);
   return runReportCli(argv.slice(1), io);
 }

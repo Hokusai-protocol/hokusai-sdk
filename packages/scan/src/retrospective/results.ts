@@ -34,6 +34,7 @@ import {
   type ReportCell,
   type ReportPolicy,
   type RetrospectiveResultV2,
+  type RetrospectiveCountRow,
   type RetrospectiveUnavailableReason,
   type SuppressionReason,
   type SurvivalLabelProjectionV1,
@@ -241,8 +242,8 @@ function cell(
  * - the result needs at least `min_reworked_for_retrospective` positives, or
  *   every cell is hidden.
  */
-function buildResult(
-  rows: readonly RetrospectivePrRow[],
+export function buildRetrospectiveResult(
+  rows: readonly RetrospectiveCountRow[],
   key: Pick<
     RetrospectiveResultV2,
     'target' | 'horizon_days' | 'calibration_ref' | 'segment' | 'period'
@@ -426,7 +427,7 @@ export function buildRetrospective(
     .flatMap((c) =>
       periods.flatMap((period) =>
         RETROSPECTIVE_SEGMENTS.map((segment) =>
-          buildResult(
+          buildRetrospectiveResult(
             prs,
             {
               target: head.target,

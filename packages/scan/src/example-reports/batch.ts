@@ -24,7 +24,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { reviewExampleReport, type ExampleReviewResult } from './review.js';
+import { htmlToText, reviewExampleReport, type ExampleReviewResult } from './review.js';
 import { repoKey } from '../repo-identity.js';
 import type { ExampleManifest, TrainingExclusion } from './select.js';
 
@@ -70,6 +70,7 @@ export interface ScoredInputs {
   lookbackDays: number;
   /** The window ends this many days before the clock, as in `report-scored`. */
   minAgeDays: number;
+  repoVisibility?: 'public' | 'private';
 }
 /** Where one scan keeps its checkpoint, so an interrupted scan resumes, and its whole stderr. */
 export interface ScanFiles {
@@ -189,12 +190,21 @@ export function runExampleBatch(opts: BatchOptions, deps: BatchDeps): BatchState
       save();
       if (!ok) break;
     }
-    rs.steps.render = { status: 'unavailable', detail: 'the report section is HOK-2828', at: stamp() };
+    // The site renders the staged report. Operators can save that HTML here
+    // and rerun the batch without repeating unchanged scans.
+    const pagePath = join(dir, 'report.html');
+    const pageText = existsSync(pagePath) ? htmlToText(readFileSync(pagePath, 'utf8')) : undefined;
+    rs.steps.render = pageText === undefined
+      ? { status: 'unavailable', detail: 'no staged report.html saved', at: stamp() }
+      : { status: 'done', at: stamp() };
 
     if (rs.steps.scan?.status === 'done') {
       const started = deps.now();
       const read = (p: string): unknown => (existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) : undefined);
-      const review = reviewExampleReport({ report: read(paths.scan), rescan: read(paths.rescan), expectedRepo: repo, exclusion: opts.exclusion, expectedVersions: { scanner: opts.versions.scanner } });
+      const review = reviewExampleReport({ report: read(paths.scan), rescan: read(paths.rescan), expectedRepo: repo, exclusion: opts.exclusion, expectedVersions: { scanner: opts.versions.scanner },
+        ...(pageText !== undefined ? { pageText } : {}),
+        ...(scored?.repoVisibility ? { repoVisibility: scored.repoVisibility } : {}),
+      });
       writeFileSync(paths.review, `${JSON.stringify(review, null, 2)}\n`);
       rs.steps.review = { status: 'done', wall_ms: deps.now() - started, at: stamp() };
       rs.review = { passed: review.passed, borderline: review.borderline, borderline_reasons: review.borderline_reasons, failed: review.checks.filter((c) => !c.passed).map((c) => c.code) };

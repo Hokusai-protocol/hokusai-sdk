@@ -151,7 +151,18 @@ export class TrainingExclusion {
   }
 
   has(repo: string): boolean {
-    if (this.repos.has(repoKey(repo))) return true;
+    return this.hasCorpusRepo(repo) || this.hasHeldOutRepo(repo);
+  }
+
+  hasCorpusRepo(repo: string): boolean {
+    return this.repos.has(repoKey(repo));
+  }
+
+  get hasHoldoutList(): boolean {
+    return this.hashes.size > 0;
+  }
+
+  hasHeldOutRepo(repo: string): boolean {
     return this.salt !== null && this.hashes.has(hashRepo(this.salt, repo));
   }
 }

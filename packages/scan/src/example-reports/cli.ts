@@ -24,7 +24,7 @@ import { SCAN_VERSION } from '../version.js';
 import { runExampleBatch, type ScoreOutcome } from './batch.js';
 import { appendStepLog, defaultScoredReportDeps, stepTimeoutMs } from '../scored-report/cli.js';
 import { SCORED_REPORT_DEFAULTS, SCORED_REPORT_HORIZON_DAYS, SCORED_REPORT_TARGET, ScoredReportRefusal, runScoredReport, scoredReportPaths, scoredReportScanArgs } from '../scored-report/run.js';
-import { htmlToText, reviewExampleReport } from './review.js';
+import { htmlToText, isExampleReportV2, reviewExampleReport } from './review.js';
 import { TrainingExclusion, parseExampleManifest, type ExampleManifest } from './select.js';
 
 /** A hung clone or API call must not stall an unattended batch; above the 2-hour rate-limit wait. */
@@ -41,6 +41,8 @@ const OPTIONS = {
   report: { type: 'string' },
   rescan: { type: 'string' },
   page: { type: 'string' },
+  consent: { type: 'string' },
+  'exclude-hashes': { type: 'string' },
   repo: { type: 'string' },
   manifest: { type: 'string' },
   probe: { type: 'string' },
@@ -64,7 +66,7 @@ const sha256File = (p: string) => createHash('sha256').update(readFileSync(p)).d
 const readJson = (p: string): unknown => JSON.parse(readFileSync(p, 'utf8'));
 
 /** Corpus manifest paths are repo-relative; resolve them from the example manifest's checkout. */
-function loadExclusion(manifest: ExampleManifest, manifestPath: string): { exclusion: TrainingExclusion; paths: string[] } {
+export function loadExclusion(manifest: ExampleManifest, manifestPath: string): { exclusion: TrainingExclusion; paths: string[] } {
   const ex = new TrainingExclusion();
   let root = dirname(manifestPath);
   for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync(resolve(root, rel))); i++) root = dirname(root);
@@ -90,8 +92,11 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     io.writeStderr(`error: ${(error as Error).message}\n`);
     return { exitCode: 2 };
   }
-  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
   const path = (k: keyof typeof OPTIONS) => (typeof values[k] === 'string' ? resolve(io.cwd, values[k]) : undefined);
+
+  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
+  const holdout = path('exclude-hashes');
+  if (holdout) exclusion.addHashedList(readJson(holdout) as { salt: string; sha256: string[] });
 
   if (command === 'example-review') {
     const reportPath = path('report');
@@ -101,8 +106,13 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     }
     const rescanPath = path('rescan');
     const pagePath = path('page');
+    const report = readJson(reportPath);
+    const repoVisibility = isExampleReportV2(report) ? githubRepoVisibility(values.repo, io.env) : undefined;
+    const consentPath = path('consent');
     const result = reviewExampleReport({
-      report: readJson(reportPath),
+      report,
+      ...(repoVisibility ? { repoVisibility } : {}),
+      ...(consentPath ? { consentRecord: readFileSync(consentPath, 'utf8') } : {}),
       expectedRepo: values.repo,
       exclusion,
       ...(rescanPath ? { rescan: readJson(rescanPath) } : {}),
@@ -162,6 +172,7 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     return { exitCode: 2 };
   }
   const exclusionArgs = exclusionPaths.flatMap((p) => ['--exclude-corpus-manifest', p]);
+  if (holdout) exclusionArgs.push('--exclude-hashes', holdout);
   const env = { ...io.env };
   if (!env.GITHUB_TOKEN) {
     try {
@@ -219,7 +230,7 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
                 const failed = Object.entries(scoredState.steps).find(([, step]) => step.status !== 'done');
                 const base = { wallMs: scoredState.totals.wall_ms, costUsd: scoredState.totals.cost_usd };
                 if (exitCode !== 0 || !scoredState.scoring || !scoredState.plan) return { ...base, status: exitCode === 2 ? 'partial' : 'failed', detail: failed ? `${failed[0]}: ${failed[1].detail ?? failed[1].status}` : 'scoring did not finish' };
-                return { ...base, status: 'done', scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days, minAgeDays: scoredState.plan.min_age_days ?? 0 } };
+                return { ...base, status: 'done', scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days, minAgeDays: scoredState.plan.min_age_days ?? 0, repoVisibility: scoredState.plan.visibility } };
               } catch (error) {
                 return { status: 'failed', wallMs: 0, costUsd: 0, detail: error instanceof ScoredReportRefusal ? `${error.code}: ${error.message}` : (error as Error).message };
               }
@@ -250,3 +261,15 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
   return { exitCode: 0 };
 }
 
+
+/** Check current GitHub visibility, independently of the report and site visibility. */
+export function githubRepoVisibility(repo: string, env: NodeJS.ProcessEnv): 'public' | 'private' {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split('/').some((part) => part === '.' || part === '..'))
+    throw new Error('expected a GitHub owner/name');
+  const visibility = execFileSync('gh', ['api', `repos/${repo}`, '--jq', '.visibility'], {
+    env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000,
+  }).trim();
+  if (visibility === 'public') return 'public';
+  if (visibility === 'private' || visibility === 'internal') return 'private';
+  throw new Error(`GitHub visibility could not be verified for ${repo}`);
+}

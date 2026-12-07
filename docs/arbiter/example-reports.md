@@ -1,6 +1,6 @@
 # Rework Risk example reports
 
-Status: selection, the batch command, scoring and the automated checks are built. The first scored batch (`first-5`, as of 2026-12-01T23:00Z, window ending 30 days back) ran on 2026-12-05 for $0.99 of new model spend: every scan and re-scan is byte-identical, and each report matches `hokusai-scan report-scored`'s byte for byte (HOK-3599). The automated review still checks only `arbiter_report/v1`, so it fails every scored report on `schema_valid`; review of scored (v2) reports is HOK-3553, rendering is HOK-2828. Nothing is published. HOK-3515.
+Status: selection, the batch command, scoring and the automated checks are built. The first scored batch (`first-5`, as of 2026-12-01T23:00Z, window ending 30 days back) ran on 2026-12-05 for $0.99 of new model spend: every scan and re-scan is byte-identical, and each report matches `hokusai-scan report-scored`'s byte for byte (HOK-3599). The first batch has two reports that clear the overall outcome floor, deno and zed. uv (19), n8n (7) and codex (0) are below the 20-outcome floor. The batch needs three additional qualifying reports before launch (HOK-3515).
 
 The launch needs public example reports at `hokus.ai/r/{org}/{repo}`. This is
 the pipeline that makes them. Every step runs from a manifest and a command,
@@ -9,9 +9,9 @@ so the first 5 reports go through the same path as the next 500.
 | Step         | What                                                    | Status                                                                |
 | ------------ | ------------------------------------------------------- | --------------------------------------------------------------------- |
 | 1. Select    | Manifest plus probe; eligible or not, with reasons      | Built                                                                 |
-| 2. Generate  | One batch command: score, scan, re-scan, render, review | Built (scoring: HOK-3552); rendering (HOK-2828) is a placeholder step |
-| 3. Review    | Automated honesty checks, then human sign-off           | Automated checks built                                                |
-| 4. Publish   | Batch visibility flip, opt-out, refresh                 | Not started                                                           |
+| 2. Generate  | One batch command: score, scan, re-scan, render, review | Built; save the hosted private render for the review step |
+| 3. Review    | Automated honesty checks, then human sign-off           | v1 and v2 checks, followed by human sign-off                                                |
+| 4. Publish   | Batch visibility flip, opt-out, refresh                 | Owner-approved visibility change through the hosted site              |
 | 5. Unit cost | Compute, wall time, review minutes per report           | Wall time per step and model spend per report recorded                |
 
 ## 1. Selection
@@ -119,24 +119,24 @@ node packages/scan/dist/cli.js example-batch \
   keeps equal to the package version. With scoring it also records the model
   version, the model file's hash, the label definition and the scoring cap
   and window.
-- Rendering is a placeholder that records `unavailable`. Review reads
-  `arbiter_report/v1` only, so a scored report fails `schema_valid` until
-  HOK-3553, and an unscored one fails `retrospective_present`. Nothing can be
-  published by accident.
+- Stage the scored payload privately through the hosted report store, then
+  save the authenticated preview HTML as `<repo dir>/report.html`. The batch
+  uses it on its next run. The standalone reviewer accepts the same HTML via
+  `--page`. Keep reports and previews outside git.
 
 ## 3. Review
 
-`example-review --report <json> --repo <owner/name> --manifest <example manifest> [--rescan <json>] [--page <html>]`
+`example-review --report <json> --repo <owner/name> --manifest <example manifest> [--rescan <json>] [--page <html>] [--consent <json>] [--exclude-hashes <json>]`
 exits 1 when any check fails. The batch runs the same checks on every report.
 The checks re-derive what they can instead of trusting the payload.
 
 | Check                      | Fails when                                                                                                 |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `schema_valid`             | The payload breaks the `arbiter_report/v1` schema or invariants                                            |
+| `schema_valid`             | The payload breaks its v1 or v2 schema or invariants                                            |
 | `real_data`                | `data_origin` is not `scan`, or the repo is a fixture                                                      |
 | `repo_matches_candidate`   | The payload is for a different repo                                                                        |
 | `prs_found`                | The scan found fewer PRs than the cell floor (20), e.g. a rebase-merging repo                              |
-| `not_training_repo`        | The repo is in a corpus manifest, or the payload says it was trained on                                    |
+| `not_training_repo`        | The repo is held out or a training repo lacks a valid v2 time split                                    |
 | `retrospective_present`    | The predictive section is missing or suppressed                                                            |
 | `out_of_sample_provenance` | No model provenance; or, under a time split, a scored PR merged on or before the split date                |
 | `threshold_consistent`     | A PR's flag does not follow its score and the threshold, or `flagged_share` does not match the flagged PRs |
@@ -145,6 +145,9 @@ The checks re-derive what they can instead of trusting the payload.
 | `rescan_reproduces`        | No re-scan, or the re-scan differs anywhere but `scanned_at`                                               |
 | `threshold_shown`          | The rendered page does not print the threshold                                                             |
 | `copy_vocabulary`          | The page breaks the positioning rules below                                                                |
+| `reader_shown`              | The v2 page omits the model version or frontier reader |
+| `reader_cutoff_shown`       | The v2 page omits the reader cutoff or its separate result or insufficient-outcomes state |
+| `repository_consent`       | GitHub visibility is unverified or a private repo lacks a matching consent record |
 | `versions_recorded`        | A version is missing or differs from the one the batch pinned                                              |
 
 Copy rules, from the positioning guidance:
@@ -157,8 +160,7 @@ Copy rules, from the positioning guidance:
   "possible defect revert", for reverts made within 48 hours. Reports generated
   before the rule was confirmed carry it with "(lower confidence)".
 - Never a gate: no blocking merges, no auto-merge.
-- "Learns from outcomes" always comes with "across organizations" or
-  "owned by".
+- Say that outcomes informed probability calibration. Claims that a benchmark gate passed or that outcome training improved the ranking fail review.
 - No illustrative content: "illustrative", "placeholder", "sample data",
   fixture names.
 
@@ -172,3 +174,56 @@ triggers are:
 
 At the first batch every report gets human review. At scale, a sample does,
 plus every borderline report.
+
+
+## 4. Preview, sign off, and publish
+
+1. For each eligible repo, stage `report.json` with the pipeline report store
+   (`PUT /api/v1/arbiter/reports`) while its site visibility is `PRIVATE`.
+   As an authorized reviewer, run the dry plan with `--capture-previews --site`
+   and `HOKUSAI_REPORT_SESSION_COOKIE` to save the hosted pages as
+   `report.html` beside `report.json` and `rescan.json`. Use the same site
+   origin and reviewer identity for publication.
+2. Run the dry plan. It re-runs review from the artifacts and returns hashes
+   for reports that pass. Use the same example manifest and, if applicable,
+   the same private `--exclude-hashes` inventory as the batch.
+3. After the launch owner approves an individual report and rendered page,
+   record its returned `repo`, `report_sha256`, and `page_sha256` with the
+   owner's `approved_by` in a local JSON array. Keep approvals and the opt-out
+   file outside the repo. Any replacement report or edited page requires a
+   fresh sign-off.
+4. After the owner authorizes publication, rerun the plan with `--apply`,
+   `--site`, and `--approvals`. Supply the authenticated owner or admin Cookie
+   header through `HOKUSAI_REPORT_SESSION_COOKIE` and the corresponding
+   `__csrf` token from the site's `GET /api/auth/csrf` through
+   `HOKUSAI_REPORT_CSRF_TOKEN`. The command compares the staged payload and
+   page to the approved artifacts before calling the site's visibility route.
+   The result lists each repo's outcome, so successful flips are visible even
+   if another repo fails. Re-running the flip is safe.
+
+```sh
+hokusai-scan example-publish \
+  --manifest fixtures/arbiter/example-reports/manifest.json \
+  --out "$batch_dir" --opt-outs "$opt_outs"
+```
+
+### Maintainer opt-out
+
+Use the Rework Risk contact flow to request removal. The operator records the
+GitHub `owner/name` in the persistent opt-out JSON array, then runs the same
+command with `--withdraw-only --apply --site` and the site credentials. This
+sets the site report to `PRIVATE` even if its original review or approval is
+unavailable. Keep the repo on the opt-out list for future batches. Start with
+an empty array when there are no requests.
+
+### Refresh
+
+Run the dry command with `--refresh-plan` on a regular schedule against the
+last published batch. It lists repos whose scan clock is at least one outcome
+horizon old (30 days for the launch manifest), excluding opt-outs. For each
+listed repo, run `example-batch --repo owner/name --as-of <new clock>` in a new
+batch directory with the same manifest, scoring options, and caps. This adds
+a newly mature window without overwriting the previous batch. Preview the
+refreshed report in staging or withdraw the live report before replacing its
+payload at the same site URL. Re-run review and get fresh sign-off for the
+replacement before publishing. The refresh plan itself is read-only.
