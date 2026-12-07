@@ -66,10 +66,10 @@ function buildActionArgv(env) {
 }
 
 // src/cli-core.ts
-import { existsSync as existsSync13, mkdirSync as mkdirSync10, mkdtempSync as mkdtempSync4, readFileSync as readFileSync13, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync10 } from "node:fs";
-import { dirname as dirname6, join as join18, resolve as resolve8 } from "node:path";
+import { existsSync as existsSync13, mkdirSync as mkdirSync10, mkdtempSync as mkdtempSync4, readFileSync as readFileSync14, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync11 } from "node:fs";
+import { dirname as dirname6, join as join19, resolve as resolve9 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
-import { parseArgs as parseArgs6 } from "node:util";
+import { parseArgs as parseArgs7 } from "node:util";
 
 // src/candidate-features.ts
 import { statSync as statSync2 } from "node:fs";
@@ -17643,11 +17643,305 @@ function applyReportSuppression(draft, policy2 = DEFAULT_REPORT_POLICY) {
 }
 
 // src/example-reports/batch.ts
-import { existsSync as existsSync8, mkdirSync as mkdirSync6, readFileSync as readFileSync8, writeFileSync as writeFileSync6 } from "node:fs";
-import { join as join11 } from "node:path";
+import { existsSync as existsSync9, mkdirSync as mkdirSync7, readFileSync as readFileSync9, writeFileSync as writeFileSync7 } from "node:fs";
+import { join as join12 } from "node:path";
 
 // src/example-reports/review.ts
 import { isDeepStrictEqual } from "node:util";
+
+// src/retrospective/results.ts
+var DAY_MS3 = 864e5;
+var keyOf = (pr2) => `${pr2.pr_number}:${pr2.merge_sha}`;
+var ordered2 = (reasons2) => REPORT_SUPPRESSION_REASONS.filter((reason) => reasons2.includes(reason));
+function deriveRetrospectiveTarget(pr2, target2, horizonDays, labels) {
+  const state2 = (status, positive = null) => ({ target: target2, horizon_days: horizonDays, status, positive });
+  const rows = labels.s2Labels.filter(
+    (base) => base.label.horizon_days === horizonDays && base.merge_sha === pr2.merge_sha && base.pr_number === pr2.pr_number
+  );
+  if (!rows.length) return state2("missing");
+  let s2 = rows[0];
+  if (rows.length > 1) {
+    const at3 = (base) => Date.parse(base.computed_at ?? "");
+    const newest = Math.max(...rows.map(at3));
+    const latest = rows.filter((base) => at3(base) === newest);
+    if (latest.length !== 1) return state2("missing");
+    s2 = latest[0];
+  }
+  const pairs = labels.repairPairs.filter(
+    (pair) => pair.original.pr_url === s2.pr_url
+  );
+  if (pairs.some((pair) => pair.original.merge_sha !== pr2.merge_sha))
+    return state2("missing");
+  const [row] = deriveCorrectiveRowsFromBases(
+    [
+      {
+        prUrl: s2.pr_url,
+        horizon_days: horizonDays,
+        base_label_hash: s2.label.label_hash,
+        base_label_present: s2.label.outcome.report_outcome !== null
+      }
+    ],
+    pairs,
+    { ...labels.envelope, definition_version: target2 }
+  );
+  if (!row || row.corrective === null)
+    return state2(
+      s2.label.outcome.reason_codes.includes("missing_horizon") ? "immature" : "missing"
+    );
+  const merged = Date.parse(pr2.merged_at);
+  const asOf = Date.parse(labels.envelope.as_of);
+  if (!Number.isFinite(merged) || !Number.isFinite(asOf))
+    return state2("missing");
+  if (merged + horizonDays * DAY_MS3 > asOf) return state2("immature");
+  return state2("mature", row.corrective);
+}
+function cell2(n, value, k, reasons2) {
+  const interval = value === null ? null : wilsonInterval(k, n);
+  if (reasons2.length || value === null || interval === null)
+    return {
+      basis: "out_of_sample_prediction",
+      n,
+      value: null,
+      ci: null,
+      suppressed: true,
+      // A zero denominator has no value to show, whatever the floor is.
+      suppression_reasons: ordered2(
+        reasons2.length ? reasons2 : ["n_below_floor"]
+      )
+    };
+  return {
+    basis: "out_of_sample_prediction",
+    n,
+    value,
+    ci: { ...interval, level: 0.95 },
+    suppressed: false,
+    suppression_reasons: []
+  };
+}
+function buildRetrospectiveResult(rows, key, policy2, readerCutoff) {
+  const d = deriveRetrospectiveCounts(rows, key, readerCutoff);
+  const floor = policy2.min_reworked_for_retrospective;
+  const whole = d.counts.positive < floor ? ["reworked_below_floor"] : [];
+  const reasonsFor = (n, needsPositives) => [
+    ...whole,
+    ...n < policy2.min_cell_n ? ["n_below_floor"] : [],
+    ...needsPositives && n < floor ? ["reworked_below_floor"] : []
+  ];
+  const precision = cell2(
+    d.precision.n,
+    d.precision.value,
+    d.counts.tp,
+    reasonsFor(d.precision.n, true)
+  );
+  const recall = cell2(
+    d.recall.n,
+    d.recall.value,
+    d.counts.tp,
+    reasonsFor(d.recall.n, true)
+  );
+  const flag_rate = cell2(
+    d.flag_rate.n,
+    d.flag_rate.value,
+    d.counts.flagged,
+    reasonsFor(d.flag_rate.n, false)
+  );
+  const base_rate = cell2(
+    d.base_rate.n,
+    d.base_rate.value,
+    d.counts.positive,
+    reasonsFor(d.base_rate.n, false)
+  );
+  const cells = [precision, recall, flag_rate, base_rate];
+  const suppressed = cells.every((c) => c.suppressed);
+  return {
+    ...key,
+    basis: "out_of_sample_prediction",
+    status: suppressed ? "suppressed" : "shown",
+    suppression_reasons: suppressed ? ordered2([...whole, ...cells.flatMap((c) => c.suppression_reasons)]) : [],
+    counts: d.counts,
+    excluded: d.excluded,
+    not_scored: d.not_scored,
+    not_evaluable: d.not_evaluable,
+    precision,
+    recall,
+    flag_rate,
+    base_rate
+  };
+}
+var SHA256 = /^[0-9a-f]{64}$/;
+function provenanceGap(scoring, input) {
+  const { head: head2, calibrations } = scoring;
+  if (scoring.data_origin !== input.dataOrigin) return "artifact_unverified";
+  if (!input.horizons.includes(head2.horizon_days))
+    return "target_not_supported";
+  const t = head2.training;
+  const available = calibrations.filter((c) => c.status === "available");
+  const complete = SHA256.test(head2.artifact_sha256) && (t.split_manifest_sha256 === null || SHA256.test(t.split_manifest_sha256)) && (t.dataset_version !== null || SHA256.test(t.dataset_sha256 ?? "")) && Number.isFinite(Date.parse(t.rows_merged_before)) && Number.isFinite(Date.parse(t.labels_observed_by)) && Number.isFinite(Date.parse(head2.trained_at)) && available.length > 0 && new Set(calibrations.map((c) => c.calibration_ref)).size === calibrations.length && calibrations.every((c) => c.head_ref === head2.head_ref) && available.every((c) => c.threshold !== null && c.version !== null);
+  return complete ? null : "provenance_invalid";
+}
+function buildRetrospective(input) {
+  const { scoring, policy: policy2 } = input;
+  const agentAt = /* @__PURE__ */ new Map();
+  for (const row of input.evidence)
+    agentAt.set(
+      keyOf(row),
+      agentAt.has(keyOf(row)) ? void 0 : row.agent_at_merge
+    );
+  const seen = /* @__PURE__ */ new Set();
+  for (const pr2 of input.prs) {
+    if (seen.has(keyOf(pr2)))
+      throw new TypeError("Retrospective results: duplicate PR");
+    seen.add(keyOf(pr2));
+  }
+  const bare = (pr2) => ({
+    pr_number: pr2.pr_number,
+    merge_sha: pr2.merge_sha,
+    merged_at: pr2.merged_at,
+    agent_at_merge: agentAt.get(keyOf(pr2)) ?? "unknown",
+    targets: [],
+    predictions: []
+  });
+  const unavailable3 = (reasons2) => ({
+    retrospective: {
+      status: "unavailable",
+      unavailable_reasons: reasons2,
+      heads: [],
+      calibrations: [],
+      results: [],
+      scored_not_reported: null
+    },
+    prs: input.prs.map(bare),
+    eligibility: { retrospective: false, reasons: ["no_model_provenance"] }
+  });
+  if (scoring.status !== "ok") return unavailable3([...scoring.reasons]);
+  const gap = provenanceGap(scoring, input);
+  if (gap) return unavailable3([gap]);
+  const { head: head2 } = scoring;
+  const predictions = /* @__PURE__ */ new Map();
+  for (const scored of scoring.prs) {
+    if (predictions.has(keyOf(scored)))
+      throw new TypeError("Retrospective results: PR scored twice");
+    predictions.set(keyOf(scored), scored.predictions);
+  }
+  if (predictions.size !== input.prs.length || input.prs.some((pr2) => !predictions.has(keyOf(pr2))))
+    throw new TypeError(
+      "Retrospective results: predictions do not match the cohort"
+    );
+  const prs = input.prs.map(
+    (pr2) => ({
+      ...bare(pr2),
+      targets: [
+        deriveRetrospectiveTarget(
+          pr2,
+          head2.target,
+          head2.horizon_days,
+          input.labels
+        )
+      ],
+      predictions: predictions.get(keyOf(pr2)).map((p) => ({ ...p }))
+    })
+  );
+  const readerCutoff = head2.reader?.knowledge_cutoff ?? null;
+  const periods = RETROSPECTIVE_PERIODS.filter(
+    (period) => period === "all" || readerCutoff !== null
+  );
+  const results = scoring.calibrations.filter((c) => c.status === "available").flatMap(
+    (c) => periods.flatMap(
+      (period) => RETROSPECTIVE_SEGMENTS.map(
+        (segment) => buildRetrospectiveResult(
+          prs,
+          {
+            target: head2.target,
+            horizon_days: head2.horizon_days,
+            calibration_ref: c.calibration_ref,
+            segment,
+            period
+          },
+          policy2,
+          readerCutoff
+        )
+      )
+    )
+  );
+  const shown = results.some((r) => r.status === "shown");
+  return {
+    retrospective: {
+      status: "available",
+      unavailable_reasons: [],
+      heads: [structuredClone(head2)],
+      calibrations: structuredClone(scoring.calibrations),
+      results,
+      scored_not_reported: structuredClone(scoring.scored_not_reported ?? null)
+    },
+    prs,
+    eligibility: {
+      retrospective: shown,
+      reasons: shown ? [] : ordered2(results.flatMap((r) => r.suppression_reasons))
+    }
+  };
+}
+var RETROSPECTIVE_REASONS = [
+  "reworked_below_floor",
+  "no_model_provenance"
+];
+function composeReportV2(v12, build) {
+  const {
+    retrospective: _retrospective,
+    model_provenance: _provenance,
+    ...core
+  } = structuredClone(v12);
+  void _retrospective;
+  void _provenance;
+  const byNumber = /* @__PURE__ */ new Map();
+  for (const row of build.prs)
+    byNumber.set(row.pr_number, byNumber.has(row.pr_number) ? void 0 : row);
+  if (build.prs.length !== v12.prs.length)
+    throw new TypeError(
+      "Retrospective results: cohort is not the report\u2019s PRs"
+    );
+  return {
+    ...core,
+    schema_version: ARBITER_REPORT_V2_SCHEMA_VERSION,
+    policy: { ...core.policy, min_local_calibration_labels: null },
+    prs: core.prs.map((pr2) => {
+      const { prediction: _prediction, ...row } = pr2;
+      void _prediction;
+      const built = byNumber.get(pr2.pr_number);
+      if (!built)
+        throw new TypeError(
+          "Retrospective results: cohort is not the report\u2019s PRs"
+        );
+      return {
+        ...row,
+        agent_at_merge: built.agent_at_merge,
+        targets: built.targets,
+        predictions: built.predictions
+      };
+    }),
+    eligibility: {
+      ...core.eligibility,
+      retrospective: build.eligibility.retrospective,
+      reasons: ordered2([
+        ...core.eligibility.reasons.filter(
+          (reason) => !RETROSPECTIVE_REASONS.includes(reason)
+        ),
+        ...build.eligibility.reasons
+      ])
+    },
+    retrospective: build.retrospective
+  };
+}
+
+// src/scored-report/run.ts
+import { createHash as createHash11 } from "node:crypto";
+import {
+  existsSync as existsSync8,
+  readdirSync as readdirSync3,
+  mkdirSync as mkdirSync6,
+  readFileSync as readFileSync8,
+  writeFileSync as writeFileSync6
+} from "node:fs";
+import { join as join11 } from "node:path";
 
 // src/repo-identity.ts
 import { createHash as createHash10 } from "node:crypto";
@@ -17662,16 +17956,446 @@ function hashRepoId(salt, databaseId) {
   return createHash10("sha256").update(salt).update("\0").update(`github-repo-id:${databaseId}`).digest("hex");
 }
 
+// src/scored-report/run.ts
+var SCORED_REPORT_VERSION = "0.1.0";
+var SCORED_REPORT_STEPS = [
+  "plan",
+  "enumerate",
+  "backfill",
+  "ci",
+  "evidence",
+  "timeline",
+  "extract",
+  "score",
+  "report"
+];
+var SCORED_REPORT_TARGET = "cr-0.2.0";
+var SCORED_REPORT_HORIZON_DAYS = 30;
+var SCORED_REPORT_DEFAULTS = Object.freeze({
+  lookbackDays: 365,
+  maxPrs: 2e3,
+  /** What `hokusai-scan report-scored` uses: the window ends one horizon before the clock. */
+  minAgeDays: SCORED_REPORT_HORIZON_DAYS
+});
+var DAY_MS4 = 864e5;
+var REPO2 = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+var ScoredReportRefusal = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "ScoredReportRefusal";
+  }
+  code;
+};
+var scoredReportPaths = (outDir, repo) => {
+  const corpus = join11(outDir, "corpus");
+  return {
+    state: join11(outDir, "scored-report-state.json"),
+    manifest: join11(outDir, "manifest.json"),
+    corpus,
+    repoDir: join11(corpus, repo.replace("/", "__")),
+    scoreCache: join11(outDir, "score-cache"),
+    scores: join11(outDir, "scores.json"),
+    report: join11(outDir, "report.json"),
+    /** One file per step, `<step>.log`: the step's whole stderr, every run appended. */
+    logs: join11(outDir, "logs")
+  };
+};
+function scoredReportWindow(asOf, plan) {
+  const asOfSeconds = Math.floor(Date.parse(asOf) / 1e3);
+  const second = (s) => new Date(s * 1e3).toISOString().replace(".000Z", "Z");
+  return {
+    from: second(asOfSeconds - plan.lookback_days * 86400),
+    until: second(asOfSeconds - (plan.min_age_days ?? 0) * 86400 + 1)
+  };
+}
+function chooseLookback(maxDays, maxPrs, count, minDays = 1) {
+  const whole = count(maxDays);
+  if (whole <= maxPrs) return { days: maxDays, prs: whole };
+  let low = minDays;
+  let lowCount = count(minDays);
+  let high = maxDays;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    const n = count(mid);
+    if (n <= maxPrs) {
+      low = mid;
+      lowCount = n;
+    } else high = mid;
+  }
+  return { days: low, prs: lowCount };
+}
+function checkConsentRecord(repo, bytes) {
+  let record;
+  try {
+    record = JSON.parse(bytes);
+  } catch {
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record is not valid JSON"
+    );
+  }
+  const r = record;
+  if (!record || typeof record !== "object" || ["who", "repo", "when", "disclosure_version"].some(
+    (key) => typeof r[key] !== "string" || !r[key].trim()
+  ))
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record needs who, repo, when and disclosure_version"
+    );
+  if (repoKey(r.repo) !== repoKey(repo))
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record is for another repository"
+    );
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(r.when) || !Number.isFinite(Date.parse(r.when)))
+    throw new ScoredReportRefusal(
+      "consent_invalid",
+      "the consent record needs an ISO 8601 time with an offset"
+    );
+}
+function scoredReportScanArgs(input) {
+  return [
+    // The corpus steps follow the default branch, so the scan runs in direct mode over the same merges.
+    "report",
+    input.repo,
+    "--integration-mode",
+    "direct",
+    "--as-of",
+    input.asOf,
+    "--lookback-days",
+    String(input.lookbackDays),
+    // The scan otherwise clamps a longer window to 730 days and reports on part of the scores.
+    "--max-lookback-days",
+    String(Math.max(730, input.lookbackDays)),
+    ...input.minAgeDays ? ["--min-age-days", String(input.minAgeDays)] : [],
+    "--max-prs",
+    String(input.maxPrs),
+    "--report-v2",
+    "--retrospective-scores",
+    input.scores,
+    "--retrospective-scores-sha256",
+    input.scoresSha256,
+    "--retrospective-target",
+    input.target ?? SCORED_REPORT_TARGET,
+    "--retrospective-horizon",
+    String(input.horizonDays ?? SCORED_REPORT_HORIZON_DAYS),
+    ...input.exclusionArgs,
+    "--out",
+    input.out,
+    ...input.stateDir ? ["--state-dir", input.stateDir] : ["--no-state"],
+    "--wait-on-rate-limit"
+  ];
+}
+var sha256File = (path4) => createHash11("sha256").update(readFileSync8(path4)).digest("hex");
+function runScoredReport(opts, deps) {
+  const repo = opts.repo;
+  if (!REPO2.test(repo))
+    throw new ScoredReportRefusal(
+      "invalid_repo",
+      "expected a GitHub owner/name"
+    );
+  const asOfMs = Date.parse(opts.asOf);
+  const lookbackDays = opts.lookbackDays ?? SCORED_REPORT_DEFAULTS.lookbackDays;
+  const maxPrs = opts.maxPrs ?? SCORED_REPORT_DEFAULTS.maxPrs;
+  const minAgeDays = opts.minAgeDays ?? 0;
+  if (!Number.isFinite(asOfMs))
+    throw new ScoredReportRefusal(
+      "invalid_option",
+      "as-of must be an ISO 8601 time"
+    );
+  if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || !Number.isInteger(maxPrs) || maxPrs < 1 || !Number.isInteger(minAgeDays) || minAgeDays < 0 || minAgeDays >= lookbackDays)
+    throw new ScoredReportRefusal(
+      "invalid_option",
+      "lookback days and max PRs must be positive whole numbers, and the minimum age a whole number of days shorter than the lookback"
+    );
+  if (!Number.isFinite(opts.capUsd) || opts.capUsd < 0)
+    throw new ScoredReportRefusal(
+      "invalid_option",
+      "the spending cap must be a non-negative number of dollars"
+    );
+  const asOf = new Date(asOfMs).toISOString();
+  if (opts.exclusion.size === 0)
+    throw new ScoredReportRefusal(
+      "membership_unverifiable",
+      "no training exclusion list was supplied, so the repository cannot be shown to be unseen"
+    );
+  if (opts.exclusion.has(repo))
+    throw new ScoredReportRefusal(
+      "in_training_or_holdout",
+      `${repo} is in the training or held-out data and cannot be reported as unseen`
+    );
+  mkdirSync6(opts.outDir, { recursive: true });
+  if (deps.insideGitWorkTree(opts.outDir))
+    throw new ScoredReportRefusal(
+      "out_inside_git",
+      "--out holds PR text and must be outside any git work tree"
+    );
+  const paths = scoredReportPaths(opts.outDir, repo);
+  const requested = {
+    lookback_days: lookbackDays,
+    min_age_days: minAgeDays,
+    max_prs: maxPrs,
+    target: SCORED_REPORT_TARGET,
+    horizon_days: SCORED_REPORT_HORIZON_DAYS
+  };
+  const state2 = existsSync8(paths.state) ? JSON.parse(readFileSync8(paths.state, "utf8")) : {
+    version: SCORED_REPORT_VERSION,
+    repo,
+    as_of: asOf,
+    requested,
+    plan: null,
+    steps: {},
+    scoring: null,
+    totals: { wall_ms: 0, cost_usd: 0 }
+  };
+  if (repoKey(state2.repo) !== repoKey(repo) || state2.as_of !== asOf || // A state file written before the window could end early has no minimum age: 0.
+  JSON.stringify(
+    { ...state2.requested, min_age_days: state2.requested.min_age_days ?? 0 },
+    Object.keys(requested).sort()
+  ) !== JSON.stringify(requested, Object.keys(requested).sort()))
+    throw new ScoredReportRefusal(
+      "state_mismatch",
+      `${paths.state} belongs to ${state2.repo} as of ${state2.as_of} with other settings; use a new --out`
+    );
+  const save = () => {
+    state2.totals = {
+      wall_ms: Object.values(state2.steps).reduce(
+        (sum, step) => sum + step.wall_ms,
+        0
+      ),
+      cost_usd: state2.scoring?.spent_usd ?? 0
+    };
+    writeFileSync6(paths.state, `${JSON.stringify(state2, null, 2)}
+`);
+  };
+  const stamp = () => new Date(deps.now()).toISOString();
+  const finished = (step, output) => !opts.force && state2.steps[step]?.status === "done" && existsSync8(output);
+  if (!state2.plan || !finished("plan", paths.manifest)) {
+    const started = deps.now();
+    const visibility = deps.visibility(repo);
+    if (visibility === "private") {
+      if (!opts.consent)
+        throw new ScoredReportRefusal(
+          "consent_required",
+          `${repo} is private: scoring sends PR text to a model provider and needs the owner's consent record (--consent)`
+        );
+      let bytes;
+      try {
+        bytes = readFileSync8(opts.consent, "utf8");
+      } catch {
+        throw new ScoredReportRefusal(
+          "consent_invalid",
+          "the consent record cannot be read"
+        );
+      }
+      checkConsentRecord(repo, bytes);
+    }
+    const until = new Date(asOfMs - minAgeDays * DAY_MS4);
+    const chosen = state2.plan ? { days: state2.plan.lookback_days, prs: state2.plan.merged_prs_in_window } : chooseLookback(
+      lookbackDays,
+      maxPrs,
+      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS4), until),
+      minAgeDays + 1
+    );
+    if (chosen.days < lookbackDays)
+      deps.log(
+        `window shortened to start ${chosen.days} days back: from ${lookbackDays} days back it holds more than ${maxPrs} merged PRs`
+      );
+    const manifest = oneRepoManifest(repo, {
+      from: new Date(asOfMs - chosen.days * DAY_MS4),
+      until
+    });
+    writeFileSync6(paths.manifest, `${JSON.stringify(manifest, null, 2)}
+`);
+    state2.plan = {
+      visibility,
+      lookback_days: chosen.days,
+      min_age_days: minAgeDays,
+      merged_prs_in_window: chosen.prs,
+      collect_from: `${manifest.window.merged_from}T00:00:00Z`,
+      collect_until: `${manifest.window.merged_until}T00:00:00Z`
+    };
+    state2.steps.plan = {
+      status: "done",
+      wall_ms: deps.now() - started,
+      at: stamp()
+    };
+    save();
+  }
+  const plan = state2.plan;
+  const scorerWindow = scoredReportWindow(state2.as_of, plan);
+  if (plan.visibility === "private" && !opts.consent)
+    throw new ScoredReportRefusal(
+      "consent_required",
+      `${repo} is private: scoring needs the owner's consent record (--consent)`
+    );
+  const corpusArgs = [
+    "--manifest",
+    paths.manifest,
+    "--cache-dir",
+    paths.corpus,
+    "--repo",
+    repo
+  ];
+  const features = (step) => [
+    "corpus-features",
+    ...corpusArgs,
+    "--step",
+    step,
+    "--ci-capture-from",
+    plan.collect_from
+  ];
+  const collect = [
+    [
+      "enumerate",
+      ["corpus-enumerate", ...corpusArgs],
+      join11(paths.repoDir, "enumeration.json")
+    ],
+    [
+      "backfill",
+      ["corpus-backfill", ...corpusArgs],
+      join11(paths.repoDir, "repo.git")
+    ],
+    ["ci", features("ci"), paths.repoDir],
+    ["evidence", features("evidence"), join11(paths.repoDir, "feature-evidence")],
+    ["timeline", features("timeline"), join11(paths.repoDir, "feature-evidence")],
+    ["extract", features("extract"), join11(paths.repoDir, "features.jsonl.gz")]
+  ];
+  const run = (step, output, exec, partialOn = null) => {
+    deps.log(`${step} ${repo}`);
+    const started = deps.now();
+    const result2 = exec(join11(paths.logs, `${step}.log`));
+    const status = result2.exitCode === 0 && existsSync8(output) ? "done" : result2.exitCode === partialOn ? "partial" : "failed";
+    state2.steps[step] = {
+      status,
+      wall_ms: (state2.steps[step]?.status === "partial" ? state2.steps[step].wall_ms : 0) + (deps.now() - started),
+      exit_code: result2.exitCode,
+      at: stamp(),
+      ...status === "done" ? {} : { detail: result2.stderrTail.slice(-400) }
+    };
+    save();
+    return status;
+  };
+  for (const [step, args, output] of collect) {
+    if (finished(step, output)) continue;
+    if (run(step, output, (log) => deps.runCli(args, log)) !== "done")
+      return { exitCode: 1, state: state2 };
+    for (const later2 of SCORED_REPORT_STEPS.slice(
+      SCORED_REPORT_STEPS.indexOf(step) + 1
+    ))
+      delete state2.steps[later2];
+    save();
+  }
+  if (!finished("score", paths.scores)) {
+    const readHeader = () => {
+      if (!existsSync8(paths.scores)) return null;
+      const file = JSON.parse(readFileSync8(paths.scores, "utf8"));
+      return { header: file.header, rows: file.rows.length };
+    };
+    const hasCache = existsSync8(paths.scoreCache) && readdirSync3(paths.scoreCache).length > 0;
+    for (; ; ) {
+      const before = readHeader();
+      const passCap = before ? Math.max(0, opts.capUsd - (before.header.spend?.window_usd ?? 0)) : hasCache ? 0 : opts.capUsd;
+      const status = run(
+        "score",
+        paths.scores,
+        (log) => deps.runScorer([
+          "--repo",
+          repo,
+          "--visibility",
+          plan.visibility,
+          ...opts.consent ? ["--consent", opts.consent] : [],
+          "--corpus",
+          paths.corpus,
+          "--model",
+          opts.model,
+          "--from",
+          scorerWindow.from,
+          "--until",
+          scorerWindow.until,
+          "--cache-dir",
+          paths.scoreCache,
+          "--cap-usd",
+          String(passCap),
+          "--out",
+          paths.scores
+        ], log),
+        2
+      );
+      const after = status === "failed" ? null : readHeader();
+      if (after) {
+        const paid = after.header.spend?.window_usd ?? 0;
+        state2.scoring = {
+          scores_sha256: sha256File(paths.scores),
+          rows: after.rows,
+          spent_usd: paid,
+          window_usd: paid,
+          model_file_sha256: after.header.model_file_sha256 ?? null
+        };
+        save();
+        if (paid > opts.capUsd + 1e-9) {
+          deps.log(
+            `scoring has cost $${paid.toFixed(2)}, over the $${opts.capUsd} cap; nothing more is requested`
+          );
+          return { exitCode: 2, state: state2 };
+        }
+      }
+      if (status === "done") break;
+      if (status === "failed" || !after) return { exitCode: 1, state: state2 };
+      const left = opts.capUsd - (after.header.spend?.window_usd ?? 0);
+      const progressed = !before || (after.header.unresolved_readings ?? 0) < (before.header.unresolved_readings ?? Infinity);
+      const reservation = after.header.spend?.reservation_usd_per_row ?? 0;
+      if (!progressed || reservation <= 0 || left < reservation) {
+        deps.log(
+          `scoring stopped at the $${opts.capUsd} cap with ${after.header.unresolved_readings ?? "?"} readings left; a higher --cap-usd with the same --out resumes it`
+        );
+        return { exitCode: 2, state: state2 };
+      }
+    }
+    delete state2.steps.report;
+    save();
+  }
+  if (opts.report === false) return { exitCode: 0, state: state2 };
+  if (!finished("report", paths.report)) {
+    const args = scoredReportScanArgs({
+      repo,
+      asOf,
+      lookbackDays: plan.lookback_days,
+      minAgeDays: plan.min_age_days ?? 0,
+      maxPrs,
+      scores: paths.scores,
+      scoresSha256: sha256File(paths.scores),
+      exclusionArgs: opts.exclusionArgs,
+      out: paths.report,
+      // A scan of 2,000 PRs takes minutes of GitHub calls: a failed one resumes.
+      stateDir: join11(opts.outDir, "scan-state")
+    });
+    if (run("report", paths.report, (log) => deps.runCli(args, log)) !== "done")
+      return { exitCode: 1, state: state2 };
+  }
+  return { exitCode: 0, state: state2 };
+}
+
 // src/example-reports/review.ts
-var EXAMPLE_REVIEW_VERSION = "0.2.0";
+var EXAMPLE_REVIEW_VERSION = "0.3.0";
 var APPROVED_PHRASES = [/possible defect revert(?: \(lower confidence\))?/gi];
 var HARD_COPY_RULES = [
+  {
+    rule: "gate_pass_claim",
+    pattern: /\b(?:pass(?:ed|es|ing)?|clear(?:ed|s|ing)?|met|meets)\b[^.!?]{0,40}\b(?:pre[- ]?registered (?:evaluation )?gate|benchmark gate|the gate)\b|\b(?:pre[- ]?registered (?:evaluation )?gate|benchmark gate|the gate)\b[^.!?]{0,30}\b(?:pass(?:ed|es)?|clear(?:ed|s)?|was met)\b/gi
+  },
+  {
+    rule: "outcome_training_ranking_claim",
+    pattern: /\b(?:outcome (?:data|training)|train(?:ed|ing) on (?:real )?outcomes|learn(?:ed|ing|s)? from (?:real )?outcomes)\b[^.!?]{0,85}\b(?:rank(?:s|ed|ing)?|lift|outperform\w*|beat\w*|edge|lead|sharper)\b|\b(?:rank(?:s|ed|ing)?|lift|outperform\w*|beat\w*|edge|lead|sharper)\b[^.!?]{0,85}\b(?:outcome training|train(?:ed|ing) on (?:real )?outcomes|learn(?:ed|ing|s)? from (?:real )?outcomes)\b/gi
+  },
   {
     // §5.1: never say judge, grade, evaluate or review about what the model does.
     rule: "model_action_verb",
     pattern: /\b(?:hokusai|rework risk|the model|our model|the score|this score|the prediction)\b[^.!?\n]{0,40}?\b(?:judg(?:e|es|ed|ing|ment)|grad(?:e|es|ed|ing)|evaluat(?:e|es|ed|ing|ion)|review(?:s|ed|ing)?)\b/gi
   },
   // §2: "Arbiter" is the internal codename only.
+  { rule: "outcome_data_boost_claim", pattern: /\b(?:real |observed )?outcomes?\s+(?:(?:data|labels)\s+)?(?:improv\w*|boost\w*|lift\w*|driv\w*|drove|power\w*)[^.!?]{0,35}\b(?:rank\w*|precision|capture|performance|lead|edge)\b/gi },
   { rule: "internal_name", pattern: /\barbiter\b/gi },
   // §3: never expose raw label names.
   { rule: "raw_label_name", pattern: /\b(?:substantially_rewritten|substantially rewritten|followup|follow-up label|survival|survived)\b/gi },
@@ -17727,7 +18451,11 @@ function firstDifference(a, b, path4 = "$") {
   }
   return path4;
 }
+function isExampleReportV2(value) {
+  return typeof value === "object" && value !== null && "schema_version" in value && value.schema_version === ARBITER_REPORT_V2_SCHEMA_VERSION;
+}
 function reviewExampleReport(input) {
+  if (isExampleReportV2(input.report)) return reviewV2(input);
   const checks = [];
   const borderline = [];
   const add2 = (code, passed, detail) => checks.push(detail === void 0 ? { code, passed } : { code, passed, detail });
@@ -17826,22 +18554,135 @@ function reviewExampleReport(input) {
     borderline.push(`agent attribution coverage ${agentRate} is within 0.1 of the floor ${p.min_agent_coverage}`);
   return finish();
 }
+function reviewV2(input) {
+  const checks = [];
+  const borderline = [];
+  const add2 = (code, passed, detail) => {
+    checks.push(passed || detail === void 0 ? { code, passed } : { code, passed, detail });
+  };
+  const finish = () => {
+    const passed = checks.every((check) => check.passed);
+    return { review_version: EXAMPLE_REVIEW_VERSION, repo: input.expectedRepo, passed, borderline: passed && borderline.length > 0, checks, borderline_reasons: borderline };
+  };
+  const valid = validateArbiterReportV2(input.report);
+  add2("schema_valid", valid.ok, valid.ok ? void 0 : valid.errors.slice(0, 5).map((e) => `${e.path}: ${e.code}`).join("; "));
+  if (!valid.ok) return finish();
+  const report = valid.value;
+  const retro = report.retrospective;
+  const policy2 = DEFAULT_REPORT_POLICY;
+  const repo = `${report.repo.owner}/${report.repo.name}`;
+  const heads = new Map(retro.heads.map((head2) => [head2.head_ref, head2]));
+  const calibrations = retro.calibrations.filter((calibration2) => calibration2.status === "available");
+  const shown = retro.results.filter((r) => r.segment === "all" && r.period === "all" && r.status === "shown");
+  add2("real_data", report.data_origin === "scan" && repoKey(report.repo.owner) !== "hokusai-fixtures", "requires a real scan");
+  add2("repo_matches_candidate", repoKey(repo) === repoKey(input.expectedRepo), `payload is ${repo}`);
+  add2("prs_found", report.coverage.prs_enumerated >= policy2.min_cell_n, `scan found ${report.coverage.prs_enumerated} PRs`);
+  add2("retrospective_present", shown.length > 0, "no all-PR retrospective result clears the outcome floor");
+  add2("not_training_repo", !input.exclusion.hasHeldOutRepo(repo) && retro.heads.every((head2) => {
+    const { training } = head2;
+    return training.split === "time_split" && (!input.exclusion.hasCorpusRepo(repo) || input.exclusion.hasHoldoutList) || training.repo_membership === "excluded" && !input.exclusion.hasCorpusRepo(repo);
+  }), "repository is held out or lacks a required time split");
+  add2("out_of_sample_provenance", retro.heads.length > 0 && retro.heads.every((head2) => head2.training.dataset_version !== null || head2.training.dataset_sha256 !== null), "missing fitted-model or dataset provenance");
+  add2("threshold_consistent", calibrations.length > 0, "no available calibration");
+  const periodsComplete = calibrations.every((calibration2) => {
+    const head2 = heads.get(calibration2.head_ref);
+    const required = head2?.reader ? ["all", "after_reader_cutoff"] : ["all"];
+    return required.every((period) => retro.results.some((r) => r.calibration_ref === calibration2.calibration_ref && r.period === period && r.segment === "all"));
+  });
+  const { min_local_calibration_labels, ...basePolicy } = report.policy;
+  void min_local_calibration_labels;
+  add2("policy_is_default", isDeepStrictEqual(basePolicy, policy2), `policy ${report.policy.policy_version} differs from the default floors`);
+  const inconsistent = retro.results.find((result2) => {
+    const calibration2 = calibrations.find((c) => c.calibration_ref === result2.calibration_ref);
+    const head2 = calibration2 && heads.get(calibration2.head_ref);
+    if (!head2) return true;
+    const { target: target2, horizon_days, calibration_ref, segment, period } = result2;
+    return !isDeepStrictEqual(result2, buildRetrospectiveResult(report.prs, { target: target2, horizon_days, calibration_ref, segment, period }, policy2, head2.reader?.knowledge_cutoff ?? null));
+  });
+  add2("suppression_consistent", periodsComplete && !inconsistent, !periodsComplete ? "an available calibration is missing an all-PR result or cutoff period" : inconsistent && `result differs from policy: ${inconsistent.calibration_ref}/${inconsistent.segment}/${inconsistent.period}`);
+  const again = validateArbiterReportV2(input.rescan);
+  const diff = again.ok ? firstDifference(withoutVolatile(again.value), withoutVolatile(report)) : "missing or invalid re-scan";
+  add2("rescan_reproduces", diff === null, `re-scan differs: ${diff}`);
+  let consentProblem = input.repoVisibility === "public" ? null : "repository visibility or owner consent is missing";
+  if (input.repoVisibility === "private" && input.consentRecord) {
+    try {
+      checkConsentRecord(repo, input.consentRecord);
+      consentProblem = null;
+    } catch (error) {
+      consentProblem = error.message;
+    }
+  }
+  add2("repository_consent", consentProblem === null, consentProblem ?? void 0);
+  const page = input.pageText ?? "";
+  const displayedThresholds = [...page.matchAll(/\bflag threshold\s+(?:score\s*(?:≥|>=)\s*)?(\d+(?:\.\d+)?%?)(?![\d.%])/gi)].map((match) => match[1]);
+  const thresholdShown = calibrations.length > 0 && calibrations.every(({ threshold }) => {
+    if (threshold === null) return false;
+    const formatted = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 6 }).format(threshold.value);
+    return displayedThresholds.some((value) => value === formatted || value === String(threshold.value));
+  });
+  add2("threshold_shown", thresholdShown, "the rendered report must label each score threshold");
+  add2("reader_shown", retro.heads.length > 0 && retro.heads.every((head2) => page.includes(head2.head_version) && head2.reader && page.includes(head2.reader.model)), "the rendered report must name the model version and frontier reader");
+  const cutoffBlocks = page.split(/PRs merged after the reader['’]s cutoff/i).slice(1);
+  const cutoffResults = retro.results.filter((r) => r.period === "after_reader_cutoff" && r.segment === "all");
+  const dateFormat = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
+  const cutoffShown = cutoffResults.length > 0 && cutoffResults.every((result2) => {
+    const calibration2 = calibrations.find((c) => c.calibration_ref === result2.calibration_ref);
+    const date2 = calibration2 && heads.get(calibration2.head_ref)?.reader?.knowledge_cutoff;
+    if (!date2) return false;
+    const i = cutoffBlocks.findIndex((text) => {
+      const nearby = text.slice(0, 350);
+      if (!nearby.slice(0, 45).includes(date2) && !nearby.slice(0, 45).includes(dateFormat.format(new Date(date2)))) return false;
+      const suppressed = /^.{0,55}too few events after the cutoff/i.test(nearby);
+      return result2.status === "suppressed" ? suppressed : !suppressed && /reverted or explicitly repaired within 30 days/i.test(nearby);
+    });
+    if (i < 0) return false;
+    cutoffBlocks.splice(i, 1);
+    return true;
+  });
+  add2("reader_cutoff_shown", cutoffShown, "show each post-cutoff result or its insufficient-outcomes state");
+  const splitShown = retro.heads.every(({ training }) => training.split === "leave_repo_out" ? /leave[- ]repo[- ]out/i.test(page) : /time split/i.test(page) && (page.includes(training.labels_observed_by.slice(0, 10)) || page.includes(dateFormat.format(new Date(training.labels_observed_by)))));
+  const discloseConsent = input.repoVisibility !== "private" || /owner['’]s consent/i.test(page);
+  const copy = checkCopy(page);
+  add2(
+    "copy_vocabulary",
+    !!page && splitShown && discloseConsent && copy.hard.length === 0,
+    !page ? "no rendered page supplied" : !splitShown ? "out-of-sample split is missing from the page" : !discloseConsent ? "the private report must disclose owner consent" : copy.hard.slice(0, 5).map((f) => f.rule).join(", ")
+  );
+  for (const finding of copy.soft) borderline.push(`copy ${finding.rule}: "${finding.match}"`);
+  const v = input.expectedVersions;
+  add2(
+    "versions_recorded",
+    (!v?.scanner || v.scanner === report.scan.scanner.version) && (!v?.labeller_version || v.labeller_version === report.scan.contracts.labeller_version) && (!v?.head_version || retro.heads.every((head2) => head2.head_version === v.head_version)),
+    "payload versions differ from the batch pins"
+  );
+  for (const result2 of shown) {
+    if (result2.counts.positive < 1.5 * policy2.min_reworked_for_retrospective)
+      borderline.push(`${result2.calibration_ref}: ${result2.counts.positive} outcomes near the retrospective floor`);
+    for (const [name, cell3] of Object.entries({ precision: result2.precision, recall: result2.recall, flag_rate: result2.flag_rate, base_rate: result2.base_rate }))
+      if (!cell3.suppressed && cell3.n < 2 * policy2.min_cell_n)
+        borderline.push(`${result2.calibration_ref}: ${name} denominator near the cell floor`);
+  }
+  const agentRate = report.coverage.attribution.agent.rate;
+  if (agentRate >= policy2.min_agent_coverage && agentRate < policy2.min_agent_coverage + 0.1)
+    borderline.push(`agent attribution coverage ${agentRate} near the floor`);
+  return finish();
+}
 
 // src/example-reports/batch.ts
 var EXAMPLE_BATCH_VERSION = "0.2.0";
 var repoSlug = (repo) => repo.replace("/", "__");
 function runExampleBatch(opts, deps) {
-  mkdirSync6(opts.outDir, { recursive: true });
-  const statePath = join11(opts.outDir, "batch-state.json");
-  const runPath = join11(opts.outDir, "run.json");
-  const state2 = existsSync8(statePath) ? JSON.parse(readFileSync8(statePath, "utf8")) : { batch_version: EXAMPLE_BATCH_VERSION, batch: opts.batch, as_of: opts.asOf, repos: {} };
+  mkdirSync7(opts.outDir, { recursive: true });
+  const statePath = join12(opts.outDir, "batch-state.json");
+  const runPath = join12(opts.outDir, "run.json");
+  const state2 = existsSync9(statePath) ? JSON.parse(readFileSync9(statePath, "utf8")) : { batch_version: EXAMPLE_BATCH_VERSION, batch: opts.batch, as_of: opts.asOf, repos: {} };
   if (state2.batch !== opts.batch || state2.as_of !== opts.asOf) {
     throw new Error(`${statePath} belongs to batch ${state2.batch} as of ${state2.as_of}; use a new --out for ${opts.batch} as of ${opts.asOf}`);
   }
-  const save = () => writeFileSync6(statePath, `${JSON.stringify(state2, null, 2)}
+  const save = () => writeFileSync7(statePath, `${JSON.stringify(state2, null, 2)}
 `);
   save();
-  writeFileSync6(runPath, `${JSON.stringify({ batch_version: EXAMPLE_BATCH_VERSION, batch: opts.batch, as_of: opts.asOf, ...opts.runInfo }, null, 2)}
+  writeFileSync7(runPath, `${JSON.stringify({ batch_version: EXAMPLE_BATCH_VERSION, batch: opts.batch, as_of: opts.asOf, ...opts.runInfo }, null, 2)}
 `);
   const roles = new Set(opts.roles ?? ["primary"]);
   const eligible = new Map(opts.probe.results.map((r) => [r.repo.toLowerCase(), r.eligible]));
@@ -17855,14 +18696,14 @@ function runExampleBatch(opts, deps) {
       save();
       continue;
     }
-    const dir = join11(opts.outDir, repoSlug(repo));
-    mkdirSync6(dir, { recursive: true });
-    const paths = { scan: join11(dir, "report.json"), rescan: join11(dir, "rescan.json"), review: join11(dir, "review.json") };
+    const dir = join12(opts.outDir, repoSlug(repo));
+    mkdirSync7(dir, { recursive: true });
+    const paths = { scan: join12(dir, "report.json"), rescan: join12(dir, "rescan.json"), review: join12(dir, "review.json") };
     let scored;
     if (deps.runScore) {
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`score ${repo}`);
-      const outcome2 = deps.runScore(repo, opts.asOf, join11(dir, "scored"), opts.force === true);
+      const outcome2 = deps.runScore(repo, opts.asOf, join12(dir, "scored"), opts.force === true);
       const previous = rs.steps.score?.scores_sha256;
       const sha2 = outcome2.scored?.scoresSha256;
       rs.steps.score = { status: outcome2.status, wall_ms: outcome2.wallMs, cost_usd: outcome2.costUsd, ...sha2 ? { scores_sha256: sha2 } : {}, at: stamp(), ...outcome2.detail ? { detail: outcome2.detail.slice(-400) } : {} };
@@ -17882,22 +18723,32 @@ function runExampleBatch(opts, deps) {
       rs.steps.score = { status: "unavailable", detail: "no model configured: pass --model, --pipeline-dir and --cap-usd", at: stamp() };
     }
     for (const step of opts.rescan === false ? ["scan"] : ["scan", "rescan"]) {
-      if (!opts.force && rs.steps[step]?.status === "done" && existsSync8(paths[step])) continue;
+      if (!opts.force && rs.steps[step]?.status === "done" && existsSync9(paths[step])) continue;
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`${step} ${repo}`);
       const started = deps.now();
-      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored, { stateDir: join11(dir, `${step}-state`), logPath: join11(dir, "logs", `${step}.log`) });
-      const ok = result2.exitCode === 0 && existsSync8(paths[step]);
+      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored, { stateDir: join12(dir, `${step}-state`), logPath: join12(dir, "logs", `${step}.log`) });
+      const ok = result2.exitCode === 0 && existsSync9(paths[step]);
       rs.steps[step] = { status: ok ? "done" : "failed", wall_ms: deps.now() - started, exit_code: result2.exitCode, at: stamp(), ...ok ? {} : { detail: result2.stderrTail.slice(-400) } };
       save();
       if (!ok) break;
     }
-    rs.steps.render = { status: "unavailable", detail: "the report section is HOK-2828", at: stamp() };
+    const pagePath = join12(dir, "report.html");
+    const pageText = existsSync9(pagePath) ? htmlToText(readFileSync9(pagePath, "utf8")) : void 0;
+    rs.steps.render = pageText === void 0 ? { status: "unavailable", detail: "no staged report.html saved", at: stamp() } : { status: "done", at: stamp() };
     if (rs.steps.scan?.status === "done") {
       const started = deps.now();
-      const read = (p) => existsSync8(p) ? JSON.parse(readFileSync8(p, "utf8")) : void 0;
-      const review = reviewExampleReport({ report: read(paths.scan), rescan: read(paths.rescan), expectedRepo: repo, exclusion: opts.exclusion, expectedVersions: { scanner: opts.versions.scanner } });
-      writeFileSync6(paths.review, `${JSON.stringify(review, null, 2)}
+      const read = (p) => existsSync9(p) ? JSON.parse(readFileSync9(p, "utf8")) : void 0;
+      const review = reviewExampleReport({
+        report: read(paths.scan),
+        rescan: read(paths.rescan),
+        expectedRepo: repo,
+        exclusion: opts.exclusion,
+        expectedVersions: { scanner: opts.versions.scanner },
+        ...pageText !== void 0 ? { pageText } : {},
+        ...scored?.repoVisibility ? { repoVisibility: scored.repoVisibility } : {}
+      });
+      writeFileSync7(paths.review, `${JSON.stringify(review, null, 2)}
 `);
       rs.steps.review = { status: "done", wall_ms: deps.now() - started, at: stamp() };
       rs.review = { passed: review.passed, borderline: review.borderline, borderline_reasons: review.borderline_reasons, failed: review.checks.filter((c) => !c.passed).map((c) => c.code) };
@@ -17927,7 +18778,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs as parseArgs4 } from "node:util";
 
 // src/example-reports/select.ts
-var REPO2 = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+var REPO3 = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 function parseExampleManifest(value, minReworked) {
   const m = value;
   const fail2 = (why) => {
@@ -17953,7 +18804,7 @@ function parseExampleManifest(value, minReworked) {
   if (!Array.isArray(m.candidates) || m.candidates.length === 0) fail2("candidates missing");
   const seen = /* @__PURE__ */ new Set();
   for (const c of m.candidates) {
-    if (typeof c?.repo !== "string" || !REPO2.test(c.repo)) fail2(`bad candidate repo ${JSON.stringify(c?.repo)}`);
+    if (typeof c?.repo !== "string" || !REPO3.test(c.repo)) fail2(`bad candidate repo ${JSON.stringify(c?.repo)}`);
     if (seen.has(repoKey(c.repo))) fail2(`duplicate candidate ${c.repo}`);
     seen.add(repoKey(c.repo));
     if (typeof c.batch !== "string" || !c.batch) fail2(`candidate ${c.repo} has no batch`);
@@ -17981,440 +18832,18 @@ var TrainingExclusion = class {
     return this.repos.size + this.hashes.size;
   }
   has(repo) {
-    if (this.repos.has(repoKey(repo))) return true;
+    return this.hasCorpusRepo(repo) || this.hasHeldOutRepo(repo);
+  }
+  hasCorpusRepo(repo) {
+    return this.repos.has(repoKey(repo));
+  }
+  get hasHoldoutList() {
+    return this.hashes.size > 0;
+  }
+  hasHeldOutRepo(repo) {
     return this.salt !== null && this.hashes.has(hashRepo(this.salt, repo));
   }
 };
-
-// src/scored-report/run.ts
-import { createHash as createHash11 } from "node:crypto";
-import {
-  existsSync as existsSync9,
-  readdirSync as readdirSync3,
-  mkdirSync as mkdirSync7,
-  readFileSync as readFileSync9,
-  writeFileSync as writeFileSync7
-} from "node:fs";
-import { join as join12 } from "node:path";
-var SCORED_REPORT_VERSION = "0.1.0";
-var SCORED_REPORT_STEPS = [
-  "plan",
-  "enumerate",
-  "backfill",
-  "ci",
-  "evidence",
-  "timeline",
-  "extract",
-  "score",
-  "report"
-];
-var SCORED_REPORT_TARGET = "cr-0.2.0";
-var SCORED_REPORT_HORIZON_DAYS = 30;
-var SCORED_REPORT_DEFAULTS = Object.freeze({
-  lookbackDays: 365,
-  maxPrs: 2e3,
-  /** What `hokusai-scan report-scored` uses: the window ends one horizon before the clock. */
-  minAgeDays: SCORED_REPORT_HORIZON_DAYS
-});
-var DAY_MS3 = 864e5;
-var REPO3 = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
-var ScoredReportRefusal = class extends Error {
-  constructor(code, message) {
-    super(message);
-    this.code = code;
-    this.name = "ScoredReportRefusal";
-  }
-  code;
-};
-var scoredReportPaths = (outDir, repo) => {
-  const corpus = join12(outDir, "corpus");
-  return {
-    state: join12(outDir, "scored-report-state.json"),
-    manifest: join12(outDir, "manifest.json"),
-    corpus,
-    repoDir: join12(corpus, repo.replace("/", "__")),
-    scoreCache: join12(outDir, "score-cache"),
-    scores: join12(outDir, "scores.json"),
-    report: join12(outDir, "report.json"),
-    /** One file per step, `<step>.log`: the step's whole stderr, every run appended. */
-    logs: join12(outDir, "logs")
-  };
-};
-function scoredReportWindow(asOf, plan) {
-  const asOfSeconds = Math.floor(Date.parse(asOf) / 1e3);
-  const second = (s) => new Date(s * 1e3).toISOString().replace(".000Z", "Z");
-  return {
-    from: second(asOfSeconds - plan.lookback_days * 86400),
-    until: second(asOfSeconds - (plan.min_age_days ?? 0) * 86400 + 1)
-  };
-}
-function chooseLookback(maxDays, maxPrs, count, minDays = 1) {
-  const whole = count(maxDays);
-  if (whole <= maxPrs) return { days: maxDays, prs: whole };
-  let low = minDays;
-  let lowCount = count(minDays);
-  let high = maxDays;
-  while (high - low > 1) {
-    const mid = Math.floor((low + high) / 2);
-    const n = count(mid);
-    if (n <= maxPrs) {
-      low = mid;
-      lowCount = n;
-    } else high = mid;
-  }
-  return { days: low, prs: lowCount };
-}
-function checkConsentRecord(repo, bytes) {
-  let record;
-  try {
-    record = JSON.parse(bytes);
-  } catch {
-    throw new ScoredReportRefusal(
-      "consent_invalid",
-      "the consent record is not valid JSON"
-    );
-  }
-  const r = record;
-  if (!record || typeof record !== "object" || ["who", "repo", "when", "disclosure_version"].some(
-    (key) => typeof r[key] !== "string" || !r[key].trim()
-  ))
-    throw new ScoredReportRefusal(
-      "consent_invalid",
-      "the consent record needs who, repo, when and disclosure_version"
-    );
-  if (repoKey(r.repo) !== repoKey(repo))
-    throw new ScoredReportRefusal(
-      "consent_invalid",
-      "the consent record is for another repository"
-    );
-  if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(r.when) || !Number.isFinite(Date.parse(r.when)))
-    throw new ScoredReportRefusal(
-      "consent_invalid",
-      "the consent record needs an ISO 8601 time with an offset"
-    );
-}
-function scoredReportScanArgs(input) {
-  return [
-    // The corpus steps follow the default branch, so the scan runs in direct mode over the same merges.
-    "report",
-    input.repo,
-    "--integration-mode",
-    "direct",
-    "--as-of",
-    input.asOf,
-    "--lookback-days",
-    String(input.lookbackDays),
-    // The scan otherwise clamps a longer window to 730 days and reports on part of the scores.
-    "--max-lookback-days",
-    String(Math.max(730, input.lookbackDays)),
-    ...input.minAgeDays ? ["--min-age-days", String(input.minAgeDays)] : [],
-    "--max-prs",
-    String(input.maxPrs),
-    "--report-v2",
-    "--retrospective-scores",
-    input.scores,
-    "--retrospective-scores-sha256",
-    input.scoresSha256,
-    "--retrospective-target",
-    input.target ?? SCORED_REPORT_TARGET,
-    "--retrospective-horizon",
-    String(input.horizonDays ?? SCORED_REPORT_HORIZON_DAYS),
-    ...input.exclusionArgs,
-    "--out",
-    input.out,
-    ...input.stateDir ? ["--state-dir", input.stateDir] : ["--no-state"],
-    "--wait-on-rate-limit"
-  ];
-}
-var sha256File = (path4) => createHash11("sha256").update(readFileSync9(path4)).digest("hex");
-function runScoredReport(opts, deps) {
-  const repo = opts.repo;
-  if (!REPO3.test(repo))
-    throw new ScoredReportRefusal(
-      "invalid_repo",
-      "expected a GitHub owner/name"
-    );
-  const asOfMs = Date.parse(opts.asOf);
-  const lookbackDays = opts.lookbackDays ?? SCORED_REPORT_DEFAULTS.lookbackDays;
-  const maxPrs = opts.maxPrs ?? SCORED_REPORT_DEFAULTS.maxPrs;
-  const minAgeDays = opts.minAgeDays ?? 0;
-  if (!Number.isFinite(asOfMs))
-    throw new ScoredReportRefusal(
-      "invalid_option",
-      "as-of must be an ISO 8601 time"
-    );
-  if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || !Number.isInteger(maxPrs) || maxPrs < 1 || !Number.isInteger(minAgeDays) || minAgeDays < 0 || minAgeDays >= lookbackDays)
-    throw new ScoredReportRefusal(
-      "invalid_option",
-      "lookback days and max PRs must be positive whole numbers, and the minimum age a whole number of days shorter than the lookback"
-    );
-  if (!Number.isFinite(opts.capUsd) || opts.capUsd < 0)
-    throw new ScoredReportRefusal(
-      "invalid_option",
-      "the spending cap must be a non-negative number of dollars"
-    );
-  const asOf = new Date(asOfMs).toISOString();
-  if (opts.exclusion.size === 0)
-    throw new ScoredReportRefusal(
-      "membership_unverifiable",
-      "no training exclusion list was supplied, so the repository cannot be shown to be unseen"
-    );
-  if (opts.exclusion.has(repo))
-    throw new ScoredReportRefusal(
-      "in_training_or_holdout",
-      `${repo} is in the training or held-out data and cannot be reported as unseen`
-    );
-  mkdirSync7(opts.outDir, { recursive: true });
-  if (deps.insideGitWorkTree(opts.outDir))
-    throw new ScoredReportRefusal(
-      "out_inside_git",
-      "--out holds PR text and must be outside any git work tree"
-    );
-  const paths = scoredReportPaths(opts.outDir, repo);
-  const requested = {
-    lookback_days: lookbackDays,
-    min_age_days: minAgeDays,
-    max_prs: maxPrs,
-    target: SCORED_REPORT_TARGET,
-    horizon_days: SCORED_REPORT_HORIZON_DAYS
-  };
-  const state2 = existsSync9(paths.state) ? JSON.parse(readFileSync9(paths.state, "utf8")) : {
-    version: SCORED_REPORT_VERSION,
-    repo,
-    as_of: asOf,
-    requested,
-    plan: null,
-    steps: {},
-    scoring: null,
-    totals: { wall_ms: 0, cost_usd: 0 }
-  };
-  if (repoKey(state2.repo) !== repoKey(repo) || state2.as_of !== asOf || // A state file written before the window could end early has no minimum age: 0.
-  JSON.stringify(
-    { ...state2.requested, min_age_days: state2.requested.min_age_days ?? 0 },
-    Object.keys(requested).sort()
-  ) !== JSON.stringify(requested, Object.keys(requested).sort()))
-    throw new ScoredReportRefusal(
-      "state_mismatch",
-      `${paths.state} belongs to ${state2.repo} as of ${state2.as_of} with other settings; use a new --out`
-    );
-  const save = () => {
-    state2.totals = {
-      wall_ms: Object.values(state2.steps).reduce(
-        (sum, step) => sum + step.wall_ms,
-        0
-      ),
-      cost_usd: state2.scoring?.spent_usd ?? 0
-    };
-    writeFileSync7(paths.state, `${JSON.stringify(state2, null, 2)}
-`);
-  };
-  const stamp = () => new Date(deps.now()).toISOString();
-  const finished = (step, output) => !opts.force && state2.steps[step]?.status === "done" && existsSync9(output);
-  if (!state2.plan || !finished("plan", paths.manifest)) {
-    const started = deps.now();
-    const visibility = deps.visibility(repo);
-    if (visibility === "private") {
-      if (!opts.consent)
-        throw new ScoredReportRefusal(
-          "consent_required",
-          `${repo} is private: scoring sends PR text to a model provider and needs the owner's consent record (--consent)`
-        );
-      let bytes;
-      try {
-        bytes = readFileSync9(opts.consent, "utf8");
-      } catch {
-        throw new ScoredReportRefusal(
-          "consent_invalid",
-          "the consent record cannot be read"
-        );
-      }
-      checkConsentRecord(repo, bytes);
-    }
-    const until = new Date(asOfMs - minAgeDays * DAY_MS3);
-    const chosen = state2.plan ? { days: state2.plan.lookback_days, prs: state2.plan.merged_prs_in_window } : chooseLookback(
-      lookbackDays,
-      maxPrs,
-      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS3), until),
-      minAgeDays + 1
-    );
-    if (chosen.days < lookbackDays)
-      deps.log(
-        `window shortened to start ${chosen.days} days back: from ${lookbackDays} days back it holds more than ${maxPrs} merged PRs`
-      );
-    const manifest = oneRepoManifest(repo, {
-      from: new Date(asOfMs - chosen.days * DAY_MS3),
-      until
-    });
-    writeFileSync7(paths.manifest, `${JSON.stringify(manifest, null, 2)}
-`);
-    state2.plan = {
-      visibility,
-      lookback_days: chosen.days,
-      min_age_days: minAgeDays,
-      merged_prs_in_window: chosen.prs,
-      collect_from: `${manifest.window.merged_from}T00:00:00Z`,
-      collect_until: `${manifest.window.merged_until}T00:00:00Z`
-    };
-    state2.steps.plan = {
-      status: "done",
-      wall_ms: deps.now() - started,
-      at: stamp()
-    };
-    save();
-  }
-  const plan = state2.plan;
-  const scorerWindow = scoredReportWindow(state2.as_of, plan);
-  if (plan.visibility === "private" && !opts.consent)
-    throw new ScoredReportRefusal(
-      "consent_required",
-      `${repo} is private: scoring needs the owner's consent record (--consent)`
-    );
-  const corpusArgs = [
-    "--manifest",
-    paths.manifest,
-    "--cache-dir",
-    paths.corpus,
-    "--repo",
-    repo
-  ];
-  const features = (step) => [
-    "corpus-features",
-    ...corpusArgs,
-    "--step",
-    step,
-    "--ci-capture-from",
-    plan.collect_from
-  ];
-  const collect = [
-    [
-      "enumerate",
-      ["corpus-enumerate", ...corpusArgs],
-      join12(paths.repoDir, "enumeration.json")
-    ],
-    [
-      "backfill",
-      ["corpus-backfill", ...corpusArgs],
-      join12(paths.repoDir, "repo.git")
-    ],
-    ["ci", features("ci"), paths.repoDir],
-    ["evidence", features("evidence"), join12(paths.repoDir, "feature-evidence")],
-    ["timeline", features("timeline"), join12(paths.repoDir, "feature-evidence")],
-    ["extract", features("extract"), join12(paths.repoDir, "features.jsonl.gz")]
-  ];
-  const run = (step, output, exec, partialOn = null) => {
-    deps.log(`${step} ${repo}`);
-    const started = deps.now();
-    const result2 = exec(join12(paths.logs, `${step}.log`));
-    const status = result2.exitCode === 0 && existsSync9(output) ? "done" : result2.exitCode === partialOn ? "partial" : "failed";
-    state2.steps[step] = {
-      status,
-      wall_ms: (state2.steps[step]?.status === "partial" ? state2.steps[step].wall_ms : 0) + (deps.now() - started),
-      exit_code: result2.exitCode,
-      at: stamp(),
-      ...status === "done" ? {} : { detail: result2.stderrTail.slice(-400) }
-    };
-    save();
-    return status;
-  };
-  for (const [step, args, output] of collect) {
-    if (finished(step, output)) continue;
-    if (run(step, output, (log) => deps.runCli(args, log)) !== "done")
-      return { exitCode: 1, state: state2 };
-    for (const later2 of SCORED_REPORT_STEPS.slice(
-      SCORED_REPORT_STEPS.indexOf(step) + 1
-    ))
-      delete state2.steps[later2];
-    save();
-  }
-  if (!finished("score", paths.scores)) {
-    const readHeader = () => {
-      if (!existsSync9(paths.scores)) return null;
-      const file = JSON.parse(readFileSync9(paths.scores, "utf8"));
-      return { header: file.header, rows: file.rows.length };
-    };
-    const hasCache = existsSync9(paths.scoreCache) && readdirSync3(paths.scoreCache).length > 0;
-    for (; ; ) {
-      const before = readHeader();
-      const passCap = before ? Math.max(0, opts.capUsd - (before.header.spend?.window_usd ?? 0)) : hasCache ? 0 : opts.capUsd;
-      const status = run(
-        "score",
-        paths.scores,
-        (log) => deps.runScorer([
-          "--repo",
-          repo,
-          "--visibility",
-          plan.visibility,
-          ...opts.consent ? ["--consent", opts.consent] : [],
-          "--corpus",
-          paths.corpus,
-          "--model",
-          opts.model,
-          "--from",
-          scorerWindow.from,
-          "--until",
-          scorerWindow.until,
-          "--cache-dir",
-          paths.scoreCache,
-          "--cap-usd",
-          String(passCap),
-          "--out",
-          paths.scores
-        ], log),
-        2
-      );
-      const after = status === "failed" ? null : readHeader();
-      if (after) {
-        const paid = after.header.spend?.window_usd ?? 0;
-        state2.scoring = {
-          scores_sha256: sha256File(paths.scores),
-          rows: after.rows,
-          spent_usd: paid,
-          window_usd: paid,
-          model_file_sha256: after.header.model_file_sha256 ?? null
-        };
-        save();
-        if (paid > opts.capUsd + 1e-9) {
-          deps.log(
-            `scoring has cost $${paid.toFixed(2)}, over the $${opts.capUsd} cap; nothing more is requested`
-          );
-          return { exitCode: 2, state: state2 };
-        }
-      }
-      if (status === "done") break;
-      if (status === "failed" || !after) return { exitCode: 1, state: state2 };
-      const left = opts.capUsd - (after.header.spend?.window_usd ?? 0);
-      const progressed = !before || (after.header.unresolved_readings ?? 0) < (before.header.unresolved_readings ?? Infinity);
-      const reservation = after.header.spend?.reservation_usd_per_row ?? 0;
-      if (!progressed || reservation <= 0 || left < reservation) {
-        deps.log(
-          `scoring stopped at the $${opts.capUsd} cap with ${after.header.unresolved_readings ?? "?"} readings left; a higher --cap-usd with the same --out resumes it`
-        );
-        return { exitCode: 2, state: state2 };
-      }
-    }
-    delete state2.steps.report;
-    save();
-  }
-  if (opts.report === false) return { exitCode: 0, state: state2 };
-  if (!finished("report", paths.report)) {
-    const args = scoredReportScanArgs({
-      repo,
-      asOf,
-      lookbackDays: plan.lookback_days,
-      minAgeDays: plan.min_age_days ?? 0,
-      maxPrs,
-      scores: paths.scores,
-      scoresSha256: sha256File(paths.scores),
-      exclusionArgs: opts.exclusionArgs,
-      out: paths.report,
-      // A scan of 2,000 PRs takes minutes of GitHub calls: a failed one resumes.
-      stateDir: join12(opts.outDir, "scan-state")
-    });
-    if (run("report", paths.report, (log) => deps.runCli(args, log)) !== "done")
-      return { exitCode: 1, state: state2 };
-  }
-  return { exitCode: 0, state: state2 };
-}
 
 // src/scored-report/cli.ts
 var SCORED_REPORT_COMMANDS = ["report-scored"];
@@ -18636,6 +19065,8 @@ var OPTIONS3 = {
   report: { type: "string" },
   rescan: { type: "string" },
   page: { type: "string" },
+  consent: { type: "string" },
+  "exclude-hashes": { type: "string" },
   repo: { type: "string" },
   manifest: { type: "string" },
   probe: { type: "string" },
@@ -18683,8 +19114,10 @@ function runExampleCli(command, argv, io) {
 `);
     return { exitCode: 2 };
   }
-  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
   const path4 = (k) => typeof values[k] === "string" ? resolve7(io.cwd, values[k]) : void 0;
+  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
+  const holdout = path4("exclude-hashes");
+  if (holdout) exclusion.addHashedList(readJson(holdout));
   if (command === "example-review") {
     const reportPath = path4("report");
     if (!reportPath || typeof values.repo !== "string") {
@@ -18693,8 +19126,13 @@ function runExampleCli(command, argv, io) {
     }
     const rescanPath = path4("rescan");
     const pagePath = path4("page");
+    const report = readJson(reportPath);
+    const repoVisibility = isExampleReportV2(report) ? githubRepoVisibility(values.repo, io.env) : void 0;
+    const consentPath = path4("consent");
     const result2 = reviewExampleReport({
-      report: readJson(reportPath),
+      report,
+      ...repoVisibility ? { repoVisibility } : {},
+      ...consentPath ? { consentRecord: readFileSync11(consentPath, "utf8") } : {},
       expectedRepo: values.repo,
       exclusion,
       ...rescanPath ? { rescan: readJson(rescanPath) } : {},
@@ -18753,6 +19191,7 @@ function runExampleCli(command, argv, io) {
     return { exitCode: 2 };
   }
   const exclusionArgs = exclusionPaths.flatMap((p) => ["--exclude-corpus-manifest", p]);
+  if (holdout) exclusionArgs.push("--exclude-hashes", holdout);
   const env = { ...io.env };
   if (!env.GITHUB_TOKEN) {
     try {
@@ -18807,7 +19246,7 @@ function runExampleCli(command, argv, io) {
             const failed = Object.entries(scoredState.steps).find(([, step]) => step.status !== "done");
             const base = { wallMs: scoredState.totals.wall_ms, costUsd: scoredState.totals.cost_usd };
             if (exitCode !== 0 || !scoredState.scoring || !scoredState.plan) return { ...base, status: exitCode === 2 ? "partial" : "failed", detail: failed ? `${failed[0]}: ${failed[1].detail ?? failed[1].status}` : "scoring did not finish" };
-            return { ...base, status: "done", scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days, minAgeDays: scoredState.plan.min_age_days ?? 0 } };
+            return { ...base, status: "done", scored: { scores: scoredReportPaths(dir, repo).scores, scoresSha256: scoredState.scoring.scores_sha256, lookbackDays: scoredState.plan.lookback_days, minAgeDays: scoredState.plan.min_age_days ?? 0, repoVisibility: scoredState.plan.visibility } };
           } catch (error) {
             return { status: "failed", wallMs: 0, costUsd: 0, detail: error instanceof ScoredReportRefusal ? `${error.code}: ${error.message}` : error.message };
           }
@@ -18836,6 +19275,321 @@ function runExampleCli(command, argv, io) {
   });
   io.writeStdout(["| repo | scan | rescan | score | review |", "|---|---|---|---|---|", ...rows].join("\n") + "\n");
   return { exitCode: 0 };
+}
+function githubRepoVisibility(repo, env) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === ".."))
+    throw new Error("expected a GitHub owner/name");
+  const visibility = execFileSync3("gh", ["api", `repos/${repo}`, "--jq", ".visibility"], {
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 3e4
+  }).trim();
+  if (visibility === "public") return "public";
+  if (visibility === "private" || visibility === "internal") return "private";
+  throw new Error(`GitHub visibility could not be verified for ${repo}`);
+}
+
+// src/example-reports/publish.ts
+import { createHash as createHash13 } from "node:crypto";
+import { readFileSync as readFileSync12, writeFileSync as writeFileSync9 } from "node:fs";
+import { join as join15, resolve as resolve8 } from "node:path";
+import { isDeepStrictEqual as isDeepStrictEqual2, parseArgs as parseArgs6 } from "node:util";
+var DAY_MS5 = 24 * 60 * 60 * 1e3;
+var SHA2562 = /^[a-f0-9]{64}$/;
+var hash = (bytes) => createHash13("sha256").update(bytes).digest("hex");
+var repoPattern = /^[\w.-]+\/[\w.-]+$/;
+var validRepo = (repo) => repoPattern.test(repo) && repo.split("/").every((part) => part !== "." && part !== "..");
+function parseOptOuts(value) {
+  if (!Array.isArray(value))
+    throw new Error(
+      "the opt-out file must be a JSON array of GitHub owner/name strings"
+    );
+  return value.map((repo) => {
+    if (typeof repo !== "string" || !validRepo(repo))
+      throw new Error("invalid repository in opt-out list");
+    return repo;
+  });
+}
+function parseApprovals(value) {
+  if (!Array.isArray(value))
+    throw new Error("the approvals file must contain a JSON array");
+  const seen = /* @__PURE__ */ new Set();
+  return value.map((entry2) => {
+    const a = entry2;
+    if (!a || typeof a.repo !== "string" || !validRepo(a.repo) || typeof a.report_sha256 !== "string" || !SHA2562.test(a.report_sha256) || typeof a.page_sha256 !== "string" || !SHA2562.test(a.page_sha256) || typeof a.approved_by !== "string" || !a.approved_by.trim())
+      throw new Error(
+        "each approval needs repo, report_sha256, page_sha256 and approved_by"
+      );
+    if (seen.has(repoKey(a.repo)))
+      throw new Error(`duplicate approval for ${a.repo}`);
+    seen.add(repoKey(a.repo));
+    return a;
+  });
+}
+function refreshDue(asOf, clock, horizonDays) {
+  const scanTime = Date.parse(asOf);
+  return Number.isFinite(scanTime) && clock - scanTime >= horizonDays * DAY_MS5;
+}
+async function publishExamples(options, site) {
+  const optedOut = new Set(options.optOuts.map(repoKey));
+  const approvals = new Map(
+    options.approvals.map((approval) => [repoKey(approval.repo), approval])
+  );
+  const outcomes = [];
+  for (const repo of new Map(
+    options.optOuts.map((repo2) => [repoKey(repo2), repo2])
+  ).values()) {
+    try {
+      if (options.apply) await site.setVisibility(repo, "PRIVATE");
+      outcomes.push({
+        repo,
+        status: options.apply ? "withdrawn" : "would_withdraw"
+      });
+    } catch (error) {
+      outcomes.push({
+        repo,
+        status: "failed",
+        detail: error.message
+      });
+    }
+  }
+  for (const repo of options.repos) {
+    if (optedOut.has(repoKey(repo))) continue;
+    try {
+      if (!validRepo(repo))
+        throw new Error("invalid repository in batch state");
+      if (options.exclusion.has(repo))
+        throw new Error("example repository is in the training or held-out inventory");
+      const dir = join15(options.batchDir, repoSlug(repo));
+      const read = (file) => readFileSync12(join15(dir, file), "utf8");
+      const reportBytes = read("report.json");
+      const report = JSON.parse(reportBytes);
+      const valid = validateArbiterReportV2(report);
+      if (!valid.ok)
+        throw new Error("publication requires a valid scored v2 payload");
+      const rescan = JSON.parse(read("rescan.json"));
+      if (!site.repoIsPublic(repo))
+        throw new Error(
+          "example publication requires a public GitHub repository"
+        );
+      let page;
+      if (options.capturePreviews) {
+        const staged2 = await site.stagedReport(repo);
+        if (!isDeepStrictEqual2(report, staged2.report))
+          throw new Error("hosted payload differs from the batch report");
+        page = staged2.page;
+        writeFileSync9(join15(dir, "report.html"), page, { mode: 384 });
+      } else page = read("report.html");
+      const digest = {
+        report_sha256: hash(reportBytes),
+        page_sha256: hash(page)
+      };
+      const due = refreshDue(
+        valid.value.scan.as_of,
+        options.asOf,
+        options.horizonDays
+      );
+      const review = (rendered) => reviewExampleReport({
+        report,
+        rescan,
+        expectedRepo: repo,
+        exclusion: options.exclusion,
+        repoVisibility: "public",
+        pageText: htmlToText(rendered)
+      });
+      const checked = review(page);
+      if (!checked.passed)
+        throw new Error(
+          checked.checks.filter((check) => !check.passed).map((check) => check.code).join(", ")
+        );
+      const approval = approvals.get(repoKey(repo));
+      const approved = approval?.report_sha256 === digest.report_sha256 && approval?.page_sha256 === digest.page_sha256;
+      if (!options.apply) {
+        outcomes.push({
+          repo,
+          status: approved ? "ready" : "needs_sign_off",
+          ...digest,
+          refresh_due: due
+        });
+        continue;
+      }
+      if (!approved)
+        throw new Error(
+          "owner sign-off for the exact report and page is required"
+        );
+      const staged = await site.stagedReport(repo);
+      if (!isDeepStrictEqual2(report, staged.report))
+        throw new Error("hosted payload differs from the approved report");
+      if (!review(staged.page).passed)
+        throw new Error("hosted report page failed review");
+      if (htmlToText(staged.page) !== htmlToText(page))
+        throw new Error("hosted page text differs from the approved page");
+      await site.setVisibility(repo, "PUBLIC");
+      outcomes.push({ repo, status: "published", ...digest, refresh_due: due });
+    } catch (error) {
+      outcomes.push({
+        repo,
+        status: "failed",
+        detail: error.message
+      });
+    }
+  }
+  return outcomes;
+}
+function hostedPublicationSite(origin, cookie, csrf, fetcher = fetch) {
+  const site = new URL(origin);
+  if (site.protocol !== "https:" || site.username || site.password || site.pathname !== "/" || site.search || site.hash)
+    throw new Error("--site must be an HTTPS origin");
+  const repoPath = (repo) => {
+    if (!validRepo(repo)) throw new Error("invalid repository");
+    return repo.split("/").map(encodeURIComponent).join("/");
+  };
+  async function request(path4, options) {
+    const response = await fetcher(new URL(path4, site), {
+      ...options,
+      redirect: "error",
+      signal: AbortSignal.timeout(3e4),
+      headers: {
+        ...options?.headers,
+        Cookie: cookie,
+        "Cache-Control": "no-cache"
+      }
+    });
+    if (!response.ok)
+      throw new Error(`hosted report returned HTTP ${response.status}`);
+    return response;
+  }
+  return {
+    async stagedReport(repo) {
+      const path4 = repoPath(repo);
+      const payload = await request(`/api/arbiter/reports/${path4}?preview=1`);
+      const page = await request(`/r/${path4}?preview=1`);
+      return { report: await payload.json(), page: await page.text() };
+    },
+    async setVisibility(repo, visibility) {
+      const response = await request(
+        `/api/arbiter/reports/${repoPath(repo)}/visibility`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+          body: JSON.stringify({ visibility })
+        }
+      );
+      const body = await response.json();
+      if (body.visibility !== visibility)
+        throw new Error("site did not confirm the requested visibility");
+    }
+  };
+}
+async function runExamplePublishCli(argv, io) {
+  try {
+    const { values } = parseArgs6({
+      args: [...argv],
+      options: {
+        manifest: { type: "string" },
+        out: { type: "string" },
+        site: { type: "string" },
+        approvals: { type: "string" },
+        "opt-outs": { type: "string" },
+        "exclude-hashes": { type: "string" },
+        "as-of": { type: "string" },
+        apply: { type: "boolean" },
+        "withdraw-only": { type: "boolean" },
+        "refresh-plan": { type: "boolean" },
+        "capture-previews": { type: "boolean" }
+      }
+    });
+    const read = (path4) => JSON.parse(readFileSync12(resolve8(io.cwd, path4), "utf8"));
+    if (!values.manifest || !values["opt-outs"] || !values.out && !values["withdraw-only"])
+      throw new Error(
+        "example-publish needs --manifest and --opt-outs, plus --out or --withdraw-only"
+      );
+    const manifestPath = resolve8(io.cwd, values.manifest);
+    const manifest = parseExampleManifest(
+      read(manifestPath),
+      DEFAULT_REPORT_POLICY.min_reworked_for_retrospective
+    );
+    const { exclusion } = loadExclusion(manifest, manifestPath);
+    if (values["exclude-hashes"])
+      exclusion.addHashedList(
+        read(values["exclude-hashes"])
+      );
+    const batchDir = resolve8(io.cwd, values.out ?? ".");
+    const allowed = new Set(
+      manifest.candidates.map(({ repo }) => repoKey(repo))
+    );
+    const batch = values["withdraw-only"] ? null : read(join15(batchDir, "batch-state.json"));
+    const repos = batch ? Object.keys(batch.repos) : [];
+    if (repos.some((repo) => !validRepo(repo) || !allowed.has(repoKey(repo))))
+      throw new Error(
+        "batch state contains a repository outside the example manifest"
+      );
+    const optOuts = parseOptOuts(read(values["opt-outs"]));
+    if (optOuts.some((repo) => !allowed.has(repoKey(repo))))
+      throw new Error(
+        "opt-out list contains a repository outside the example manifest"
+      );
+    const asOf = values["as-of"] ? Date.parse(values["as-of"]) : Date.now();
+    if (!Number.isFinite(asOf)) throw new Error("invalid --as-of");
+    if (values["refresh-plan"]) {
+      if (values.apply || values["withdraw-only"] || values["capture-previews"])
+        throw new Error("--refresh-plan only lists due repositories");
+      const excluded = new Set(optOuts.map(repoKey));
+      const due = repos.filter((repo) => {
+        if (excluded.has(repoKey(repo))) return false;
+        const report = validateArbiterReportV2(
+          read(join15(batchDir, repoSlug(repo), "report.json"))
+        );
+        if (!report.ok) throw new Error(`invalid refresh baseline for ${repo}`);
+        return refreshDue(report.value.scan.as_of, asOf, manifest.horizon_days);
+      });
+      io.writeStdout(`${JSON.stringify(due, null, 2)}
+`);
+      return { exitCode: 0 };
+    }
+    const cookie = io.env.HOKUSAI_REPORT_SESSION_COOKIE;
+    const csrf = io.env.HOKUSAI_REPORT_CSRF_TOKEN;
+    if (values["capture-previews"] && (values.apply || values["withdraw-only"] || !values.site || !cookie))
+      throw new Error(
+        "--capture-previews is a dry run and needs --site and an authenticated session"
+      );
+    if (values.apply && (!values.site || !cookie || !csrf || !values.approvals && !values["withdraw-only"]))
+      throw new Error(
+        "--apply needs --site, an authenticated session and CSRF token, and --approvals unless withdrawing only"
+      );
+    const approvals = values.approvals ? parseApprovals(read(values.approvals)) : [];
+    const outcomes = await publishExamples(
+      {
+        batchDir,
+        exclusion,
+        repos,
+        optOuts,
+        approvals,
+        asOf,
+        horizonDays: manifest.horizon_days,
+        apply: values.apply === true,
+        capturePreviews: values["capture-previews"] === true
+      },
+      {
+        ...hostedPublicationSite(
+          values.site ?? "https://hokus.ai",
+          cookie ?? "",
+          csrf ?? ""
+        ),
+        repoIsPublic: (repo) => githubRepoVisibility(repo, io.env) === "public"
+      }
+    );
+    io.writeStdout(`${JSON.stringify(outcomes, null, 2)}
+`);
+    return {
+      exitCode: outcomes.some((outcome2) => outcome2.status === "failed") ? 1 : 0
+    };
+  } catch (error) {
+    io.writeStderr(`error: ${error.message}
+`);
+    return { exitCode: 2 };
+  }
 }
 
 // src/orchestrate/github.ts
@@ -18911,289 +19665,6 @@ function resolveIntegrationBranch(evidence3) {
 import * as fs3 from "node:fs";
 import * as os from "node:os";
 import * as path3 from "node:path";
-
-// src/retrospective/results.ts
-var DAY_MS4 = 864e5;
-var keyOf = (pr2) => `${pr2.pr_number}:${pr2.merge_sha}`;
-var ordered2 = (reasons2) => REPORT_SUPPRESSION_REASONS.filter((reason) => reasons2.includes(reason));
-function deriveRetrospectiveTarget(pr2, target2, horizonDays, labels) {
-  const state2 = (status, positive = null) => ({ target: target2, horizon_days: horizonDays, status, positive });
-  const rows = labels.s2Labels.filter(
-    (base) => base.label.horizon_days === horizonDays && base.merge_sha === pr2.merge_sha && base.pr_number === pr2.pr_number
-  );
-  if (!rows.length) return state2("missing");
-  let s2 = rows[0];
-  if (rows.length > 1) {
-    const at3 = (base) => Date.parse(base.computed_at ?? "");
-    const newest = Math.max(...rows.map(at3));
-    const latest = rows.filter((base) => at3(base) === newest);
-    if (latest.length !== 1) return state2("missing");
-    s2 = latest[0];
-  }
-  const pairs = labels.repairPairs.filter(
-    (pair) => pair.original.pr_url === s2.pr_url
-  );
-  if (pairs.some((pair) => pair.original.merge_sha !== pr2.merge_sha))
-    return state2("missing");
-  const [row] = deriveCorrectiveRowsFromBases(
-    [
-      {
-        prUrl: s2.pr_url,
-        horizon_days: horizonDays,
-        base_label_hash: s2.label.label_hash,
-        base_label_present: s2.label.outcome.report_outcome !== null
-      }
-    ],
-    pairs,
-    { ...labels.envelope, definition_version: target2 }
-  );
-  if (!row || row.corrective === null)
-    return state2(
-      s2.label.outcome.reason_codes.includes("missing_horizon") ? "immature" : "missing"
-    );
-  const merged = Date.parse(pr2.merged_at);
-  const asOf = Date.parse(labels.envelope.as_of);
-  if (!Number.isFinite(merged) || !Number.isFinite(asOf))
-    return state2("missing");
-  if (merged + horizonDays * DAY_MS4 > asOf) return state2("immature");
-  return state2("mature", row.corrective);
-}
-function cell2(n, value, k, reasons2) {
-  const interval = value === null ? null : wilsonInterval(k, n);
-  if (reasons2.length || value === null || interval === null)
-    return {
-      basis: "out_of_sample_prediction",
-      n,
-      value: null,
-      ci: null,
-      suppressed: true,
-      // A zero denominator has no value to show, whatever the floor is.
-      suppression_reasons: ordered2(
-        reasons2.length ? reasons2 : ["n_below_floor"]
-      )
-    };
-  return {
-    basis: "out_of_sample_prediction",
-    n,
-    value,
-    ci: { ...interval, level: 0.95 },
-    suppressed: false,
-    suppression_reasons: []
-  };
-}
-function buildResult(rows, key, policy2, readerCutoff) {
-  const d = deriveRetrospectiveCounts(rows, key, readerCutoff);
-  const floor = policy2.min_reworked_for_retrospective;
-  const whole = d.counts.positive < floor ? ["reworked_below_floor"] : [];
-  const reasonsFor = (n, needsPositives) => [
-    ...whole,
-    ...n < policy2.min_cell_n ? ["n_below_floor"] : [],
-    ...needsPositives && n < floor ? ["reworked_below_floor"] : []
-  ];
-  const precision = cell2(
-    d.precision.n,
-    d.precision.value,
-    d.counts.tp,
-    reasonsFor(d.precision.n, true)
-  );
-  const recall = cell2(
-    d.recall.n,
-    d.recall.value,
-    d.counts.tp,
-    reasonsFor(d.recall.n, true)
-  );
-  const flag_rate = cell2(
-    d.flag_rate.n,
-    d.flag_rate.value,
-    d.counts.flagged,
-    reasonsFor(d.flag_rate.n, false)
-  );
-  const base_rate = cell2(
-    d.base_rate.n,
-    d.base_rate.value,
-    d.counts.positive,
-    reasonsFor(d.base_rate.n, false)
-  );
-  const cells = [precision, recall, flag_rate, base_rate];
-  const suppressed = cells.every((c) => c.suppressed);
-  return {
-    ...key,
-    basis: "out_of_sample_prediction",
-    status: suppressed ? "suppressed" : "shown",
-    suppression_reasons: suppressed ? ordered2([...whole, ...cells.flatMap((c) => c.suppression_reasons)]) : [],
-    counts: d.counts,
-    excluded: d.excluded,
-    not_scored: d.not_scored,
-    not_evaluable: d.not_evaluable,
-    precision,
-    recall,
-    flag_rate,
-    base_rate
-  };
-}
-var SHA256 = /^[0-9a-f]{64}$/;
-function provenanceGap(scoring, input) {
-  const { head: head2, calibrations } = scoring;
-  if (scoring.data_origin !== input.dataOrigin) return "artifact_unverified";
-  if (!input.horizons.includes(head2.horizon_days))
-    return "target_not_supported";
-  const t = head2.training;
-  const available = calibrations.filter((c) => c.status === "available");
-  const complete = SHA256.test(head2.artifact_sha256) && (t.split_manifest_sha256 === null || SHA256.test(t.split_manifest_sha256)) && (t.dataset_version !== null || SHA256.test(t.dataset_sha256 ?? "")) && Number.isFinite(Date.parse(t.rows_merged_before)) && Number.isFinite(Date.parse(t.labels_observed_by)) && Number.isFinite(Date.parse(head2.trained_at)) && available.length > 0 && new Set(calibrations.map((c) => c.calibration_ref)).size === calibrations.length && calibrations.every((c) => c.head_ref === head2.head_ref) && available.every((c) => c.threshold !== null && c.version !== null);
-  return complete ? null : "provenance_invalid";
-}
-function buildRetrospective(input) {
-  const { scoring, policy: policy2 } = input;
-  const agentAt = /* @__PURE__ */ new Map();
-  for (const row of input.evidence)
-    agentAt.set(
-      keyOf(row),
-      agentAt.has(keyOf(row)) ? void 0 : row.agent_at_merge
-    );
-  const seen = /* @__PURE__ */ new Set();
-  for (const pr2 of input.prs) {
-    if (seen.has(keyOf(pr2)))
-      throw new TypeError("Retrospective results: duplicate PR");
-    seen.add(keyOf(pr2));
-  }
-  const bare = (pr2) => ({
-    pr_number: pr2.pr_number,
-    merge_sha: pr2.merge_sha,
-    merged_at: pr2.merged_at,
-    agent_at_merge: agentAt.get(keyOf(pr2)) ?? "unknown",
-    targets: [],
-    predictions: []
-  });
-  const unavailable3 = (reasons2) => ({
-    retrospective: {
-      status: "unavailable",
-      unavailable_reasons: reasons2,
-      heads: [],
-      calibrations: [],
-      results: [],
-      scored_not_reported: null
-    },
-    prs: input.prs.map(bare),
-    eligibility: { retrospective: false, reasons: ["no_model_provenance"] }
-  });
-  if (scoring.status !== "ok") return unavailable3([...scoring.reasons]);
-  const gap = provenanceGap(scoring, input);
-  if (gap) return unavailable3([gap]);
-  const { head: head2 } = scoring;
-  const predictions = /* @__PURE__ */ new Map();
-  for (const scored of scoring.prs) {
-    if (predictions.has(keyOf(scored)))
-      throw new TypeError("Retrospective results: PR scored twice");
-    predictions.set(keyOf(scored), scored.predictions);
-  }
-  if (predictions.size !== input.prs.length || input.prs.some((pr2) => !predictions.has(keyOf(pr2))))
-    throw new TypeError(
-      "Retrospective results: predictions do not match the cohort"
-    );
-  const prs = input.prs.map(
-    (pr2) => ({
-      ...bare(pr2),
-      targets: [
-        deriveRetrospectiveTarget(
-          pr2,
-          head2.target,
-          head2.horizon_days,
-          input.labels
-        )
-      ],
-      predictions: predictions.get(keyOf(pr2)).map((p) => ({ ...p }))
-    })
-  );
-  const readerCutoff = head2.reader?.knowledge_cutoff ?? null;
-  const periods = RETROSPECTIVE_PERIODS.filter(
-    (period) => period === "all" || readerCutoff !== null
-  );
-  const results = scoring.calibrations.filter((c) => c.status === "available").flatMap(
-    (c) => periods.flatMap(
-      (period) => RETROSPECTIVE_SEGMENTS.map(
-        (segment) => buildResult(
-          prs,
-          {
-            target: head2.target,
-            horizon_days: head2.horizon_days,
-            calibration_ref: c.calibration_ref,
-            segment,
-            period
-          },
-          policy2,
-          readerCutoff
-        )
-      )
-    )
-  );
-  const shown = results.some((r) => r.status === "shown");
-  return {
-    retrospective: {
-      status: "available",
-      unavailable_reasons: [],
-      heads: [structuredClone(head2)],
-      calibrations: structuredClone(scoring.calibrations),
-      results,
-      scored_not_reported: structuredClone(scoring.scored_not_reported ?? null)
-    },
-    prs,
-    eligibility: {
-      retrospective: shown,
-      reasons: shown ? [] : ordered2(results.flatMap((r) => r.suppression_reasons))
-    }
-  };
-}
-var RETROSPECTIVE_REASONS = [
-  "reworked_below_floor",
-  "no_model_provenance"
-];
-function composeReportV2(v12, build) {
-  const {
-    retrospective: _retrospective,
-    model_provenance: _provenance,
-    ...core
-  } = structuredClone(v12);
-  void _retrospective;
-  void _provenance;
-  const byNumber = /* @__PURE__ */ new Map();
-  for (const row of build.prs)
-    byNumber.set(row.pr_number, byNumber.has(row.pr_number) ? void 0 : row);
-  if (build.prs.length !== v12.prs.length)
-    throw new TypeError(
-      "Retrospective results: cohort is not the report\u2019s PRs"
-    );
-  return {
-    ...core,
-    schema_version: ARBITER_REPORT_V2_SCHEMA_VERSION,
-    policy: { ...core.policy, min_local_calibration_labels: null },
-    prs: core.prs.map((pr2) => {
-      const { prediction: _prediction, ...row } = pr2;
-      void _prediction;
-      const built = byNumber.get(pr2.pr_number);
-      if (!built)
-        throw new TypeError(
-          "Retrospective results: cohort is not the report\u2019s PRs"
-        );
-      return {
-        ...row,
-        agent_at_merge: built.agent_at_merge,
-        targets: built.targets,
-        predictions: built.predictions
-      };
-    }),
-    eligibility: {
-      ...core.eligibility,
-      retrospective: build.eligibility.retrospective,
-      reasons: ordered2([
-        ...core.eligibility.reasons.filter(
-          (reason) => !RETROSPECTIVE_REASONS.includes(reason)
-        ),
-        ...build.eligibility.reasons
-      ])
-    },
-    retrospective: build.retrospective
-  };
-}
 
 // src/report/aggregate.ts
 var OUTCOMES = ["survived", "followup", "substantially_rewritten", "reverted"];
@@ -19608,9 +20079,9 @@ function enumerateWindow(options) {
 // src/orchestrate/state.ts
 import * as fs2 from "node:fs";
 import * as path2 from "node:path";
-import { createHash as createHash13 } from "node:crypto";
+import { createHash as createHash14 } from "node:crypto";
 function scanConfigHash(config) {
-  return createHash13("sha256").update(stableJson(config)).digest("hex");
+  return createHash14("sha256").update(stableJson(config)).digest("hex");
 }
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -19848,11 +20319,11 @@ function batchedEvidenceCapture(repo, numbers, graphql) {
 // src/orchestrate/merge-evidence.ts
 import { mkdtempSync as mkdtempSync2, rmSync as rmSync5 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join16 } from "node:path";
+import { join as join17 } from "node:path";
 import { spawnSync as spawnSync4 } from "node:child_process";
 var TEXT_DESCRIPTOR_FIELDS = 3;
-var DAY_MS5 = 864e5;
-var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS5) * DAY_MS5 + DAY_MS5);
+var DAY_MS6 = 864e5;
+var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS6) * DAY_MS6 + DAY_MS6);
 function unavailableMergeEvidence(prs) {
   return {
     rows: prs.map((pr2) => ({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) })),
@@ -19909,9 +20380,9 @@ function collectMergeEvidence(input) {
   const repo = `${target2.owner}/${target2.repo}`;
   const prNumbers = new Set(input.prs.map((pr2) => pr2.pr_number));
   const records = enumerateCorpusRepo({ repo, branch: sha2, defaultBranchNames: [target2.integrationBranch], from: input.from, until: corpusUntil(input.to) }, { runGit: runGit3, graphql }).records.filter((record) => prNumbers.has(record.pr_number));
-  const temp = mkdtempSync2(join16(tmpdir2(), "hokusai-evidence-"));
+  const temp = mkdtempSync2(join17(tmpdir2(), "hokusai-evidence-"));
   try {
-    const index = buildHistoryIndex(target2.repoDir, sha2, join16(temp, "index"), new Set(records.map((record) => record.merge_sha)));
+    const index = buildHistoryIndex(target2.repoDir, sha2, join17(temp, "index"), new Set(records.map((record) => record.merge_sha)));
     const missing = { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: 0 };
     const rows = records.map((record) => {
       const evidence3 = input.capture ? input.capture(record.pr_number) : capturePrEvidence(repo, record.pr_number, graphql);
@@ -20057,7 +20528,7 @@ function collectCorrectiveLabels(input) {
 }
 
 // src/retrospective/scorer.ts
-import { createHash as createHash14 } from "node:crypto";
+import { createHash as createHash15 } from "node:crypto";
 var HEAD_ARTIFACT_SCHEMA = "hokusai-head-artifact/fixture-1";
 var SPLIT_MANIFEST_SCHEMA = "hokusai-split-manifest/fixture-1";
 var [CONTRACT_ID, CONTRACT_VERSION] = REWORK_RISK_FEATURE_MANIFEST_VERSION.split("/");
@@ -20126,13 +20597,13 @@ var FIXTURE_LINEAR_RUNTIME = Object.freeze({
 });
 var ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 var SEMVER = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
-var SHA2562 = /^[0-9a-f]{64}$/;
+var SHA2563 = /^[0-9a-f]{64}$/;
 var TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 var SPLITS = ["leave_repo_out", "time_split"];
 var MAX_INPUTS = 64;
 var matches = (pattern, value) => typeof value === "string" && pattern.test(value);
 var isTimestamp = (value) => matches(TIMESTAMP, value) && Number.isFinite(Date.parse(value));
-var sha2564 = (bytes) => createHash14("sha256").update(bytes).digest("hex");
+var sha2564 = (bytes) => createHash15("sha256").update(bytes).digest("hex");
 var later = (a, b) => Date.parse(a) >= Date.parse(b) ? a : b;
 function parseJson(bytes) {
   try {
@@ -20191,8 +20662,8 @@ function parseEnvelope(value) {
     model: value.model
   };
 }
-var DAY_MS6 = 864e5;
-var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS6 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
+var DAY_MS7 = 864e5;
+var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS7 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
 function parseTraining(value, trainedAt, horizonDays) {
   if (!hasExactly(value, [
     "corpus_id",
@@ -20204,7 +20675,7 @@ function parseTraining(value, trainedAt, horizonDays) {
     "labels_observed_by"
   ]) || !matches(ID, value.corpus_id) || !matches(SEMVER, value.dataset_version) || typeof value.repo_count !== "number" || !Number.isInteger(value.repo_count) || value.repo_count < 1 || !Array.isArray(value.supported_splits) || !value.supported_splits.every(
     (split) => SPLITS.includes(split)
-  ) || !matches(SHA2562, value.split_manifest_sha256) || !isTimestamp(value.rows_merged_before) || !isTimestamp(value.labels_observed_by) || !isTimestamp(trainedAt) || !cutoffsMature(
+  ) || !matches(SHA2563, value.split_manifest_sha256) || !isTimestamp(value.rows_merged_before) || !isTimestamp(value.labels_observed_by) || !isTimestamp(trainedAt) || !cutoffsMature(
     value.rows_merged_before,
     value.labels_observed_by,
     trainedAt,
@@ -20263,9 +20734,9 @@ function readSplitManifest(bytes, training) {
   for (const set of SPLIT_SETS) {
     const hashes = value.repos[set];
     if (!Array.isArray(hashes)) return "split_manifest_malformed";
-    for (const hash of hashes) {
-      if (!matches(SHA2562, hash)) return "split_manifest_malformed";
-      members.add(hash);
+    for (const hash2 of hashes) {
+      if (!matches(SHA2563, hash2)) return "split_manifest_malformed";
+      members.add(hash2);
     }
   }
   if (value.corpus_id !== training.corpus_id || value.dataset_version !== training.dataset_version || members.size !== training.repo_count || Date.parse(value.rows_merged_before) !== Date.parse(training.rows_merged_before) || Date.parse(value.labels_observed_by) !== Date.parse(training.labels_observed_by))
@@ -20301,7 +20772,7 @@ function deepFreeze(value) {
 }
 function loadRetrospectiveScorer(input) {
   if (input.artifact === null) return unavailable2(["artifact_missing"]);
-  if (!matches(SHA2562, input.expected.artifact_sha256) || sha2564(input.artifact) !== input.expected.artifact_sha256)
+  if (!matches(SHA2563, input.expected.artifact_sha256) || sha2564(input.artifact) !== input.expected.artifact_sha256)
     return unavailable2(["digest_mismatch"]);
   const env = parseEnvelope(parseJson(input.artifact));
   if (!env) return unavailable2(["artifact_malformed"]);
@@ -20492,12 +20963,12 @@ function loadRetrospectiveScorer(input) {
 }
 
 // src/retrospective/precomputed.ts
-import { createHash as createHash15 } from "node:crypto";
+import { createHash as createHash16 } from "node:crypto";
 var PRECOMPUTED_SCORES_SCHEMA = "rework_risk_scores/1.1.0";
 var PRECOMPUTED_ARTIFACT_FORMAT = "rework-risk-model-joblib";
 var CORPUS_ID = "rework-risk-development";
 var HEAD_REF2 = "head-1";
-var DAY_MS7 = 864e5;
+var DAY_MS8 = 864e5;
 var ScoreAfterMergeError = class extends Error {
   constructor(prNumber) {
     super(`The score for PR #${prNumber} was built for a time after it merged`);
@@ -20508,7 +20979,7 @@ var ScoreAfterMergeError = class extends Error {
   failedChecks = ["scores_after_merge"];
 };
 var SHA1 = /^[0-9a-f]{40}$/;
-var SHA2563 = /^[0-9a-f]{64}$/;
+var SHA2564 = /^[0-9a-f]{64}$/;
 var SEMVER2 = /^\d+\.\d+\.\d+$/;
 var DATE = /^\d{4}-\d{2}-\d{2}$/;
 var MODEL_ID = /^[a-z0-9][a-z0-9._:/@-]{0,119}$/;
@@ -20556,7 +21027,7 @@ function loadPrecomputedScores(input) {
     failed.add("artifact_missing");
     return unavailable3();
   }
-  if (createHash15("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
+  if (createHash16("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
     failed.add("digest_mismatch");
     return unavailable3();
   }
@@ -20589,7 +21060,7 @@ function loadPrecomputedScores(input) {
     "/"
   );
   const threshold = probability(thresholdFit.probability) ? thresholdFit.probability : null;
-  if (!headId || !headVersion || extra.length || !SEMVER2.test(headVersion) || !SHA2563.test(String(header.model_file_sha256)) || !SHA2563.test(String(model.recipe_sha256)))
+  if (!headId || !headVersion || extra.length || !SEMVER2.test(headVersion) || !SHA2564.test(String(header.model_file_sha256)) || !SHA2564.test(String(model.recipe_sha256)))
     failed.add("artifact_malformed");
   if (threshold === null) failed.add("threshold_provenance_invalid");
   const horizon3 = target2.horizon_days;
@@ -20601,7 +21072,7 @@ function loadPrecomputedScores(input) {
   const labelsObservedBy = timestamp2(target2.label_as_of);
   const trainedAt = timestamp2(model.training_dataset_created_at);
   const repoCount = header.training_repository_count;
-  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2563.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS7 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
+  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2564.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS8 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
     failed.add("training_provenance_invalid");
   if (header.split !== "leave-repo-out") failed.add("split_unsupported");
   if (!input.membership || input.membership.size === 0)
@@ -21240,6 +21711,7 @@ report-scored    <owner/name> --out <dir outside git> --model <fitted model> --p
                  [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
                  (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
                   see docs/arbiter/scored-report.md)
+example-publish  --manifest <example manifest> --opt-outs <json> [--out <batch dir> | --withdraw-only] [--approvals <json>] [--site <origin>] [--apply | --refresh-plan | --capture-previews]
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
                  [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo> [--cap-usd-for <owner/name>=<dollars>]...
                   [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>]]
@@ -21330,7 +21802,7 @@ function runScanCli(argv, io) {
     }
     let values;
     try {
-      ({ values } = parseArgs6({ args: [...rest], options: OPTION_SPEC, strict: true, allowPositionals: false }));
+      ({ values } = parseArgs7({ args: [...rest], options: OPTION_SPEC, strict: true, allowPositionals: false }));
     } catch (error) {
       throw new ScanInputError(error.message);
     }
@@ -21388,9 +21860,9 @@ function runScanCli(argv, io) {
     if (outSpec === "-") {
       io.writeStdout(output);
     } else {
-      outputPath = resolve8(outSpec);
+      outputPath = resolve9(outSpec);
       mkdirSync10(dirname6(outputPath), { recursive: true });
-      writeFileSync10(outputPath, output);
+      writeFileSync11(outputPath, output);
     }
     context.summaryLines.unshift(`contract ${scanContractVersion()}`, `rows ${rowCount}`);
     return { exitCode: EXIT_OK, rowCount, outputPath, summaryLines: context.summaryLines };
@@ -21432,7 +21904,7 @@ function parseRetrospectivePin(values, reportV2) {
   if (![14, 30, 60].includes(horizon3)) throw new ScanInputError("--retrospective-horizon must be 14, 30 or 60");
   const read = (name, path4 = values[name]) => {
     try {
-      return new Uint8Array(readFileSync13(resolve8(path4)));
+      return new Uint8Array(readFileSync14(resolve9(path4)));
     } catch {
       throw new ScanInputError(`--${name} must point to a readable file`);
     }
@@ -21459,6 +21931,10 @@ function parseRetrospectivePin(values, reportV2) {
   return { scores: read("retrospective-scores"), scores_sha256: sha2, target: target2, horizon_days: horizon3, membership };
 }
 async function runScanCliAsync(argv, io) {
+  if (argv[0] === "example-publish") {
+    const result2 = await runExamplePublishCli(argv.slice(1), { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
+    return { exitCode: result2.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
+  }
   if (argv[0] !== "report") return runScanCli(argv, io);
   return runReportCli(argv.slice(1), io);
 }
@@ -21469,7 +21945,7 @@ async function runReportCli(argv, io) {
   try {
     let parsed;
     try {
-      parsed = parseArgs6({ args: [...argv], options: OPTION_SPEC, strict: true, allowPositionals: true });
+      parsed = parseArgs7({ args: [...argv], options: OPTION_SPEC, strict: true, allowPositionals: true });
     } catch (error) {
       throw new ScanInputError(error.message);
     }
@@ -21491,7 +21967,7 @@ async function runReportCli(argv, io) {
     let repoDir;
     if (values.repo) repoDir = resolveRepoDir(values.repo);
     else if (!offline && targetFromPositional?.url) {
-      temporaryRepo = mkdtempSync4(join18(tmpdir4(), "hokusai-report-"));
+      temporaryRepo = mkdtempSync4(join19(tmpdir4(), "hokusai-report-"));
       const result2 = execArgvCommand("git", ["clone", "--no-tags", targetFromPositional.url, temporaryRepo], { env: context.token ? { ...process.env, GH_TOKEN: context.token } : process.env });
       if (result2.exitCode !== 0) throw new ScanUpstreamError("Unable to clone the public repository");
       repoDir = temporaryRepo;
@@ -21552,7 +22028,7 @@ async function runReportCli(argv, io) {
     const configPath = values["attribution-config"];
     if (configPath) {
       try {
-        attributionConfig = JSON.parse(readFileSync13(resolve8(configPath), "utf8"));
+        attributionConfig = JSON.parse(readFileSync14(resolve9(configPath), "utf8"));
       } catch {
         throw new ScanInputError("--attribution-config must point to valid JSON");
       }
@@ -21563,7 +22039,7 @@ async function runReportCli(argv, io) {
       if (error instanceof AttributionConfigError) throw new ScanInputError(error.message);
       throw error;
     }
-    const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join18(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
+    const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join19(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
     const reportV2 = values["report-v2"] === true;
     const pin = parseRetrospectivePin(values, reportV2);
     if (reportV2 && values.contribute === true) throw new ScanInputError("--contribute sends arbiter_report/v1 and cannot be combined with --report-v2");
@@ -21583,14 +22059,14 @@ async function runReportCli(argv, io) {
     } } } : {} });
     const output = reportV2 && retrospective ? emitReportV2(draft, retrospective) : emitReport(draft);
     const outSpec = values.out ?? "-";
-    const outputPath = outSpec === "-" ? null : resolve8(outSpec);
+    const outputPath = outSpec === "-" ? null : resolve9(outSpec);
     if (values.contribute === true) {
       const built = buildContributionPayload(JSON.parse(output));
       if (values["dry-run"] === true) {
         if (outSpec === "-") io.writeStdout(built.body);
         else {
           mkdirSync10(dirname6(outputPath), { recursive: true });
-          writeFileSync10(outputPath, built.body);
+          writeFileSync11(outputPath, built.body);
         }
       } else {
         const apiKeyName = validateTokenEnvName(values["api-key-env"] ?? "HOKUSAI_API_KEY");
@@ -21600,13 +22076,13 @@ async function runReportCli(argv, io) {
         await submitReport(transport, built, { baseUrl: io.env.HOKUSAI_BASE_URL ?? "https://api.hokus.ai", apiKey });
         if (outSpec !== "-") {
           mkdirSync10(dirname6(outputPath), { recursive: true });
-          writeFileSync10(outputPath, output);
+          writeFileSync11(outputPath, output);
         }
       }
     } else if (outSpec === "-") io.writeStdout(output);
     else {
       mkdirSync10(dirname6(outputPath), { recursive: true });
-      writeFileSync10(outputPath, output);
+      writeFileSync11(outputPath, output);
     }
     try {
       saveState?.();
@@ -21643,7 +22119,7 @@ function parseGithubTarget(value) {
   return { owner: match[1], repo: match[2], url: `https://github.com/${match[1]}/${match[2]}.git` };
 }
 function resolveRepoDir(raw) {
-  const repoDir = resolve8(validateRepoDir(raw));
+  const repoDir = resolve9(validateRepoDir(raw));
   if (!existsSync13(repoDir) || !statSync4(repoDir).isDirectory()) {
     throw new ScanInputError("--repo path does not exist");
   }

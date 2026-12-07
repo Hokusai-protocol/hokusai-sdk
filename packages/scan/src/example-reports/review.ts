@@ -12,13 +12,15 @@
  * training membership is checked against the corpus manifests, and the
  * re-scan is compared field by field.
  */
-import { validateArbiterReportV1, type ArbiterReportV1 } from '@hokusai/core';
+import { ARBITER_REPORT_V2_SCHEMA_VERSION, validateArbiterReportV1, validateArbiterReportV2, type ArbiterReportV1, type ArbiterReportV2 } from '@hokusai/core';
 import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_REPORT_POLICY, applyReportSuppression } from '../report/suppression.js';
+import { buildRetrospectiveResult } from '../retrospective/results.js';
+import { checkConsentRecord } from '../scored-report/run.js';
 import { repoKey } from '../repo-identity.js';
 import type { TrainingExclusion } from './select.js';
 
-export const EXAMPLE_REVIEW_VERSION = '0.2.0';
+export const EXAMPLE_REVIEW_VERSION = '0.3.0';
 
 export type ReviewCheckCode =
   | 'schema_valid'
@@ -34,7 +36,10 @@ export type ReviewCheckCode =
   | 'suppression_consistent'
   | 'rescan_reproduces'
   | 'copy_vocabulary'
-  | 'versions_recorded';
+  | 'versions_recorded'
+  | 'reader_shown'
+  | 'reader_cutoff_shown'
+  | 'repository_consent';
 
 export interface ReviewCheck {
   code: ReviewCheckCode;
@@ -52,6 +57,8 @@ export interface ExampleReviewInput {
   rescan?: unknown;
   /** Visible text of the rendered private page. Missing fails the page checks. */
   pageText?: string;
+  repoVisibility?: 'public' | 'private';
+  consentRecord?: string;
   /** Versions the batch run pinned; each one given must match the payload. */
   expectedVersions?: { scanner?: string; head_version?: string; labeller_version?: string };
 }
@@ -83,12 +90,21 @@ const APPROVED_PHRASES = [/possible defect revert(?: \(lower confidence\))?/gi];
 
 const HARD_COPY_RULES: { rule: string; pattern: RegExp }[] = [
   {
+    rule: 'gate_pass_claim',
+    pattern: /\b(?:pass(?:ed|es|ing)?|clear(?:ed|s|ing)?|met|meets)\b[^.!?]{0,40}\b(?:pre[- ]?registered (?:evaluation )?gate|benchmark gate|the gate)\b|\b(?:pre[- ]?registered (?:evaluation )?gate|benchmark gate|the gate)\b[^.!?]{0,30}\b(?:pass(?:ed|es)?|clear(?:ed|s)?|was met)\b/gi,
+  },
+  {
+    rule: 'outcome_training_ranking_claim',
+    pattern: /\b(?:outcome (?:data|training)|train(?:ed|ing) on (?:real )?outcomes|learn(?:ed|ing|s)? from (?:real )?outcomes)\b[^.!?]{0,85}\b(?:rank(?:s|ed|ing)?|lift|outperform\w*|beat\w*|edge|lead|sharper)\b|\b(?:rank(?:s|ed|ing)?|lift|outperform\w*|beat\w*|edge|lead|sharper)\b[^.!?]{0,85}\b(?:outcome training|train(?:ed|ing) on (?:real )?outcomes|learn(?:ed|ing|s)? from (?:real )?outcomes)\b/gi,
+  },
+  {
     // §5.1: never say judge, grade, evaluate or review about what the model does.
     rule: 'model_action_verb',
     pattern:
       /\b(?:hokusai|rework risk|the model|our model|the score|this score|the prediction)\b[^.!?\n]{0,40}?\b(?:judg(?:e|es|ed|ing|ment)|grad(?:e|es|ed|ing)|evaluat(?:e|es|ed|ing|ion)|review(?:s|ed|ing)?)\b/gi,
   },
   // §2: "Arbiter" is the internal codename only.
+  { rule: 'outcome_data_boost_claim', pattern: /\b(?:real |observed )?outcomes?\s+(?:(?:data|labels)\s+)?(?:improv\w*|boost\w*|lift\w*|driv\w*|drove|power\w*)[^.!?]{0,35}\b(?:rank\w*|precision|capture|performance|lead|edge)\b/gi },
   { rule: 'internal_name', pattern: /\barbiter\b/gi },
   // §3: never expose raw label names.
   { rule: 'raw_label_name', pattern: /\b(?:substantially_rewritten|substantially rewritten|followup|follow-up label|survival|survived)\b/gi },
@@ -154,7 +170,7 @@ function thresholdForms(t: number): string[] {
 }
 
 /** The fields that legitimately differ between two scans at the same `as_of`. */
-function withoutVolatile(r: ArbiterReportV1): ArbiterReportV1 {
+function withoutVolatile(r: ArbiterReportV1 | ArbiterReportV2) {
   const copy = structuredClone(r);
   copy.scan.scanned_at = '';
   return copy;
@@ -172,7 +188,13 @@ function firstDifference(a: unknown, b: unknown, path = '$'): string | null {
   return path;
 }
 
+export function isExampleReportV2(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && 'schema_version' in value
+    && value.schema_version === ARBITER_REPORT_V2_SCHEMA_VERSION;
+}
+
 export function reviewExampleReport(input: ExampleReviewInput): ExampleReviewResult {
+  if (isExampleReportV2(input.report)) return reviewV2(input);
   const checks: ReviewCheck[] = [];
   const borderline: string[] = [];
   const add = (code: ReviewCheckCode, passed: boolean, detail?: string) => checks.push(detail === undefined ? { code, passed } : { code, passed, detail });
@@ -287,5 +309,129 @@ export function reviewExampleReport(input: ExampleReviewInput): ExampleReviewRes
   if (agentRate >= p.min_agent_coverage && agentRate < p.min_agent_coverage + 0.1)
     borderline.push(`agent attribution coverage ${agentRate} is within 0.1 of the floor ${p.min_agent_coverage}`);
 
+  return finish();
+}
+
+function reviewV2(input: ExampleReviewInput): ExampleReviewResult {
+  const checks: ReviewCheck[] = [];
+  const borderline: string[] = [];
+  const add = (code: ReviewCheckCode, passed: boolean, detail?: string) => {
+    checks.push(passed || detail === undefined ? { code, passed } : { code, passed, detail });
+  };
+  const finish = (): ExampleReviewResult => {
+    const passed = checks.every((check) => check.passed);
+    return { review_version: EXAMPLE_REVIEW_VERSION, repo: input.expectedRepo, passed, borderline: passed && borderline.length > 0, checks, borderline_reasons: borderline };
+  };
+  const valid = validateArbiterReportV2(input.report);
+  add('schema_valid', valid.ok, valid.ok ? undefined : valid.errors.slice(0, 5).map((e) => `${e.path}: ${e.code}`).join('; '));
+  if (!valid.ok) return finish();
+
+  const report = valid.value;
+  const retro = report.retrospective;
+  const policy = DEFAULT_REPORT_POLICY;
+  const repo = `${report.repo.owner}/${report.repo.name}`;
+  const heads = new Map(retro.heads.map((head) => [head.head_ref, head]));
+  const calibrations = retro.calibrations.filter((calibration) => calibration.status === 'available');
+  const shown = retro.results.filter((r) => r.segment === 'all' && r.period === 'all' && r.status === 'shown');
+  add('real_data', report.data_origin === 'scan' && repoKey(report.repo.owner) !== 'hokusai-fixtures', 'requires a real scan');
+  add('repo_matches_candidate', repoKey(repo) === repoKey(input.expectedRepo), `payload is ${repo}`);
+  add('prs_found', report.coverage.prs_enumerated >= policy.min_cell_n, `scan found ${report.coverage.prs_enumerated} PRs`);
+  add('retrospective_present', shown.length > 0, 'no all-PR retrospective result clears the outcome floor');
+  add('not_training_repo', !input.exclusion.hasHeldOutRepo(repo) && retro.heads.every((head) => {
+    const { training } = head;
+    return (training.split === 'time_split' && (!input.exclusion.hasCorpusRepo(repo) || input.exclusion.hasHoldoutList)) || (training.repo_membership === 'excluded' && !input.exclusion.hasCorpusRepo(repo));
+  }), 'repository is held out or lacks a required time split');
+
+  // The core validator verifies split dates against every scored row, checks
+  // each flag against its calibration, and derives metric counts from the rows.
+  add('out_of_sample_provenance', retro.heads.length > 0 && retro.heads.every((head) => head.training.dataset_version !== null || head.training.dataset_sha256 !== null), 'missing fitted-model or dataset provenance');
+  add('threshold_consistent', calibrations.length > 0, 'no available calibration');
+  const periodsComplete = calibrations.every((calibration) => {
+    const head = heads.get(calibration.head_ref);
+    const required = head?.reader ? ['all', 'after_reader_cutoff'] : ['all'];
+    return required.every((period) => retro.results.some((r) =>
+      r.calibration_ref === calibration.calibration_ref && r.period === period && r.segment === 'all'));
+  });
+  const { min_local_calibration_labels, ...basePolicy } = report.policy;
+  void min_local_calibration_labels;
+  add('policy_is_default', isDeepStrictEqual(basePolicy, policy), `policy ${report.policy.policy_version} differs from the default floors`);
+  const inconsistent = retro.results.find((result) => {
+    const calibration = calibrations.find((c) => c.calibration_ref === result.calibration_ref);
+    const head = calibration && heads.get(calibration.head_ref);
+    if (!head) return true;
+    const { target, horizon_days, calibration_ref, segment, period } = result;
+    return !isDeepStrictEqual(result, buildRetrospectiveResult(report.prs, { target, horizon_days, calibration_ref, segment, period }, policy, head.reader?.knowledge_cutoff ?? null));
+  });
+  add('suppression_consistent', periodsComplete && !inconsistent, !periodsComplete ? 'an available calibration is missing an all-PR result or cutoff period' : inconsistent && `result differs from policy: ${inconsistent.calibration_ref}/${inconsistent.segment}/${inconsistent.period}`);
+
+  const again = validateArbiterReportV2(input.rescan);
+  const diff = again.ok ? firstDifference(withoutVolatile(again.value), withoutVolatile(report)) : 'missing or invalid re-scan';
+  add('rescan_reproduces', diff === null, `re-scan differs: ${diff}`);
+
+  let consentProblem = input.repoVisibility === 'public' ? null : 'repository visibility or owner consent is missing';
+  if (input.repoVisibility === 'private' && input.consentRecord) {
+    try {
+      checkConsentRecord(repo, input.consentRecord);
+      consentProblem = null;
+    } catch (error) {
+      consentProblem = (error as Error).message;
+    }
+  }
+  add('repository_consent', consentProblem === null, consentProblem ?? undefined);
+
+  const page = input.pageText ?? '';
+  const displayedThresholds = [...page.matchAll(/\bflag threshold\s+(?:score\s*(?:≥|>=)\s*)?(\d+(?:\.\d+)?%?)(?![\d.%])/gi)].map((match) => match[1]);
+  const thresholdShown = calibrations.length > 0 && calibrations.every(({ threshold }) => {
+    if (threshold === null) return false;
+    const formatted = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 6 }).format(threshold.value);
+    return displayedThresholds.some((value) => value === formatted || value === String(threshold.value));
+  });
+  add('threshold_shown', thresholdShown, 'the rendered report must label each score threshold');
+  add('reader_shown', retro.heads.length > 0 && retro.heads.every((head) => page.includes(head.head_version) && head.reader && page.includes(head.reader.model)), 'the rendered report must name the model version and frontier reader');
+
+  const cutoffBlocks = page.split(/PRs merged after the reader['’]s cutoff/i).slice(1);
+  const cutoffResults = retro.results.filter((r) => r.period === 'after_reader_cutoff' && r.segment === 'all');
+  const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+  const cutoffShown = cutoffResults.length > 0 && cutoffResults.every((result) => {
+    const calibration = calibrations.find((c) => c.calibration_ref === result.calibration_ref);
+    const date = calibration && heads.get(calibration.head_ref)?.reader?.knowledge_cutoff;
+    if (!date) return false;
+    const i = cutoffBlocks.findIndex((text) => {
+      const nearby = text.slice(0, 350);
+      if (!nearby.slice(0, 45).includes(date) && !nearby.slice(0, 45).includes(dateFormat.format(new Date(date)))) return false;
+      const suppressed = /^.{0,55}too few events after the cutoff/i.test(nearby);
+      return result.status === 'suppressed' ? suppressed : !suppressed && /reverted or explicitly repaired within 30 days/i.test(nearby);
+    });
+    if (i < 0) return false;
+    cutoffBlocks.splice(i, 1);
+    return true;
+  });
+  add('reader_cutoff_shown', cutoffShown, 'show each post-cutoff result or its insufficient-outcomes state');
+
+  // Leave-repo-out is identified on the page. Time splits must disclose the date.
+  const splitShown = retro.heads.every(({ training }) => training.split === 'leave_repo_out'
+    ? /leave[- ]repo[- ]out/i.test(page)
+    : /time split/i.test(page) && (page.includes(training.labels_observed_by.slice(0, 10)) || page.includes(dateFormat.format(new Date(training.labels_observed_by)))));
+  const discloseConsent = input.repoVisibility !== 'private' || /owner['’]s consent/i.test(page);
+  const copy = checkCopy(page);
+  add('copy_vocabulary', !!page && splitShown && discloseConsent && copy.hard.length === 0,
+    !page ? 'no rendered page supplied' : !splitShown ? 'out-of-sample split is missing from the page' : !discloseConsent ? 'the private report must disclose owner consent' : copy.hard.slice(0, 5).map((f) => f.rule).join(', '));
+  for (const finding of copy.soft) borderline.push(`copy ${finding.rule}: "${finding.match}"`);
+
+  const v = input.expectedVersions;
+  add('versions_recorded', (!v?.scanner || v.scanner === report.scan.scanner.version)
+    && (!v?.labeller_version || v.labeller_version === report.scan.contracts.labeller_version)
+    && (!v?.head_version || retro.heads.every((head) => head.head_version === v.head_version)),
+  'payload versions differ from the batch pins');
+  for (const result of shown) {
+    if (result.counts.positive < 1.5 * policy.min_reworked_for_retrospective)
+      borderline.push(`${result.calibration_ref}: ${result.counts.positive} outcomes near the retrospective floor`);
+    for (const [name, cell] of Object.entries({ precision: result.precision, recall: result.recall, flag_rate: result.flag_rate, base_rate: result.base_rate }))
+      if (!cell.suppressed && cell.n < 2 * policy.min_cell_n)
+        borderline.push(`${result.calibration_ref}: ${name} denominator near the cell floor`);
+  }
+  const agentRate = report.coverage.attribution.agent.rate;
+  if (agentRate >= policy.min_agent_coverage && agentRate < policy.min_agent_coverage + 0.1)
+    borderline.push(`agent attribution coverage ${agentRate} near the floor`);
   return finish();
 }
