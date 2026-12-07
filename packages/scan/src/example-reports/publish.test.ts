@@ -88,10 +88,7 @@ function harness(html = page) {
   };
   const site = {
     repoIsPublic: vi.fn(() => true),
-    stagedReport: vi.fn(async () => ({
-      report: structuredClone(report),
-      page: html,
-    })),
+    stagedReport: vi.fn<PublicationSite['stagedReport']>().mockResolvedValue({ report: structuredClone(report), page: html }),
     setVisibility: vi.fn<PublicationSite['setVisibility']>(),
   };
   return { options, site, report, dir };
