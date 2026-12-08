@@ -128,8 +128,10 @@ corpus-enumerate --manifest <cohort.json> --cache-dir <path> [--repo <owner/name
                  (HOK-3022 corpus; prs.jsonl in the cache holds raw titles/bodies and stays local)
 corpus-backfill  --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
 corpus-label     --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
-                 (S2 v1.1.0 rows per enumerated PR × 14/30/60 into <cache>/<repo>/s2.jsonl)
+                 [--archive-cache-dir <path>] [--out <run-manifest.json>]
+                 (S2 v1.1.0 rows per enumerated PR × 14/30/60 into <cache>/<repo>/s2.jsonl.gz)
 corpus-corrective --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
+                 [--archive-cache-dir <path>] [--out <run-manifest.json>]
                  (corrective-rework candidates, repair pairs and rows per labelled repo; HOK-3267)
 corpus-corrective-derive --manifest <cohort.json> --cache-dir <path> --definition <cr-x.y.z> [--repo <owner/name>]
                  (corrective rows under another definition, from existing repair pairs; HOK-3269)
