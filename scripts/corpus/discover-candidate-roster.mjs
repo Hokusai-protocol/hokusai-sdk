@@ -57,7 +57,7 @@ const literal = JSON.stringify;
 const validRepo = (repo) => typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo);
 const validBranch = (branch) => typeof branch === 'string' && /^[\w./-]+$/.test(branch);
 
-const TRANSIENT = /\b50[234]\b|rate limit|timeout|temporar|unexpected EOF|something went wrong/i;
+const TRANSIENT = /\b50[234]\b|timeout|temporar|unexpected EOF|something went wrong/i;
 
 async function github(fields, stats, retries) {
   for (let attempt = 0; ; attempt++) {
@@ -95,12 +95,13 @@ async function fetchTasks(tasks, { cache, stats }, batchSize) {
   const batches = chunks(pending, batchSize);
   const total = batches.length;
   let next = 0;
+  let stopped = false;
   async function fetchBatch(batch) {
     let response;
     try {
       response = await github(batch.map(({ task }, index) => `q${index}:${task.field}`).join('\n'), stats, batch.length === 1 ? 2 : 0);
     } catch (error) {
-      if (batch.length === 1 || !TRANSIENT.test(error.message) || /rate limit/i.test(error.message)) throw error;
+      if (batch.length === 1 || stopped || !TRANSIENT.test(error.message)) throw error;
       const middle = batch.length >>> 1;
       await fetchBatch(batch.slice(0, middle));
       await fetchBatch(batch.slice(middle));
@@ -114,9 +115,14 @@ async function fetchTasks(tasks, { cache, stats }, batchSize) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, total) }, async () => {
-    while (next < total) {
-      await fetchBatch(batches[next++]);
-      if (stats.requests % 25 === 0) process.stderr.write(`GitHub requests so far ${stats.requests}\n`);
+    try {
+      while (!stopped && next < total) {
+        await fetchBatch(batches[next++]);
+        if (stats.requests % 25 === 0) process.stderr.write(`GitHub requests so far ${stats.requests}\n`);
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
     }
   }));
   return output;
@@ -127,6 +133,7 @@ function normalizeMeta(node) {
   return {
     repo: node.nameWithOwner,
     branch: node.defaultBranchRef.name,
+    visibility: 'public',
     fork: node.isFork,
     language: node.primaryLanguage?.name ?? 'Unknown',
     disk_kib: node.diskUsage ?? null,
@@ -248,9 +255,9 @@ export function detectPr(node, repo, window, attribute) {
   return { number: node.number, agent: result.agent, signals: result.signals };
 }
 
-function signalTask(repo, window, detector, { lead, agent, limit }) {
+function signalTask(repo, window, detector, { lead, agent, limit, order = 'desc' }) {
   const fields = 'issueCount pageInfo{hasNextPage} nodes{... on PullRequest{number mergedAt baseRefName author{login __typename} headRefName headRefOid title body lastEditedAt mergeCommit{message}}}';
-  const query = `${merged(window)} repo:${repo.repo} base:${repo.branch} ${lead} sort:created-desc`.replace(/ +/g, ' ');
+  const query = `${merged(window)} repo:${repo.repo} base:${repo.branch} ${lead} sort:created-${order}`.replace(/ +/g, ' ');
   return {
     key: `verified/1/${detector.PUBLIC_AGENT_ATTRIBUTION_VERSION}/${limit}/${query}`,
     repo: repo.repo,
@@ -403,7 +410,16 @@ async function produceRoster(eligible, window, options, out, seeds) {
       .map(({ task }) => signalTask(shortlisted.get(task.repo), window, detector, { ...task.route, limit: 100 }));
   });
   const extra = await fetchTasks(expanded, options, 2);
-  const measured = expanded.length ? summarizeSignals(eligible, [...tasks, ...expanded], [...evidence, ...extra]) : initial;
+  const refined = expanded.length ? summarizeSignals(eligible, [...tasks, ...expanded], [...evidence, ...extra]) : initial;
+  const refinedSelection = selectRoster(refined, ROSTER_SIZE, ORDINARY_QUOTA);
+  const earliest = TARGETED.flatMap((agent) => {
+    const gap = TARGET - refinedSelection.reduce((sum, repo) => sum + (repo.agent_signals[agent] ?? 0), 0);
+    if (gap <= 0 || gap > 150) return [];
+    return expanded.filter((task, i) => task.route.agent === agent && extra[i].has_more).slice(0, 4)
+      .map((task) => signalTask(shortlisted.get(task.repo), window, detector, { ...task.route, order: 'asc' }));
+  });
+  const earlyEvidence = await fetchTasks(earliest, options, 2);
+  const measured = earliest.length ? summarizeSignals(eligible, [...tasks, ...expanded, ...earliest], [...evidence, ...extra, ...earlyEvidence]) : refined;
   const repos = selectRoster(measured, ROSTER_SIZE, ORDINARY_QUOTA);
   const coverage = Object.fromEntries(detector.PUBLIC_AGENTS.map((agent) => {
     const contributing_repos = repos.flatMap((repo) => repo.agent_signals[agent] ? [{ repo: repo.repo, count: repo.agent_signals[agent] }] : [])
@@ -428,11 +444,11 @@ async function produceRoster(eligible, window, options, out, seeds) {
       minimum_default_branch_merges: MIN_MERGED,
       per_signal_query_limit: SEARCH_SAMPLE,
       targeted_followup_query_limit: 100,
-      targeted_followup_queries: expanded.length,
+      targeted_followup_queries: expanded.length + earliest.length,
       per_repo_traffic_sample: TRAFFIC_SAMPLE,
       ordinary_traffic_target: ORDINARY_QUOTA,
       roster_target: ROSTER_SIZE,
-      qualification: 'public, active, default-branch GitHub merged PRs; final first-parent eligibility is measured by corpus enumeration',
+      qualification: 'Public, active, default-branch GitHub merged PRs. Corpus enumeration checks first-parent eligibility.',
     },
     totals: {
       discovered: seeds,

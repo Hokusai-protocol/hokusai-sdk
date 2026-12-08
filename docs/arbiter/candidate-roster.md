@@ -12,6 +12,21 @@ The five published reports have reserved slots. The ordinary-traffic lane fills 
 
 The roster records confirmed PRs and contributing repositories for each agent. Counts are lower bounds from bounded searches and an additional traffic sample. The detector checks bot identities, head branches, landing trailers and bodies that GitHub shows as unedited since merge. Search hits require detector confirmation. Discovery omits full PR commit and edit history. A gap is the difference between the confirmed count and 1,000, so it measures how much coverage remains unconfirmed. The final corpus will supply the exact denominator, primary-row eligibility and outcomes.
 
+## December 8, 2026 snapshot
+
+Discovery checked 4,791 public leads and qualified 366. The published candidate roster contains 250 unique repositories, including 182 selected for agent signals, 63 for ordinary traffic, and five published-report anchors. It spans 22 primary languages and all three GitHub repository storage size bands. [Candidate roster](../../fixtures/arbiter/corpus/hok-3627-candidate-roster.json)
+
+| Agent | Confirmed PRs | Contributing repos | Gap to 1,000 |
+| --- | ---: | ---: | ---: |
+| Claude Code | 7,696 | 216 | 0 |
+| Codex | 418 | 62 | 582 |
+| GitHub Copilot coding agent | 1,225 | 74 | 0 |
+| Devin | 1,246 | 27 | 0 |
+| Cursor Background Agent | 1,127 | 45 | 0 |
+| Jules | 539 | 8 | 461 |
+
+The completed discovery and targeted follow-up runs used 895 GitHub GraphQL requests and zero model calls. A rerun using the checkpoints reproduced the roster byte for byte with zero GitHub requests. The 250 candidates are the input to cohort selection.
+
 ## Reproduce discovery
 
 ```sh

@@ -60,3 +60,15 @@ test('reports an undersized pool instead of filling agent slots with unverified 
   const repos = [candidate('signal', 'Go', 2, 600), candidate('traffic', 'C', 0, 900), candidate('extra', 'C', 0, 750)];
   assert.equal(selectRoster(repos, 5, 1).length, 2);
 });
+
+test('keeps a low-volume signal for an agent missing from the pilot', () => {
+  const repos = [
+    ...Array.from({ length: 22 }, (_, i) => ({ ...candidate(`claude-${i}`, 'TypeScript', 30, 800), agent_signals: { 'claude-code': 30 } })),
+    candidate('busy-zig', 'Zig', 0, 900),
+    candidate('other-busy-zig', 'Zig', 0, 850),
+    { ...candidate('jules-zig', 'Zig', 1, 600), agent_signals: { jules: 1 } },
+  ];
+  const result = selectRoster(repos, 20, 5);
+  assert.equal(result.length, 20);
+  assert.equal(result.find(({ repo }) => repo === 'org/jules-zig').selection, 'agent_signals');
+});
