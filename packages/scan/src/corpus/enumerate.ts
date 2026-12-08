@@ -407,7 +407,9 @@ function readRollupMembers(target: CorpusEnumerateTarget, runGit: GitRunner, com
 /** Merged PRs in the window, splitting date ranges until each fits under the search cap. */
 function fetchMergedPrs(target: CorpusEnumerateTarget, deps: CorpusEnumerateDeps): ApiPr[] {
   const out = new Map<number, ApiPr>();
-  const pending: [number, number][] = [[target.from.getTime(), target.until.getTime() - DAY_MS]];
+  const firstDay = Math.floor(target.from.getTime() / DAY_MS) * DAY_MS;
+  const lastDay = Math.floor((target.until.getTime() - 1) / DAY_MS) * DAY_MS;
+  const pending: [number, number][] = [[firstDay, lastDay]];
   while (pending.length) {
     const [lo, hi] = pending.shift()!;
     const range = `${isoDay(lo)}..${isoDay(hi)}`;

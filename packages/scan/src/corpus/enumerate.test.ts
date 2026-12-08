@@ -64,6 +64,16 @@ function fakeGraphql(merged: FakePr[], byNumber: FakePr[] = [], countOverride?: 
 const target = { repo: REPO, branch: 'main', defaultBranchNames: ['main'], from: new Date('2025-01-01T00:00:00Z'), until: new Date('2025-02-01T00:00:00Z') };
 
 describe('enumerateCorpusRepo', () => {
+  it('searches the last UTC day of a partial-day window', () => {
+    const { graphql, calls } = fakeGraphql([]);
+    enumerateCorpusRepo({
+      ...target,
+      from: new Date('2025-01-03T22:00:00Z'),
+      until: new Date('2025-01-04T01:00:00Z'),
+    }, { runGit: fakeGit([]), graphql });
+    expect(calls[0]).toContain('merged:2025-01-03..2025-01-04');
+  });
+
   it('maps squash and merge commits by merge SHA and keeps label-side metadata', () => {
     const git = fakeGit([
       { n: 1, parents: [0], day: 2, subject: 'Fix A (#10)' },

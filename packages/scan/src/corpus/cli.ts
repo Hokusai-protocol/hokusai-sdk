@@ -55,12 +55,12 @@ import { runFeatureAudit } from './feature-audit.js';
 import { FEATURE_STEPS, runCorpusFeatures, type FeatureStep } from './feature-run.js';
 import { insideGitWorkTree, runFeatureReplay } from './feature-replay.js';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync, inflateRawSync } from 'node:zlib';
 import { execArgvCommand } from '../shell-utils.js';
-import { GIT_OUTPUT_MAX_BUFFER, type GitRunner } from '../survival-labeller.js';
+import { GIT_OUTPUT_MAX_BUFFER, SURVIVAL_LABELLER_VERSION, SURVIVAL_NORMALIZATION_VERSION, type GitRunner } from '../survival-labeller.js';
 import {
   CORRECTIVE_REWORK_DEFINITION_VERSION,
   CORRECTIVE_REWORK_DEFINITIONS,
@@ -94,6 +94,8 @@ import { correctiveCorpusRepo, deriveCorrectiveRows, summarizeCorrective } from 
 import { prefetchIssueMeta } from './corrective-szz.js';
 import { enumerateCorpusRepo, type CorpusPrRecord, type GraphqlRunner } from './enumerate.js';
 import { labelCorpusRepo, prefetchCrossReferences, prefetchedGithubClient } from './label.js';
+import { archiveFileHash, planLabelReuse, readLabelArchive } from './label-archive.js';
+import { resolveFixEvidence } from './fix-archive.js';
 import { parseCohortManifest, runnableRepos, type CohortRepo } from './manifest.js';
 import { CORPUS_REPORT_VERSION, conventionSpread, renderCorpusReportMarkdown, sanityFlags, summarizeCorpusRepo, type ConventionFinding, type FlagNote, type RepoSummary } from './report.js';
 
@@ -127,6 +129,7 @@ const OPTIONS = {
   definition: { type: 'string' },
   step: { type: 'string' },
   'ci-capture-from': { type: 'string' },
+  'archive-cache-dir': { type: 'string' },
 } as const;
 
 export const CORPUS_COMMANDS = [
@@ -304,7 +307,7 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
     return { exitCode: 2 };
   }
   if (command === 'corpus-feature-audit') return runFeatureAudit(argv, io);
-  type Values = { manifest?: string; 'cache-dir'?: string; repo?: string; 'as-of'?: string; out?: string; notes?: string; plan?: string; 'exclude-slice'?: string; 'exclude-sample'?: string[]; seed?: string; sample?: string; gold?: string; sheet?: string; definition?: string; step?: string; 'ci-capture-from'?: string };
+  type Values = { manifest?: string; 'cache-dir'?: string; repo?: string; 'as-of'?: string; out?: string; notes?: string; plan?: string; 'exclude-slice'?: string; 'exclude-sample'?: string[]; seed?: string; sample?: string; gold?: string; sheet?: string; definition?: string; step?: string; 'ci-capture-from'?: string; 'archive-cache-dir'?: string };
   let values: Values;
   let entries: CohortRepo[];
   let manifestBytes: Buffer;
@@ -313,6 +316,10 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
     ({ values } = parseArgs({ args: [...argv], options: OPTIONS, strict: true, allowPositionals: false }));
   } catch (error) {
     io.writeStderr(`error: ${(error as Error).message}\n`);
+    return { exitCode: 2 };
+  }
+  if (values['archive-cache-dir'] !== undefined && command !== 'corpus-label' && command !== 'corpus-corrective') {
+    io.writeStderr('error: --archive-cache-dir applies to corpus-label and corpus-corrective\n');
     return { exitCode: 2 };
   }
   if (command === 'corpus-calibration-score') {
@@ -472,13 +479,39 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
     return { exitCode: failures ? 3 : 0 };
   }
   if (command === 'corpus-label' || command === 'corpus-corrective') {
+    if (values['archive-cache-dir'] && !values['as-of']) {
+      io.writeStderr('error: --archive-cache-dir requires an explicit --as-of cutoff\n');
+      return { exitCode: 2 };
+    }
     const asOf = values['as-of'] ? new Date(values['as-of']) : new Date();
     if (!Number.isFinite(asOf.getTime())) {
       io.writeStderr('error: --as-of must be an ISO-8601 timestamp\n');
       return { exitCode: 2 };
     }
-    if (command === 'corpus-corrective') return runCorrective(entries, cacheRoot, window, asOf, graphql, io, log);
-    return runLabel(entries, cacheRoot, asOf, graphql, io, log);
+    const archiveRoot = values['archive-cache-dir'] ? resolve(io.cwd, values['archive-cache-dir']) : undefined;
+    if (archiveRoot && (!existsSync(archiveRoot) || (existsSync(cacheRoot) && realpathSync(archiveRoot) === realpathSync(cacheRoot)))) {
+      io.writeStderr('error: --archive-cache-dir must be an existing archive separate from --cache-dir\n');
+      return { exitCode: 2 };
+    }
+    const receipt: ArchiveRun = {
+      root: archiveRoot,
+      cohortSha: createHash('sha256').update(manifestBytes).digest('hex'),
+      entries: [],
+    };
+    const result = command === 'corpus-corrective'
+      ? runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, receipt)
+      : runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt);
+    if (values.out) {
+      writeFileSync(resolve(io.cwd, values.out), JSON.stringify({
+        schema_version: 'corpus-archive-run/1.0.0',
+        operation: command,
+        cohort_sha256: receipt.cohortSha,
+        as_of: asOf.toISOString(),
+        complete: result.exitCode === 0,
+        repos: receipt.entries,
+      }, null, 2) + '\n');
+    }
+    return result;
   }
   let failures = 0;
   for (const entry of entries) {
@@ -517,6 +550,20 @@ function backfillBlobs(repo: string, runGit: GitRunner, log: (line: string) => v
   if (backfill.exitCode !== 0) throw new Error(`git backfill failed: ${backfill.stderr.trim().split('\n').pop()}`);
 }
 
+interface ArchiveRun {
+  root: string | undefined;
+  cohortSha: string;
+  entries: Record<string, unknown>[];
+}
+
+function archiveRepoDir(archiveRoot: string | undefined, repoDir: string, slug: string): string | undefined {
+  if (!archiveRoot) return undefined;
+  const dir = join(archiveRoot, slug);
+  if (!existsSync(dir)) return undefined;
+  if (realpathSync(dir) === realpathSync(repoDir)) throw new Error('Archive repository aliases the current corpus directory');
+  return dir;
+}
+
 function runLabel(
   entries: CohortRepo[],
   cacheRoot: string,
@@ -524,6 +571,7 @@ function runLabel(
   graphql: GraphqlRunner,
   io: CorpusCliIO,
   log: (line: string) => void,
+  receipt: ArchiveRun,
 ): { exitCode: number } {
   let failures = 0;
   for (const entry of entries) {
@@ -540,16 +588,33 @@ function runLabel(
         .map((line) => JSON.parse(line) as CorpusPrRecord);
       const gitDir = join(repoDir, 'repo.git');
       const runGit: GitRunner = (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER });
-      backfillBlobs(entry.repo, runGit, log);
       log(`info: ${entry.repo}: prefetching cross-references for ${records.length} PRs`);
       const crossReferences = prefetchCrossReferences(entry.repo, records.map((r) => r.pr_number), graphql, fileCache(join(repoDir, 'graphql')));
+      const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
+      let source: ReturnType<typeof readLabelArchive>;
+      let unavailable: 'archive_missing' | 'archive_invalid' = 'archive_missing';
+      if (archiveDir) {
+        try {
+          source = readLabelArchive(archiveDir, entry.repo, branch, records, readGzipJsonlMembers<ArbiterSurvivalLabelV1>);
+        } catch {
+          unavailable = 'archive_invalid';
+          log(`warn: ${entry.repo}: S2 archive could not be verified; recomputing labels`);
+        }
+      }
+      const reuse = planLabelReuse({ owner, repo: name, integrationBranch: branch }, asOf, records, crossReferences, source?.archive, unavailable);
       log(`info: ${entry.repo}: labelling`);
       const { rows, failed } = labelCorpusRepo(
         { owner, repo: name, branch, repoDir: gitDir, records, horizons: HORIZONS },
-        { runGit, github: prefetchedGithubClient(crossReferences), now: () => asOf, onDiagnostic: log },
+        { runGit, github: prefetchedGithubClient(crossReferences), now: () => asOf, onDiagnostic: log,
+          beforeCompute: () => backfillBlobs(entry.repo, runGit, log), reuseLabel: reuse.select },
       );
       const written = writeJsonl(join(repoDir, 's2.jsonl.gz'), rows, { gzip: true });
       const summary = {
+        labeller_version: SURVIVAL_LABELLER_VERSION,
+        normalization_version: SURVIVAL_NORMALIZATION_VERSION,
+        prs_sha256: archiveFileHash(join(repoDir, 'prs.jsonl')),
+        s2_sha256: archiveFileHash(join(repoDir, 's2.jsonl.gz')),
+        reuse: { ...reuse.stats, recomputed: rows.length - reuse.stats.reused, source: source?.source ?? null },
         repo: entry.repo,
         as_of: asOf.toISOString(),
         prs: records.length,
@@ -563,10 +628,12 @@ function runLabel(
         base_rates: summarizeLabels(entry.repo, rows),
       };
       writeFileSync(join(repoDir, 's2.summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
+      receipt.entries.push(summary);
       io.writeStdout(`${JSON.stringify(summary)}\n`);
       if (failed.length) failures++;
     } catch (error) {
       failures++;
+      receipt.entries.push({ repo: entry.repo, error: 'label_failed' });
       io.writeStdout(`${JSON.stringify({ repo: entry.repo, error: (error as Error).message })}\n`);
       log(`error: ${entry.repo}: ${(error as Error).message}`);
     }
@@ -606,6 +673,7 @@ function runCorrective(
   graphql: GraphqlRunner,
   io: CorpusCliIO,
   log: (line: string) => void,
+  receipt: ArchiveRun,
 ): { exitCode: number } {
   let failures = 0;
   for (const entry of entries) {
@@ -615,23 +683,28 @@ function runCorrective(
     try {
       const s2Path = join(repoDir, 's2.jsonl.gz');
       if (!existsSync(s2Path)) throw new Error('not labelled yet; run corpus-label first');
+      if (receipt.root) {
+        const summary = JSON.parse(readFileSync(join(repoDir, 's2.summary.json'), 'utf8')) as { as_of: string };
+        if (Date.parse(summary.as_of) !== asOf.getTime()) {
+          throw new Error('S2 cutoff differs from --as-of; rerun corpus-label with the same cutoff');
+        }
+      }
       const { branch } = JSON.parse(readFileSync(join(repoDir, 'enumeration.json'), 'utf8')) as { branch: string };
       const originals = readJsonl<CorpusPrRecord>(join(repoDir, 'prs.jsonl'));
       const gitDir = join(repoDir, 'repo.git');
       const runGit: GitRunner = (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER });
       const cache = fileCache(join(repoDir, 'graphql'));
-      // Fixes for late originals land after the window closes; enumerate them up to as-of.
-      const laterPath = join(repoDir, 'fix-prs.jsonl');
-      let laterPrs: CorpusPrRecord[] = [];
-      if (existsSync(laterPath)) laterPrs = readJsonl<CorpusPrRecord>(laterPath);
-      else if (window.until < asOf) {
-        log(`info: ${entry.repo}: enumerating fix sources ${window.until.toISOString()}..${asOf.toISOString()}`);
-        ({ records: laterPrs } = enumerateCorpusRepo(
-          { repo: entry.repo, branch, defaultBranchNames: [branch, ...(entry.default_branch_aliases ?? [])], from: window.until, until: asOf },
-          { runGit, graphql, cache, onDiagnostic: log },
-        ));
-        writeJsonl(laterPath, laterPrs);
-      }
+      const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
+      const defaultBranchNames = [branch, ...(entry.default_branch_aliases ?? [])];
+      const { records: laterPrs, reuse: fixReuse } = resolveFixEvidence({
+        repo: entry.repo, branch, defaultBranchNames, from: window.until, until: asOf,
+        destination: repoDir, runGit,
+        ...(archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand('git', ['-C', join(archiveDir, 'repo.git'), ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER }) } } : {}),
+        enumerate: (from, until) => {
+          log(`info: ${entry.repo}: enumerating fix sources ${from.toISOString()}..${until.toISOString()}`);
+          return enumerateCorpusRepo({ repo: entry.repo, branch, defaultBranchNames, from, until }, { runGit, graphql, cache, onDiagnostic: log }).records;
+        },
+      });
       log(`info: ${entry.repo}: loading cross-references and S2 rows`);
       const crossReferences = prefetchCrossReferences(entry.repo, originals.map((r) => r.pr_number), graphql, cache);
       const closing = [...originals, ...laterPrs].flatMap((pr) => pr.closing_issues);
@@ -649,14 +722,17 @@ function runCorrective(
         repo: entry.repo,
         as_of: asOf.toISOString(),
         later_prs: laterPrs.length,
+        fix_reuse: fixReuse,
         ...summarizeCorrective(result, originals.length),
         wall_clock_seconds: Math.round((Date.now() - started) / 1000),
       };
       writeFileSync(join(repoDir, 'corrective.summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
+      receipt.entries.push(summary);
       io.writeStdout(`${JSON.stringify(summary)}\n`);
       if (result.failedPairs.length || result.szz.failed) failures++;
     } catch (error) {
       failures++;
+      receipt.entries.push({ repo: entry.repo, error: 'corrective_failed' });
       io.writeStdout(`${JSON.stringify({ repo: entry.repo, error: (error as Error).message })}\n`);
       log(`error: ${entry.repo}: ${(error as Error).message}`);
     }

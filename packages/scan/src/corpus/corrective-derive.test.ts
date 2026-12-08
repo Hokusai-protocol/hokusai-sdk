@@ -75,4 +75,18 @@ describe('corpus-corrective-derive', () => {
     expect(fresh.exitCode).toBe(2);
     expect(fresh.err).toContain('default definition');
   });
+
+  it('rejects an archive-backed corrective run when the S2 cutoff differs', () => {
+    const { dir, repoDir } = corpus();
+    mkdirSync(join(dir, 'archive'));
+    writeFileSync(join(repoDir, 's2.summary.json'), JSON.stringify({ as_of: '2026-10-20T00:00:00Z' }));
+    const err: string[] = [];
+    const result = runCorpusCli('corpus-corrective', [
+      '--manifest', 'cohort.json', '--cache-dir', 'cache', '--archive-cache-dir', 'archive',
+      '--as-of', '2026-10-21T00:00:00Z', '--out', 'run.json',
+    ], { cwd: dir, writeStdout: () => {}, writeStderr: (t) => err.push(t) });
+    expect(result.exitCode).toBe(3);
+    expect(err.join('')).toContain('S2 cutoff differs from --as-of');
+    expect(JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')).complete).toBe(false);
+  });
 });

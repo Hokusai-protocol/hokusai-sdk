@@ -21,6 +21,7 @@ import type { ArbiterSurvivalLabelV1, HorizonDays } from '@hokusai/core';
 import {
   buildHorizonTerminalIndex,
   labelMergedPr,
+  lookupHorizonTerminal,
   type CrossReference,
   type GitRunner,
   type MergedPrRef,
@@ -30,6 +31,7 @@ import type { CorpusPrRecord, GraphqlRunner } from './enumerate.js';
 
 /** PRs per cross-reference query: 50 × up to 100 events stays well inside GraphQL node limits. */
 export const CROSS_REFERENCE_BATCH = 50;
+export const crossReferenceCacheKey = (batch: readonly number[]): string => `xref2:${batch.join(',')}`;
 
 export function toMergedPrRef(record: CorpusPrRecord): MergedPrRef {
   return {
@@ -61,7 +63,7 @@ export function prefetchCrossReferences(
   for (let i = 0; i < prNumbers.length; i += CROSS_REFERENCE_BATCH) {
     const batch = prNumbers.slice(i, i + CROSS_REFERENCE_BATCH);
     // v2: sources carry author and base branch for the labeller's follow-up filter.
-    const key = `xref2:${batch.join(',')}`;
+    const key = crossReferenceCacheKey(batch);
     let rows = cache?.get(key) as [number, CrossReference[]][] | undefined;
     if (!rows) {
       const fields = batch
@@ -113,6 +115,14 @@ export interface LabelCorpusRepoDeps {
   github: SurvivalGitHubClient;
   now: () => Date;
   onDiagnostic?: (line: string) => void;
+  /** Prepare expensive local Git inputs once, only if at least one label needs computing. */
+  beforeCompute?: () => void;
+  reuseLabel?: (
+    pr: MergedPrRef,
+    horizon: HorizonDays,
+    terminalSha: string | null,
+    all: readonly MergedPrRef[],
+  ) => ArbiterSurvivalLabelV1 | undefined;
 }
 
 /** Every record × horizon as an S2 v1.1.0 row (direct mode). A PR the labeller cannot read is reported, not imputed. */
@@ -124,11 +134,28 @@ export function labelCorpusRepo(input: LabelCorpusRepoInput, deps: LabelCorpusRe
   const horizonTerminalIndex = buildHorizonTerminalIndex(labellerDeps, input.branch) ?? undefined;
   const rows: ArbiterSurvivalLabelV1[] = [];
   const failed: number[] = [];
+  let prepared = false;
   for (const [i, pr] of all.entries()) {
     if (i > 0 && i % 500 === 0) deps.onDiagnostic?.(`info: ${input.owner}/${input.repo}: labelled ${i}/${all.length} PRs`);
+    const select = deps.reuseLabel;
+    const reused = select ? input.horizons.map((horizon) => select(
+      pr, horizon, horizonTerminalIndex ? lookupHorizonTerminal(horizonTerminalIndex, pr.mergedAtEpoch + horizon * 86_400) : null, all,
+    )) : [];
+    const needed = select ? input.horizons.filter((_, j) => reused[j] === undefined) : input.horizons;
+    if (needed.length === 0) {
+      for (const row of reused) if (row) rows.push(row);
+      continue;
+    }
+    if (!prepared) {
+      deps.beforeCompute?.();
+      prepared = true;
+    }
     try {
-      rows.push(...labelMergedPr(target, labellerDeps, pr, { horizons: input.horizons, allMergedPrs: all, horizonTerminalIndex }));
+      const computed = labelMergedPr(target, labellerDeps, pr, { horizons: needed, allMergedPrs: all, horizonTerminalIndex });
+      let next = 0;
+      rows.push(...(select ? reused.map((row) => row ?? computed[next++]!) : computed));
     } catch (error) {
+      for (const row of reused) if (row) rows.push(row);
       failed.push(pr.prNumber);
       deps.onDiagnostic?.(`error: failed to label ${pr.prUrl}: ${String(error).slice(0, 200)}`);
     }
