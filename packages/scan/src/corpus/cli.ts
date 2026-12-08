@@ -53,6 +53,7 @@
 
 import { runFeatureAudit } from './feature-audit.js';
 import { FEATURE_STEPS, runCorpusFeatures, type FeatureStep } from './feature-run.js';
+import { CiCaptureDeferred } from './feature-capture.js';
 import { insideGitWorkTree, runFeatureReplay } from './feature-replay.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
@@ -149,6 +150,8 @@ export const CORPUS_COMMANDS = [
 
 const RETRYABLE = /HTTP 50[234]|secondary rate limit|abuse|timed? ?out|ETIMEDOUT|ECONNRESET|was submitted too quickly|Something went wrong while executing your query|connection reset by peer|unexpected EOF|error connecting to|could not resolve host|unexpected end of JSON input/i;
 const RATE_LIMITED = /rate limit (?:already )?exceeded|RATE_LIMITED/i;
+const CI_CAPTURE_BUDGET_MS = 300_000;
+const CI_REQUEST_TIMEOUT_MS = 20_000;
 
 /** Seconds until the GraphQL and REST core windows both reset (GitHub's own clock); 60 when unknown. */
 function secondsUntilReset(): number {
@@ -163,7 +166,12 @@ const blockingSleep = (ms: number) => {
 };
 
 /** `gh api graphql` with backoff: 5xx and secondary limits retry, primary limits wait for the window. */
-export function createGhGraphql(sleep: (ms: number) => void, log: (line: string) => void): GraphqlRunner {
+export function createGhGraphql(
+  sleep: (ms: number) => void,
+  log: (line: string) => void,
+  ciDeadline?: number,
+  run = execArgvCommand,
+): GraphqlRunner {
   return (query, variables) => {
     const args = ['api', 'graphql', '-f', `query=${query}`];
     for (const [key, value] of Object.entries(variables)) {
@@ -171,13 +179,34 @@ export function createGhGraphql(sleep: (ms: number) => void, log: (line: string)
       args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
     }
     for (let attempt = 0; ; attempt++) {
-      const result = execArgvCommand('gh', args, { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER });
+      const remaining = ciDeadline === undefined ? Infinity : Math.floor(ciDeadline - performance.now());
+      if (remaining <= 0) throw new CiCaptureDeferred('time_budget_exhausted');
+      const result = run('gh', args, {
+        encoding: 'utf8',
+        maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+        ...(ciDeadline === undefined ? {} : { timeout: Math.min(remaining, CI_REQUEST_TIMEOUT_MS), killSignal: 'SIGKILL' as const }),
+      });
       // gh exits 1 on any GraphQL error but still prints the partial response.
       // NOT_FOUND is per-alias (deleted PRs named by merge-bot trailers): keep the rest as null.
       const parsed = parseGraphqlResponse(result.stdout);
       if (parsed?.data && (parsed.errors ?? []).every((error) => error.type === 'NOT_FOUND')) return parsed.data;
-      if (result.exitCode === 0 && parsed?.errors?.length) throw new Error(`GitHub GraphQL error: ${parsed.errors[0]!.message}`);
       const stderr = result.stderr || result.stdout;
+      if (ciDeadline !== undefined) {
+        const detail = `${stderr}\n${parsed?.errors?.map((error) => `${error.type ?? ''} ${error.message}`).join('\n') ?? ''}`;
+        if (RATE_LIMITED.test(detail) || /HTTP 429/i.test(detail)) throw new CiCaptureDeferred('rate_limited');
+        if (result.timedOut || RETRYABLE.test(detail)) {
+          if (performance.now() >= ciDeadline) throw new CiCaptureDeferred('time_budget_exhausted');
+          if (attempt >= 2) throw new CiCaptureDeferred('retry_exhausted');
+          const wait = 1000 * 2 ** attempt;
+          if (performance.now() + wait >= ciDeadline) throw new CiCaptureDeferred('time_budget_exhausted');
+          log(`warn: GitHub CI request failed temporarily; retrying in ${wait / 1000}s`);
+          sleep(wait);
+          continue;
+        }
+        if (result.exitCode === 0 && !parsed?.errors?.length) throw new CiCaptureDeferred('incomplete_response');
+        throw new Error(`GitHub CI request failed: ${stderr.split('\n')[0]?.slice(0, 200)}`);
+      }
+      if (result.exitCode === 0 && parsed?.errors?.length) throw new Error(`GitHub GraphQL error: ${parsed.errors[0]!.message}`);
       if (RATE_LIMITED.test(stderr) && attempt < 48) {
         const wait = secondsUntilReset();
         log(`warn: GitHub rate limit reached; waiting ${wait}s for the window to reset`);
@@ -449,7 +478,7 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
       ...(ciCaptureFrom !== undefined ? { ciCaptureFrom: new Date(ciCaptureFrom).toISOString().replace('.000Z', 'Z') } : {}),
       cohortSha256: createHash('sha256').update(manifestBytes).digest('hex'),
       ...(values.out ? { out: resolve(io.cwd, values.out) } : {}),
-      graphql,
+      graphql: step === 'ci' ? createGhGraphql(io.sleep ?? blockingSleep, log, performance.now() + CI_CAPTURE_BUDGET_MS) : graphql,
       writeRows: (path, rows) => { writeJsonl(path, rows, { gzip: true }); },
       io,
       log,

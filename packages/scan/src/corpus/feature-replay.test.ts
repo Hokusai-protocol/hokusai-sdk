@@ -11,10 +11,12 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { CorpusPrRecord } from './enumerate.js';
-import { chunkNumbers } from './feature-capture.js';
+import { CiCaptureDeferred, chunkNumbers } from './feature-capture.js';
 import { blankPostMergeRecord, differingColumns, replayRepo, runFeatureReplay, truncateCiAt, withPostMergeActivity, withPreMergeReview } from './feature-replay.js';
-import { loadEvidenceChunk } from './feature-run.js';
-import { extractPrFeatures, type CiEvidence, type PrEvidence } from './features.js';
+import { loadEvidenceChunk, runCorpusFeatures } from './feature-run.js';
+import { extractPrFeatures, type CiEvidence, type FeatureRow, type PrEvidence } from './features.js';
+import { labelCorpusRepo, prefetchedGithubClient } from './label.js';
+import { execArgvCommand } from '../shell-utils.js';
 
 const day = (n: number, hour = 12) => `2026-03-${String(n).padStart(2, '0')}T${String(hour).padStart(2, '0')}:00:00Z`;
 const DEV = ['Dev', 'dev@example.com'] as const;
@@ -166,6 +168,57 @@ describe('replay on a real repository', () => {
     expect(readFileSync(join(out, 'replay-1.json'), 'utf8')).toContain('pr_number');
     expect(runFeatureReplay({ entries, cacheRoot: root, slicePath: slice, outDir: join(work, 'out'), cuts: 1, perCut: 1, io, log: () => {} }).exitCode).toBe(2);
   }, 60_000);
+
+  it('extracts features and labels outcomes after optional CI is deferred', () => {
+    const rows: FeatureRow[] = [];
+    const options = {
+      entries: [{ repo: 'org/repo', status: 'kept' as const }],
+      cacheRoot: root,
+      cohortSha256: 'c'.repeat(64),
+      graphql: () => { throw new CiCaptureDeferred('retry_exhausted'); },
+      writeRows: (path: string, captured: readonly FeatureRow[]) => {
+        rows.push(...captured);
+        writeFileSync(path, gzipSync(captured.map((row) => JSON.stringify(row)).join('\n')));
+      },
+      io: { writeStdout: () => {} },
+      log: () => {},
+    };
+    const ciOut = join(root, 'ci-run.json');
+    expect(runCorpusFeatures({ ...options, step: 'ci', out: ciOut }).exitCode).toBe(0);
+    expect(runCorpusFeatures({ ...options, step: 'extract' }).exitCode).toBe(0);
+    expect(rows).toHaveLength(records.length);
+    expect(rows.every((row) =>
+      row.features['segment.ci.checks_completed_by_merge'] === null &&
+      row.features['segment.ci.checks_failed_by_merge'] === null &&
+      row.features['feature.process.review_count'] === 1,
+    )).toBe(true);
+
+    const manifest = join(root, 'features-run.json');
+    expect(runCorpusFeatures({ ...options, step: 'manifest', out: manifest }).exitCode).toBe(0);
+    for (const path of [ciOut, manifest]) {
+      expect(JSON.parse(readFileSync(path, 'utf8')).repos[0].ci_capture).toMatchObject({
+        status: 'deferred',
+        reason: 'retry_exhausted',
+        captured_prs: 0,
+        pending_prs: records.length,
+        pending_batches: 1,
+      });
+    }
+
+    const repoGit = join(repoDir, 'repo.git');
+    const { rows: labels, failed } = labelCorpusRepo({
+      owner: 'org', repo: 'repo', branch: 'main', repoDir: repoGit,
+      records: records.map((record) => ({ ...record, head_sha: record.merge_sha })),
+      horizons: [14],
+    }, {
+      runGit: (args) => execArgvCommand('git', ['-C', repoGit, ...args], { encoding: 'utf8' }),
+      github: prefetchedGithubClient(new Map()),
+      now: () => new Date('2026-06-01T00:00:00Z'),
+    });
+    expect(failed).toEqual([]);
+    expect(labels).toHaveLength(records.length);
+    expect(labels.every((row) => row.outcome.report_outcome !== null)).toBe(true);
+  });
 });
 
 describe('loadEvidenceChunk', () => {
@@ -181,6 +234,7 @@ describe('loadEvidenceChunk', () => {
       const loaded = loadEvidenceChunk(dir, [1, 2]);
       expect(loaded.evidence.get(1)!.label_events).toEqual(events.label_events);
       expect(loaded.evidence.get(2)).toBeNull();
+      expect(() => loadEvidenceChunk(dir, [1, 2], true)).toThrow(/required evidence capture failed/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

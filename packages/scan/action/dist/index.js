@@ -10371,7 +10371,8 @@ function execArgvCommand(file, args, options) {
       stdout: commandOutputToString(commandError.stdout),
       stderr: commandOutputToString(commandError.stderr),
       exitCode: typeof commandError.status === "number" ? commandError.status : -1,
-      failed
+      failed,
+      ...commandError.code === "ETIMEDOUT" ? { timedOut: true } : {}
     };
   }
 }
@@ -13032,11 +13033,12 @@ function runFeatureAudit(argv, io) {
 }
 
 // src/corpus/feature-run.ts
-import { createHash as createHash5 } from "node:crypto";
-import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { createHash as createHash5, randomUUID as randomUUID2 } from "node:crypto";
+import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync5, renameSync as renameSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { dirname, join as join8 } from "node:path";
 
 // src/corpus/feature-capture.ts
+import { randomUUID } from "node:crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync4, renameSync as renameSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join7 } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -13471,6 +13473,13 @@ function truncateEvidenceAt(evidence3, asOf) {
 // src/corpus/feature-capture.ts
 var EVIDENCE_BATCH_SIZE = 25;
 var CI_CAPTURE_FROM = "2025-07-01T00:00:00Z";
+var CiCaptureDeferred = class extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+  reason;
+};
 var TIMELINE_SPLIT_NODES = 150;
 var PAGE = "pageInfo{ hasNextPage endCursor }";
 var REVIEWS = `${PAGE} nodes{ id state submittedAt author{ login } }`;
@@ -13572,16 +13581,32 @@ function normalizeCi(pr2) {
     }))
   };
 }
+function ciContexts(pr2) {
+  const commits = pr2?.["commits"];
+  if (!Array.isArray(commits?.nodes)) throw new CiCaptureDeferred("incomplete_response");
+  const rollup = commits.nodes[0]?.commit?.statusCheckRollup;
+  if (rollup === null || commits.nodes.length === 0) return null;
+  if (!rollup?.contexts) throw new CiCaptureDeferred("incomplete_response");
+  return rollup.contexts;
+}
 function drainContexts(pr2, repo, graphql) {
-  const rollup = pr2["commits"].nodes?.[0]?.commit.statusCheckRollup;
-  if (!rollup) return;
-  let info = rollup.contexts.pageInfo;
-  while (info.hasNextPage) {
-    const page = runQuery(graphql, repo, `pr: pullRequest(number:${pr2.number}){ commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:100,after:${JSON.stringify(info.endCursor)}){ ${CONTEXTS} } } } } } }`);
-    const next = page["pr"]?.["commits"]?.nodes[0]?.commit.statusCheckRollup?.contexts;
-    if (!next) break;
-    rollup.contexts.nodes = [...rollup.contexts.nodes ?? [], ...next.nodes ?? []];
-    info = next.pageInfo;
+  const first = ciContexts(pr2);
+  if (!first) return;
+  const seen = /* @__PURE__ */ new Set();
+  let page = first;
+  for (; ; ) {
+    if (!Array.isArray(page.nodes) || page.nodes.some((node) => node === null) || typeof page.pageInfo?.hasNextPage !== "boolean") {
+      throw new CiCaptureDeferred("incomplete_response");
+    }
+    if (!page.pageInfo.hasNextPage) return;
+    const cursor = page.pageInfo.endCursor;
+    if (!cursor || seen.has(cursor)) throw new CiCaptureDeferred("incomplete_response");
+    seen.add(cursor);
+    const next = runQuery(graphql, repo, `pr: pullRequest(number:${pr2.number}){ commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:100,after:${JSON.stringify(cursor)}){ ${CONTEXTS} } } } } } }`);
+    const contexts = ciContexts(next?.["pr"]);
+    if (!Array.isArray(contexts?.nodes)) throw new CiCaptureDeferred("incomplete_response");
+    first.nodes = [...first.nodes ?? [], ...contexts.nodes];
+    page = contexts;
   }
 }
 function finishStrictEvidence(pr2, timeline, number, repo, graphql) {
@@ -13682,17 +13707,12 @@ function captureCommitCiBatch(repo, items, graphql) {
 function fetchBatch(kind, repo, numbers, graphql, log) {
   if (kind === "timeline") return fetchTimeline(repo, numbers, graphql, log);
   try {
-    const fields = kind === "evidence" ? EVIDENCE_FIELDS : CI_FIELDS;
-    const repository = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${fields} }`).join("\n"));
+    const repository = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`).join("\n"));
     return numbers.map((number) => {
       const pr2 = repository[`pr${number}`];
       if (!pr2) return { pr_number: number, value: null, error: "not_found" };
-      if (kind === "evidence") {
-        drainConnections(pr2, repo, graphql);
-        return { pr_number: number, value: normalizeEvidence(pr2), error: null };
-      }
-      drainContexts(pr2, repo, graphql);
-      return { pr_number: number, value: normalizeCi(pr2), error: null };
+      drainConnections(pr2, repo, graphql);
+      return { pr_number: number, value: normalizeEvidence(pr2), error: null };
     });
   } catch (error) {
     if (numbers.length > 1) {
@@ -13732,6 +13752,11 @@ function fetchTimeline(repo, numbers, graphql, log) {
 }
 var captureDir = (repoDir, kind) => join7(repoDir, "feature-evidence", kind);
 var batchPath = (dir, numbers) => join7(dir, `${numbers[0]}-${numbers.at(-1)}.json.gz`);
+function writeBatch(path4, items, now) {
+  const scratch = `${path4}.${randomUUID()}.partial`;
+  writeFileSync2(scratch, gzipSync(JSON.stringify({ captured_at: now().toISOString(), items })), { mode: 384 });
+  renameSync2(scratch, path4);
+}
 function chunkNumbers(numbers) {
   const sorted = [...numbers].sort((a, b) => a - b);
   const chunks = [];
@@ -13746,16 +13771,56 @@ function captureRepo(kind, repo, repoDir, numbers, graphql, log, now = () => /* 
   let failed = 0;
   chunks.forEach((chunk, index) => {
     const path4 = batchPath(dir, chunk);
-    if (existsSync4(path4)) return;
-    const items = fetchBatch(kind, repo, chunk, graphql, log);
+    const cached = readCapturedBatch(repoDir, kind, chunk);
+    const itemsByNumber = new Map(cached?.items.filter((item) => item.error !== "capture_failed").map((item) => [item.pr_number, item]));
+    const pending = chunk.filter((number) => !itemsByNumber.has(number));
+    if (!pending.length) return;
+    const items = fetchBatch(kind, repo, pending, graphql, log);
     failed += items.filter((item) => item.error === "capture_failed").length;
-    fetched += chunk.length;
-    const scratch = `${path4}.partial`;
-    writeFileSync2(scratch, gzipSync(JSON.stringify({ captured_at: now().toISOString(), items })), { mode: 384 });
-    renameSync2(scratch, path4);
+    fetched += pending.length;
+    for (const item of items) itemsByNumber.set(item.pr_number, item);
+    writeBatch(path4, chunk.map((number) => itemsByNumber.get(number)), now);
     if (index % 100 === 0) log(`info: ${repo}: ${kind} batch ${index + 1}/${chunks.length}`);
   });
   return { batches: chunks.length, fetched, failed };
+}
+function fetchCiBatch(repo, numbers, graphql) {
+  const repository = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${CI_FIELDS} }`).join("\n"));
+  return numbers.map((number) => {
+    const pr2 = repository?.[`pr${number}`];
+    if (pr2 === null) return { pr_number: number, value: null, error: "not_found" };
+    if (pr2?.number !== number) throw new CiCaptureDeferred("incomplete_response");
+    drainContexts(pr2, repo, graphql);
+    return { pr_number: number, value: normalizeCi(pr2), error: null };
+  });
+}
+function readCiBatches(repoDir, numbers) {
+  return chunkNumbers(numbers).map((chunk) => {
+    const cached = readCapturedBatch(repoDir, "ci", chunk);
+    const completed = new Map(cached?.items.filter((item) => chunk.includes(item.pr_number) && (item.error === null || item.error === "not_found")).map((item) => [item.pr_number, item]));
+    return { chunk, completed };
+  });
+}
+function captureRepoCi(repo, repoDir, batches, graphql, log, now = () => /* @__PURE__ */ new Date()) {
+  const dir = captureDir(repoDir, "ci");
+  mkdirSync2(dir, { recursive: true, mode: 448 });
+  let fetched = 0;
+  for (const [index, { chunk, completed }] of batches.entries()) {
+    const pending = chunk.filter((number) => !completed.has(number));
+    if (!pending.length) continue;
+    let items;
+    try {
+      items = fetchCiBatch(repo, pending, graphql);
+    } catch (error) {
+      if (error instanceof CiCaptureDeferred) return { fetched, deferred: error.reason };
+      throw error;
+    }
+    for (const item of items) completed.set(item.pr_number, item);
+    writeBatch(batchPath(dir, chunk), chunk.map((number) => completed.get(number)), now);
+    fetched += items.length;
+    if (index % 100 === 0) log(`info: ${repo}: ci batch ${index + 1}/${batches.length}`);
+  }
+  return { fetched, deferred: null };
 }
 function readCapturedBatch(repoDir, kind, chunk) {
   const path4 = batchPath(captureDir(repoDir, kind), chunk);
@@ -14765,6 +14830,40 @@ function gitColumns(input) {
 
 // src/corpus/feature-run.ts
 var FEATURE_STEPS = ["ci", "evidence", "timeline", "extract", "manifest"];
+var ciNumbersFor = (records, from) => {
+  const since = Date.parse(from);
+  return records.filter((record) => Date.parse(record.merged_at) >= since).map((record) => record.pr_number);
+};
+var ciCensusHash = (batches) => createHash5("sha256").update(JSON.stringify(batches.map(({ chunk }) => chunk))).digest("hex");
+function writeCiReceipt(repoDir, coverage, censusSha256) {
+  const path4 = join8(repoDir, "ci.summary.json");
+  const pending = `${path4}.${randomUUID2()}.partial`;
+  writeFileSync3(pending, `${JSON.stringify({ coverage, census_sha256: censusSha256 }, null, 2)}
+`, { mode: 384 });
+  renameSync3(pending, path4);
+}
+function ciCoverage(batches, captureFrom, deferred) {
+  let eligible = 0;
+  let unavailable3 = 0;
+  let pending = 0;
+  let pendingBatches = 0;
+  for (const { chunk, completed } of batches) {
+    eligible += chunk.length;
+    unavailable3 += [...completed.values()].filter((item) => item.value === null).length;
+    pending += chunk.length - completed.size;
+    if (completed.size < chunk.length) pendingBatches++;
+  }
+  return {
+    capture_from: captureFrom,
+    eligible_prs: eligible,
+    captured_prs: eligible - pending - unavailable3,
+    unavailable_prs: unavailable3,
+    pending_prs: pending,
+    pending_batches: pendingBatches,
+    status: pending === 0 ? "complete" : deferred ? "deferred" : "incomplete",
+    reason: pending === 0 ? null : deferred ?? "missing_capture"
+  };
+}
 function readRecords(repoDir) {
   return readFileSync5(join8(repoDir, "prs.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => ({ ...JSON.parse(line), title: "", body: "" }));
 }
@@ -14773,12 +14872,15 @@ function authorEmails(record, evidence3) {
   const emails = evidence3.commits.filter((commit) => commit.author_login !== null && commit.author_login === record.author_login && commit.author_email).map((commit) => commit.author_email);
   return emails.length ? [...new Set(emails)] : null;
 }
-function loadEvidenceChunk(repoDir, chunk) {
+function loadEvidenceChunk(repoDir, chunk, failOnCaptureError = false) {
   const batch = readCapturedBatch(repoDir, "evidence", chunk);
   const out = new Map(chunk.map((number) => [number, null]));
   if (!batch) return { capturedAt: null, evidence: out };
   const timeline = readCapturedBatch(repoDir, "timeline", chunk);
   if (!timeline) throw new Error(`no timeline capture for PRs ${chunk[0]}-${chunk.at(-1)}; run --step timeline first`);
+  if (failOnCaptureError && [...batch.items, ...timeline.items].some((item) => item.error === "capture_failed")) {
+    throw new Error(`required evidence capture failed for PRs ${chunk[0]}-${chunk.at(-1)}; rerun --step evidence and --step timeline`);
+  }
   const events17 = new Map(timeline.items.map((item) => [item.pr_number, item.value]));
   for (const item of batch.items) {
     const found = events17.get(item.pr_number);
@@ -14802,10 +14904,14 @@ function extractRepo(repo, repoDir, writeRows, log, ciCaptureFrom = CI_CAPTURE_F
   const gitDir = join8(repoDir, "repo.git");
   log(`info: ${repo}: indexing history`);
   const index = buildHistoryIndex(gitDir, `refs/heads/${branch}`, join8(repoDir, ".feature-index"), new Set(records.map((record) => record.merge_sha)));
-  const ciNumbers = records.filter((record) => record.merged_at >= ciCaptureFrom).map((record) => record.pr_number);
+  const ciBatches = readCiBatches(repoDir, ciNumbersFor(records, ciCaptureFrom));
+  const ciReceiptPath = join8(repoDir, "ci.summary.json");
+  const receipt = existsSync5(ciReceiptPath) ? JSON.parse(readFileSync5(ciReceiptPath, "utf8")) : null;
+  const previousReason = receipt?.coverage.reason;
+  const deferred = receipt && previousReason && previousReason !== "missing_capture" && receipt.coverage.capture_from === ciCaptureFrom && receipt.census_sha256 === ciCensusHash(ciBatches) ? previousReason : null;
   const ci2 = /* @__PURE__ */ new Map();
-  for (const chunk of chunkNumbers(ciNumbers)) {
-    for (const item of readCapturedBatch(repoDir, "ci", chunk)?.items ?? []) if (item.value) ci2.set(item.pr_number, item.value);
+  for (const { completed } of ciBatches) {
+    for (const item of completed.values()) if (item.value) ci2.set(item.pr_number, item.value);
   }
   const rows = [];
   let failed = 0;
@@ -14814,7 +14920,7 @@ function extractRepo(repo, repoDir, writeRows, log, ciCaptureFrom = CI_CAPTURE_F
   let capturedUntil = null;
   const chunks = chunkNumbers(records.map((record) => record.pr_number));
   chunks.forEach((chunk, position) => {
-    const { capturedAt, evidence: items } = loadEvidenceChunk(repoDir, chunk);
+    const { capturedAt, evidence: items } = loadEvidenceChunk(repoDir, chunk, true);
     if (capturedAt) {
       if (!capturedFrom || capturedAt < capturedFrom) capturedFrom = capturedAt;
       if (!capturedUntil || capturedAt > capturedUntil) capturedUntil = capturedAt;
@@ -14852,7 +14958,8 @@ function extractRepo(repo, repoDir, writeRows, log, ciCaptureFrom = CI_CAPTURE_F
     evidence_captured_until: capturedUntil,
     file: "features.jsonl.gz",
     sha256: createHash5("sha256").update(bytes).digest("hex"),
-    bytes: bytes.length
+    bytes: bytes.length,
+    ci_capture: ciCoverage(ciBatches, ciCaptureFrom, deferred)
   };
   writeFileSync3(join8(repoDir, "features.summary.json"), `${JSON.stringify(summary, null, 2)}
 `);
@@ -14890,6 +14997,8 @@ function runCorpusFeatures(input) {
     return { exitCode: 0 };
   }
   let failures = 0;
+  let skipCi = null;
+  const ciReports = [];
   for (const entry2 of entries) {
     const repoDir = repoDirOf(entry2.repo);
     try {
@@ -14900,19 +15009,37 @@ function runCorpusFeatures(input) {
         if (summary.failed_rows) failures++;
         continue;
       }
-      const kind = step;
       const records = readRecords(repoDir);
-      const numbers = (kind === "ci" ? records.filter((record) => record.merged_at >= ciCaptureFrom) : records).map((record) => record.pr_number);
-      const result2 = captureRepo(kind, entry2.repo, repoDir, numbers, input.graphql, log);
+      if (step === "ci") {
+        const numbers2 = ciNumbersFor(records, ciCaptureFrom);
+        const batches = readCiBatches(repoDir, numbers2);
+        const result3 = skipCi ? { fetched: 0, deferred: skipCi } : captureRepoCi(entry2.repo, repoDir, batches, input.graphql, log);
+        if (result3.deferred && result3.deferred !== "incomplete_response") skipCi = result3.deferred;
+        const coverage = ciCoverage(batches, ciCaptureFrom, result3.deferred);
+        if (coverage.status === "deferred") log(`warn: ${entry2.repo}: deferred CI for ${coverage.pending_prs} PRs (${coverage.reason})`);
+        writeCiReceipt(repoDir, coverage, ciCensusHash(batches));
+        ciReports.push({ repo: entry2.repo, ci_capture: coverage });
+        io.writeStdout(`${JSON.stringify({ repo: entry2.repo, step, prs: numbers2.length, batches: batches.length, fetched: result3.fetched, failed: 0, ci_capture: coverage })}
+`);
+        continue;
+      }
+      const numbers = records.map((record) => record.pr_number);
+      const result2 = captureRepo(step, entry2.repo, repoDir, numbers, input.graphql, log);
       io.writeStdout(`${JSON.stringify({ repo: entry2.repo, step, prs: numbers.length, ...result2 })}
 `);
       if (result2.failed) failures++;
     } catch (error) {
       failures++;
+      if (step === "ci") ciReports.push({ repo: entry2.repo, error: "capture_failed" });
       io.writeStdout(`${JSON.stringify({ repo: entry2.repo, step, error: error.message.slice(0, 200) })}
 `);
       log(`error: ${entry2.repo}: ${error.message.slice(0, 200)}`);
     }
+  }
+  if (step === "ci" && input.out) {
+    mkdirSync3(dirname(input.out), { recursive: true });
+    writeFileSync3(input.out, `${JSON.stringify({ step, cohort_manifest_sha256: input.cohortSha256, failures, repos: ciReports }, null, 2)}
+`);
   }
   return { exitCode: failures ? 3 : 0 };
 }
@@ -16599,6 +16726,8 @@ var CORPUS_COMMANDS = [
 ];
 var RETRYABLE = /HTTP 50[234]|secondary rate limit|abuse|timed? ?out|ETIMEDOUT|ECONNRESET|was submitted too quickly|Something went wrong while executing your query|connection reset by peer|unexpected EOF|error connecting to|could not resolve host|unexpected end of JSON input/i;
 var RATE_LIMITED = /rate limit (?:already )?exceeded|RATE_LIMITED/i;
+var CI_CAPTURE_BUDGET_MS = 3e5;
+var CI_REQUEST_TIMEOUT_MS = 2e4;
 function secondsUntilReset() {
   const result2 = execArgvCommand("gh", ["api", "rate_limit", "--jq", "[.resources.graphql, .resources.core] | map(select(.remaining < 50) | .reset) | max // 0"], { encoding: "utf8" });
   const reset = Number(result2.stdout.trim());
@@ -16608,7 +16737,7 @@ function secondsUntilReset() {
 var blockingSleep = (ms2) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms2);
 };
-function createGhGraphql(sleep, log) {
+function createGhGraphql(sleep, log, ciDeadline, run = execArgvCommand) {
   return (query, variables) => {
     const args = ["api", "graphql", "-f", `query=${query}`];
     for (const [key, value] of Object.entries(variables)) {
@@ -16616,11 +16745,33 @@ function createGhGraphql(sleep, log) {
       args.push(typeof value === "number" ? "-F" : "-f", `${key}=${value}`);
     }
     for (let attempt2 = 0; ; attempt2++) {
-      const result2 = execArgvCommand("gh", args, { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
+      const remaining = ciDeadline === void 0 ? Infinity : Math.floor(ciDeadline - performance.now());
+      if (remaining <= 0) throw new CiCaptureDeferred("time_budget_exhausted");
+      const result2 = run("gh", args, {
+        encoding: "utf8",
+        maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+        ...ciDeadline === void 0 ? {} : { timeout: Math.min(remaining, CI_REQUEST_TIMEOUT_MS), killSignal: "SIGKILL" }
+      });
       const parsed = parseGraphqlResponse(result2.stdout);
       if (parsed?.data && (parsed.errors ?? []).every((error) => error.type === "NOT_FOUND")) return parsed.data;
-      if (result2.exitCode === 0 && parsed?.errors?.length) throw new Error(`GitHub GraphQL error: ${parsed.errors[0].message}`);
       const stderr = result2.stderr || result2.stdout;
+      if (ciDeadline !== void 0) {
+        const detail = `${stderr}
+${parsed?.errors?.map((error) => `${error.type ?? ""} ${error.message}`).join("\n") ?? ""}`;
+        if (RATE_LIMITED.test(detail) || /HTTP 429/i.test(detail)) throw new CiCaptureDeferred("rate_limited");
+        if (result2.timedOut || RETRYABLE.test(detail)) {
+          if (performance.now() >= ciDeadline) throw new CiCaptureDeferred("time_budget_exhausted");
+          if (attempt2 >= 2) throw new CiCaptureDeferred("retry_exhausted");
+          const wait = 1e3 * 2 ** attempt2;
+          if (performance.now() + wait >= ciDeadline) throw new CiCaptureDeferred("time_budget_exhausted");
+          log(`warn: GitHub CI request failed temporarily; retrying in ${wait / 1e3}s`);
+          sleep(wait);
+          continue;
+        }
+        if (result2.exitCode === 0 && !parsed?.errors?.length) throw new CiCaptureDeferred("incomplete_response");
+        throw new Error(`GitHub CI request failed: ${stderr.split("\n")[0]?.slice(0, 200)}`);
+      }
+      if (result2.exitCode === 0 && parsed?.errors?.length) throw new Error(`GitHub GraphQL error: ${parsed.errors[0].message}`);
       if (RATE_LIMITED.test(stderr) && attempt2 < 48) {
         const wait = secondsUntilReset();
         log(`warn: GitHub rate limit reached; waiting ${wait}s for the window to reset`);
@@ -16879,7 +17030,7 @@ function runCorpusCli(command, argv, io) {
       ...ciCaptureFrom !== void 0 ? { ciCaptureFrom: new Date(ciCaptureFrom).toISOString().replace(".000Z", "Z") } : {},
       cohortSha256: createHash9("sha256").update(manifestBytes).digest("hex"),
       ...values.out ? { out: resolve5(io.cwd, values.out) } : {},
-      graphql,
+      graphql: step === "ci" ? createGhGraphql(io.sleep ?? blockingSleep, log, performance.now() + CI_CAPTURE_BUDGET_MS) : graphql,
       writeRows: (path4, rows) => {
         writeJsonl(path4, rows, { gzip: true });
       },
