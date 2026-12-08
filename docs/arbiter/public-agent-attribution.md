@@ -51,7 +51,19 @@ The replay verifies the pinned S2 and feature rows and their PR identities. It u
 
 Select up to 100 predicted positives per agent from the pinned cohort by ascending hash of the versioned seed, repo, and PR number. The reviewer receives the historical evidence and a blank sheet. Keep the prediction key separate and shuffle rows across agents. For each item the reviewer records the agent, evidence scope, reviewer name, and short evidence rationale. Use `direct`, `inherited`, `ambiguous`, or `no_evidence` for scope. The agent is one of the IDs in the table, `other`, or null.
 
-Where the cohort has fewer than 100 candidates, targeted public bot-account cases can add audit examples. Score these separately. Bot-account cases selected by search do not estimate precision for the other signal types or for the pinned cohort. Neither sample estimates recall. An independently reviewed direct attribution to the predicted agent counts as confirmed. A direct attribution to a different agent, inherited work, ambiguity, or no evidence counts as unconfirmed.
+The audit packet adds 99 public Devin bot-account PRs and 99 public Jules
+bot-account PRs to the one cohort case for each agent. The supplemental sampling
+frame uses merged PRs opened by the corresponding GitHub App on five days in the
+same window (February 3, March 5, April 7, May 12, and June 9, 2026).
+Search results are bounded to the first 100 per day per app in creation order.
+The selection excludes cohort repos, keeps at most one candidate per external repo
+using the seed `hok-3611-bot-account-topup-v1` and PR URL, and verifies merged
+public status and the bot-account signal. Score the external cases separately
+to measure agreement on those selected app-authored cases. The cohort
+positive-only sample measures precision among marked PRs. Measuring recall
+requires a sample of unmarked PRs as well. A direct attribution to the predicted
+agent counts as confirmed. A different agent, inherited work, ambiguity, or no
+evidence counts as unconfirmed.
 
 ```bash
 node scripts/corpus/public-agent-attribution-review.mjs \
