@@ -16658,7 +16658,7 @@ function readLabelArchive(dir, repo, branch, current, readLabels) {
 
 // src/corpus/fix-archive.ts
 import { createHash as createHash10, randomBytes as randomBytes2 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync8, renameSync as renameSync3, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync8, renameSync as renameSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { join as join11 } from "node:path";
 var VERSION = "corpus-fix-evidence/1.0.0";
 var digest = (bytes) => createHash10("sha256").update(bytes).digest("hex");
@@ -16669,7 +16669,7 @@ function readJSON(path4) {
 function atomicWrite(path4, data) {
   const pending = `${path4}.${randomBytes2(6).toString("hex")}.partial`;
   writeFileSync5(pending, data, { mode: 384 });
-  renameSync3(pending, path4);
+  renameSync4(pending, path4);
 }
 function readCovered(input, current, source, legacyAllowed) {
   const file = join11(source.dir, "fix-prs.jsonl");
