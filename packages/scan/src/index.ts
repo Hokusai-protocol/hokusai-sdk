@@ -215,3 +215,12 @@ export { runExampleBatch, repoSlug, EXAMPLE_BATCH_VERSION, type BatchDeps, type 
 export { SCAN_VERSION } from './version.js';
 export { buildContributionPayload, submitReport, ContributionPayloadError } from './report/contribute.js';
 export { runScoredReport, chooseLookback, checkConsentRecord, scoredReportScanArgs, scoredReportPaths, scoredReportWindow, ScoredReportRefusal, SCORED_REPORT_STEPS, SCORED_REPORT_DEFAULTS, SCORED_REPORT_TARGET, SCORED_REPORT_HORIZON_DAYS, SCORED_REPORT_VERSION, type ScoredReportDeps, type ScoredReportOptions, type ScoredReportPlan, type ScoredReportState, type ScoredReportStep } from './scored-report/run.js';
+
+export {
+  attributePublicAgent,
+  PUBLIC_AGENT_ATTRIBUTION_VERSION,
+  PUBLIC_AGENTS,
+  type PublicAgent,
+  type PublicAgentAttribution,
+  type PublicAgentInput,
+} from './attribution/index.js';
