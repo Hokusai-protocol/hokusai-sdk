@@ -33,6 +33,8 @@ export interface PrEvidence {
   merged_at: string | null;
   title: string;
   body: string | null;
+  /** GitHub's last edit timestamp for the captured body. Absent in older captures. */
+  last_edited_at?: string | null;
   head_ref: string | null;
   reviews: { id: string; state: string; submitted_at: string | null; author: string | null }[];
   dismissals: { at: string; previous_state: string | null; review_id: string | null }[];
@@ -97,9 +99,21 @@ export function titleAt(evidence: PrEvidence, asOf: string, historicalOnly = fal
 /** The body at `as_of`, from edit history, or null when that version is gone. */
 export function bodyAt(evidence: PrEvidence, asOf: string, historicalOnly = false): string | null {
   if (historicalOnly && evidence.history_complete?.body !== true) return null;
-  if (evidence.body_edits.length === 0) return evidence.body ?? '';
   const cutoff = ms(asOf);
-  return byTime(evidence.body_edits).filter((edit) => ms(edit.at) <= cutoff).at(-1)?.body ?? null;
+  const lastEdit = typeof evidence.last_edited_at === 'string' ? ms(evidence.last_edited_at) : null;
+  if (evidence.body_edits.length === 0) {
+    if (lastEdit !== null && !(lastEdit <= cutoff)) return null;
+    return evidence.body ?? '';
+  }
+  const version = byTime(evidence.body_edits).filter((edit) => ms(edit.at) <= cutoff).at(-1)?.body;
+  if (version != null) return version;
+  // A missing edit diff can still be recovered when GitHub timestamps the
+  // current body at or before the cutoff and no captured edit contradicts it.
+  if (lastEdit !== null && lastEdit <= cutoff &&
+      evidence.body_edits.every((edit) => ms(edit.at) <= lastEdit)) {
+    return evidence.body;
+  }
+  return null;
 }
 
 /** Labels at `as_of`, or null when an event no longer names its label. */

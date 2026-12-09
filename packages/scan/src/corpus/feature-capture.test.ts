@@ -152,6 +152,28 @@ describe('captureRepo', () => {
     expect(calls).toBe(1);
   });
 
+  it('refreshes only legacy PRs with recoverable missing merge-time bodies', () => {
+    const repoDir = tempDir();
+    const edit = '2026-01-01T01:00:00Z';
+    const missing = apiPr(2, { userContentEdits: page([{ editedAt: edit, diff: null }]) });
+    captureRepo('evidence', 'org/repo', repoDir, [1, 2], () => ({
+      repository: { pr1: apiPr(1), pr2: missing },
+    }), () => {});
+    const old = readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2])!.items[1];
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2], () => { throw new Error('offline'); }, () => {}).failed).toBe(1);
+    expect(readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2])!.items[1]).toEqual(old);
+    const graphql = vi.fn<GraphqlRunner>((query) => {
+      expect(fromBatch(query)).toEqual([2]);
+      expect(query).toContain('lastEditedAt');
+      return { repository: { pr2: { ...missing, lastEditedAt: edit } } };
+    });
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2], graphql, () => {}).fetched).toBe(1);
+    const repaired = readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2])!.items[1]!.value!;
+    expect(repaired.last_edited_at).toBe(edit);
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2], graphql, () => {}).fetched).toBe(0);
+    expect(graphql).toHaveBeenCalledTimes(1);
+  });
+
   it('follows every page of a truncated connection', () => {
     const graphql: GraphqlRunner = (query) => {
       if (query.includes('after:')) return { repository: { pr: { reviews: page([{ id: 'r2', state: 'APPROVED', submittedAt: 'b', author: null }]) } } };

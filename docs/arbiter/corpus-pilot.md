@@ -22,6 +22,10 @@ commit, manifest hash, cutoff, and artifact hashes. Use `--retry-ci` to request
 remaining optional CI batches and refresh the feature output. Use a separate
 work directory when changing the cutoff or manifest.
 
+For a rollout manifest with `qualification_sha256`, use the private qualification
+work directory containing `qualification.json` and `corpus/`. The runner checks
+the receipt, branch tip, census and PR list hashes before reusing enumeration.
+
 The runner backfills Git blobs before feature extraction and records GitHub CLI
 calls and elapsed time per stage. It saves the CI, S2, and corrective manifests
 in each repository's job directory. A required stage failure stops that

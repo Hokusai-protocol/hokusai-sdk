@@ -112,6 +112,18 @@ def artifacts(stage, repo_dir):
     return [repo_dir / file for file in outputs.get(stage, [])]
 
 
+def qualified_enumeration(repo_dir, proof):
+    hashes = {str(path.relative_to(repo_dir)): digest(path) for path in artifacts("enumerate", repo_dir)}
+    tip = subprocess.run(
+        ["git", "-C", str(repo_dir / "repo.git"), "rev-parse", "--verify", f'refs/heads/{proof["branch"]}'],
+        capture_output=True, text=True, check=False,
+    )
+    if (tip.returncode or tip.stdout.strip() != proof["git_tip"] or
+            hashes["enumeration.json"] != proof["enumeration_sha256"] or hashes["prs.jsonl"] != proof["prs_sha256"]):
+        raise ValueError(f'{proof["repo"]} enumeration differs from the qualification receipt')
+    return hashes
+
+
 def run_repo(entry, plan, args, cache, jobs, wrapper, key):
     repo = entry["repo"]
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
@@ -121,6 +133,14 @@ def run_repo(entry, plan, args, cache, jobs, wrapper, key):
     job = jobs / slug
     job.mkdir(parents=True, exist_ok=True)
     repo_dir.mkdir(parents=True, exist_ok=True)
+    if args.qualification is not None:
+        hashes = qualified_enumeration(repo_dir, args.qualification[repo])
+        checkpoint = job / "enumerate.json"
+        if not checkpoint.exists():
+            write(checkpoint, {"run_key": key, "exit": 0, "seconds": 0, "artifacts": hashes,
+                               "source": "qualification"})
+        elif read(checkpoint).get("artifacts") != hashes:
+            raise ValueError(f"{repo} enumeration checkpoint differs from the qualification receipt")
     source = next((root / slug for root in args.archive if (root / slug / "repo.git/HEAD").exists()), None)
     if source and not (repo_dir / "repo.git").exists():
         clone_copy(source / "repo.git", repo_dir / "repo.git")
@@ -234,6 +254,22 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error("Another pilot runner owns this work directory")
+    args.qualification = None
+    if "qualification_sha256" in plan:
+        path = args.work_dir / "qualification.json"
+        if not path.is_file() or digest(path) != plan["qualification_sha256"]:
+            parser.error("Qualification receipt must match the manifest hash")
+        qualification = read(path)
+        for field in ("window", "as_of", "roster_sha256"):
+            if qualification.get(field) != plan[field]:
+                parser.error(f"Qualification receipt must match manifest {field}")
+        proofs = {row["repo"]: row["proof"] for row in qualification["repos"]}
+        if set(proofs) != {row["repo"] for row in plan["repos"]} or any(
+            proof["repo"] != repo or proof["status"] != "eligible" or proof["first_parent_prs"] < 500
+            for repo, proof in proofs.items()
+        ):
+            parser.error("Qualification receipt must cover every manifest repository")
+        args.qualification = proofs
     pinfile = args.work_dir / "run.json"
     # A separate work directory per manifest or cutoff retains earlier outputs.
     if pinfile.exists() and read(pinfile) != pins:

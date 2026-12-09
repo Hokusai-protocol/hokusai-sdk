@@ -13308,9 +13308,18 @@ function titleAt(evidence3, asOf, historicalOnly = false) {
 }
 function bodyAt(evidence3, asOf, historicalOnly = false) {
   if (historicalOnly && evidence3.history_complete?.body !== true) return null;
-  if (evidence3.body_edits.length === 0) return evidence3.body ?? "";
   const cutoff = ms(asOf);
-  return byTime(evidence3.body_edits).filter((edit) => ms(edit.at) <= cutoff).at(-1)?.body ?? null;
+  const lastEdit = typeof evidence3.last_edited_at === "string" ? ms(evidence3.last_edited_at) : null;
+  if (evidence3.body_edits.length === 0) {
+    if (lastEdit !== null && !(lastEdit <= cutoff)) return null;
+    return evidence3.body ?? "";
+  }
+  const version = byTime(evidence3.body_edits).filter((edit) => ms(edit.at) <= cutoff).at(-1)?.body;
+  if (version != null) return version;
+  if (lastEdit !== null && lastEdit <= cutoff && evidence3.body_edits.every((edit) => ms(edit.at) <= lastEdit)) {
+    return evidence3.body;
+  }
+  return null;
 }
 function labelsAt(evidence3, asOf) {
   const cutoff = ms(asOf);
@@ -13492,7 +13501,7 @@ var TIMELINE_TYPES = "itemTypes:[LABELED_EVENT,UNLABELED_EVENT,RENAMED_TITLE_EVE
 var EDITS = `${PAGE} nodes{ editedAt diff }`;
 var COMMITS = `${PAGE} nodes{ commit{ oid message author{ name email user{ login } } } }`;
 var CONTEXTS = `${PAGE} nodes{ __typename ... on CheckRun{ completedAt conclusion } ... on StatusContext{ createdAt state } }`;
-var EVIDENCE_FIELDS = `number createdAt mergedAt title body headRefName
+var EVIDENCE_FIELDS = `number createdAt mergedAt title body lastEditedAt headRefName
   reviews(first:100){ ${REVIEWS} }
   userContentEdits(first:100){ ${EDITS} }
   commits(first:100){ ${COMMITS} }`;
@@ -13560,6 +13569,7 @@ function normalizeEvidence(pr2) {
     merged_at: pr2["mergedAt"] ?? null,
     title: pr2["title"],
     body: pr2["body"] ?? null,
+    ...pr2["lastEditedAt"] === null || typeof pr2["lastEditedAt"] === "string" ? { last_edited_at: pr2["lastEditedAt"] } : {},
     head_ref: pr2["headRefName"] ?? null,
     reviews: present(pr2["reviews"]).map((review) => ({ id: review.id, state: review.state, submitted_at: review.submittedAt, author: review.author?.login ?? null })),
     dismissals: [],
@@ -13763,6 +13773,11 @@ function chunkNumbers(numbers) {
   for (let i = 0; i < sorted.length; i += EVIDENCE_BATCH_SIZE) chunks.push(sorted.slice(i, i + EVIDENCE_BATCH_SIZE));
   return chunks;
 }
+function needsBodyProof(value) {
+  if (!value || !("body_edits" in value) || !value.merged_at || value.last_edited_at !== void 0 || value.body === null) return false;
+  const merged = Date.parse(value.merged_at);
+  return value.body_edits.every((edit) => Date.parse(edit.at) <= merged) && bodyAt(value, value.merged_at) === null;
+}
 function captureRepo(kind, repo, repoDir, numbers, graphql, log, now = () => /* @__PURE__ */ new Date()) {
   const dir = captureDir(repoDir, kind);
   mkdirSync2(dir, { recursive: true, mode: 448 });
@@ -13772,13 +13787,19 @@ function captureRepo(kind, repo, repoDir, numbers, graphql, log, now = () => /* 
   chunks.forEach((chunk, index) => {
     const path4 = batchPath(dir, chunk);
     const cached = readCapturedBatch(repoDir, kind, chunk);
-    const itemsByNumber = new Map(cached?.items.filter((item) => item.error !== "capture_failed").map((item) => [item.pr_number, item]));
-    const pending = chunk.filter((number) => !itemsByNumber.has(number));
+    const itemsByNumber = new Map(cached?.items.map((item) => [item.pr_number, item]));
+    const pending = chunk.filter((number) => {
+      const item = itemsByNumber.get(number);
+      return !item || item.error === "capture_failed" || needsBodyProof(item.value);
+    });
     if (!pending.length) return;
     const items = fetchBatch(kind, repo, pending, graphql, log);
     failed += items.filter((item) => item.error === "capture_failed").length;
     fetched += pending.length;
-    for (const item of items) itemsByNumber.set(item.pr_number, item);
+    for (const item of items) {
+      if (item.error === "capture_failed" && itemsByNumber.get(item.pr_number)?.value) continue;
+      itemsByNumber.set(item.pr_number, item);
+    }
     writeBatch(path4, chunk.map((number) => itemsByNumber.get(number)), now);
     if (index % 100 === 0) log(`info: ${repo}: ${kind} batch ${index + 1}/${chunks.length}`);
   });

@@ -74,6 +74,21 @@ describe('state at as_of', () => {
     expect(bodyAt({ ...evidence, body_edits: [{ at: BEFORE, body: null }, { at: AFTER, body: 'later' }] }, AS_OF)).toBeNull();
   });
 
+  it('recovers a missing edit diff only when the captured body is proven at or before the cutoff', () => {
+    const removedDiff = { ...evidence, body: 'unchanged since merge', body_edits: [{ at: BEFORE, body: null }] };
+    expect(bodyAt(removedDiff, AS_OF)).toBeNull();
+    expect(bodyAt({ ...removedDiff, last_edited_at: BEFORE }, AS_OF)).toBe('unchanged since merge');
+    expect(bodyAt({ ...removedDiff, last_edited_at: BEFORE, body: '' }, AS_OF)).toBe('');
+    expect(bodyAt({ ...removedDiff, last_edited_at: AFTER }, AS_OF)).toBeNull();
+    expect(bodyAt({ ...removedDiff, last_edited_at: AFTER, body_edits: [] }, AS_OF)).toBeNull();
+    expect(bodyAt({ ...removedDiff, last_edited_at: 'invalid' }, AS_OF)).toBeNull();
+    expect(bodyAt({ ...removedDiff, last_edited_at: evidence.created_at }, AS_OF)).toBeNull();
+    expect(bodyAt({
+      ...removedDiff, last_edited_at: BEFORE,
+      body_edits: [...removedDiff.body_edits, { at: AFTER, body: 'later' }],
+    }, AS_OF)).toBeNull();
+  });
+
   it('counts labels as null when an event no longer names its label', () => {
     expect(labelsAt({ ...evidence, label_events: [{ at: BEFORE, action: 'added', label: null }] }, AS_OF)).toBeNull();
   });

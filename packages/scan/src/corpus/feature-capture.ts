@@ -20,7 +20,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { GraphqlRunner } from './enumerate.js';
-import { CI_FAILED_STATES, type CiEvidence, type PrEvidence } from './features.js';
+import { bodyAt, CI_FAILED_STATES, type CiEvidence, type PrEvidence } from './features.js';
 
 export const EVIDENCE_BATCH_SIZE = 25;
 
@@ -58,7 +58,7 @@ const EDITS = `${PAGE} nodes{ editedAt diff }`;
 const COMMITS = `${PAGE} nodes{ commit{ oid message author{ name email user{ login } } } }`;
 const CONTEXTS = `${PAGE} nodes{ __typename ... on CheckRun{ completedAt conclusion } ... on StatusContext{ createdAt state } }`;
 
-const EVIDENCE_FIELDS = `number createdAt mergedAt title body headRefName
+const EVIDENCE_FIELDS = `number createdAt mergedAt title body lastEditedAt headRefName
   reviews(first:100){ ${REVIEWS} }
   userContentEdits(first:100){ ${EDITS} }
   commits(first:100){ ${COMMITS} }`;
@@ -148,6 +148,7 @@ export function normalizeEvidence(pr: PrResponse): PrEvidence {
     merged_at: (pr['mergedAt'] as string | null) ?? null,
     title: pr['title'] as string,
     body: (pr['body'] as string | null) ?? null,
+    ...(pr['lastEditedAt'] === null || typeof pr['lastEditedAt'] === 'string' ? { last_edited_at: pr['lastEditedAt'] } : {}),
     head_ref: (pr['headRefName'] as string | null) ?? null,
     reviews: present<RawReview>(pr['reviews']).map((review) => ({ id: review.id, state: review.state, submitted_at: review.submittedAt, author: review.author?.login ?? null })),
     dismissals: [],
@@ -383,6 +384,14 @@ export function chunkNumbers(numbers: readonly number[]): number[][] {
   return chunks;
 }
 
+function needsBodyProof(value: PrEvidence | TimelineEvidence | null): boolean {
+  if (!value || !('body_edits' in value) || !value.merged_at ||
+      value.last_edited_at !== undefined || value.body === null) return false;
+  const merged = Date.parse(value.merged_at);
+  return value.body_edits.every((edit) => Date.parse(edit.at) <= merged) &&
+    bodyAt(value, value.merged_at) === null;
+}
+
 export function captureRepo(
   kind: Exclude<CaptureKind, 'ci'>,
   repo: string,
@@ -399,14 +408,21 @@ export function captureRepo(
   let failed = 0;
   chunks.forEach((chunk, index) => {
     const path = batchPath(dir, chunk);
-    const cached = readCapturedBatch(repoDir, kind, chunk);
-    const itemsByNumber = new Map(cached?.items.filter((item) => item.error !== 'capture_failed').map((item) => [item.pr_number, item]));
-    const pending = chunk.filter((number) => !itemsByNumber.has(number));
+    const cached = readCapturedBatch<PrEvidence | TimelineEvidence>(repoDir, kind, chunk);
+    const itemsByNumber = new Map(cached?.items.map((item) => [item.pr_number, item]));
+    const pending = chunk.filter((number) => {
+      const item = itemsByNumber.get(number);
+      return !item || item.error === 'capture_failed' || needsBodyProof(item.value);
+    });
     if (!pending.length) return;
-    const items = fetchBatch(kind, repo, pending, graphql, log);
+    const items = fetchBatch<PrEvidence | TimelineEvidence>(kind, repo, pending, graphql, log);
     failed += items.filter((item) => item.error === 'capture_failed').length;
     fetched += pending.length;
-    for (const item of items) itemsByNumber.set(item.pr_number, item);
+    for (const item of items) {
+      // Keep the rest of the original evidence when a proof refresh fails.
+      if (item.error === 'capture_failed' && itemsByNumber.get(item.pr_number)?.value) continue;
+      itemsByNumber.set(item.pr_number, item);
+    }
     writeBatch(path, chunk.map((number) => itemsByNumber.get(number)!), now);
     if (index % 100 === 0) log(`info: ${repo}: ${kind} batch ${index + 1}/${chunks.length}`);
   });
