@@ -16165,8 +16165,10 @@ var SEARCH_QUERY = `query($q:String!,$after:String){
 var COUNT_QUERY = `query($q:String!){ search(type:ISSUE, query:$q, first:1){ issueCount } }`;
 var SEARCH_CAP = 1e3;
 var DAY_MS2 = 864e5;
+var SECOND_MS = 1e3;
 var EMPTY_TREE_SHA3 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 var isoDay = (ms2) => new Date(ms2).toISOString().slice(0, 10);
+var isoSecond = (ms2) => new Date(ms2).toISOString().replace(".000Z", "Z");
 function enumerateCorpusRepo(target2, deps) {
   const commits = readFirstParent(target2, deps.runGit);
   const rollups = readRollupMembers(target2, deps.runGit, commits);
@@ -16371,10 +16373,11 @@ function fetchMergedPrs(target2, deps) {
   const out = /* @__PURE__ */ new Map();
   const firstDay = Math.floor(target2.from.getTime() / DAY_MS2) * DAY_MS2;
   const lastDay = Math.floor((target2.until.getTime() - 1) / DAY_MS2) * DAY_MS2;
-  const pending = [[firstDay, lastDay]];
+  const pending = [{ lo: firstDay, hi: lastDay, step: DAY_MS2 }];
   while (pending.length) {
-    const [lo, hi] = pending.shift();
-    const range = `${isoDay(lo)}..${isoDay(hi)}`;
+    const { lo, hi, step } = pending.shift();
+    const format = step === DAY_MS2 ? isoDay : isoSecond;
+    const range = `${format(lo)}..${format(hi)}`;
     const q = `repo:${target2.repo} is:pr is:merged merged:${range}`;
     const cacheKey = `merged:${range}`;
     const cached = deps.cache?.get(cacheKey);
@@ -16384,9 +16387,11 @@ function fetchMergedPrs(target2, deps) {
     }
     const count = deps.graphql(COUNT_QUERY, { q }).search.issueCount;
     if (count > SEARCH_CAP) {
-      if (hi <= lo) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged on ${isoDay(lo)}; cannot slice further`);
-      const mid = lo + Math.floor((hi - lo) / DAY_MS2 / 2) * DAY_MS2;
-      pending.unshift([lo, mid], [mid + DAY_MS2, hi]);
+      if (hi <= lo && step === SECOND_MS) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged at ${isoSecond(lo)}; cannot slice further`);
+      const nextStep = hi <= lo ? SECOND_MS : step;
+      const last = hi <= lo ? hi + DAY_MS2 - SECOND_MS : hi;
+      const mid = lo + Math.floor((last - lo) / nextStep / 2) * nextStep;
+      pending.unshift({ lo, hi: mid, step: nextStep }, { lo: mid + nextStep, hi: last, step: nextStep });
       continue;
     }
     const slice = [];
