@@ -13308,9 +13308,18 @@ function titleAt(evidence3, asOf, historicalOnly = false) {
 }
 function bodyAt(evidence3, asOf, historicalOnly = false) {
   if (historicalOnly && evidence3.history_complete?.body !== true) return null;
-  if (evidence3.body_edits.length === 0) return evidence3.body ?? "";
   const cutoff = ms(asOf);
-  return byTime(evidence3.body_edits).filter((edit) => ms(edit.at) <= cutoff).at(-1)?.body ?? null;
+  const lastEdit = typeof evidence3.last_edited_at === "string" ? ms(evidence3.last_edited_at) : null;
+  if (evidence3.body_edits.length === 0) {
+    if (lastEdit !== null && !(lastEdit <= cutoff)) return null;
+    return evidence3.body ?? "";
+  }
+  const version = byTime(evidence3.body_edits).filter((edit) => ms(edit.at) <= cutoff).at(-1)?.body;
+  if (version != null) return version;
+  if (lastEdit !== null && lastEdit <= cutoff && evidence3.body_edits.every((edit) => ms(edit.at) <= lastEdit)) {
+    return evidence3.body;
+  }
+  return null;
 }
 function labelsAt(evidence3, asOf) {
   const cutoff = ms(asOf);
@@ -13492,7 +13501,7 @@ var TIMELINE_TYPES = "itemTypes:[LABELED_EVENT,UNLABELED_EVENT,RENAMED_TITLE_EVE
 var EDITS = `${PAGE} nodes{ editedAt diff }`;
 var COMMITS = `${PAGE} nodes{ commit{ oid message author{ name email user{ login } } } }`;
 var CONTEXTS = `${PAGE} nodes{ __typename ... on CheckRun{ completedAt conclusion } ... on StatusContext{ createdAt state } }`;
-var EVIDENCE_FIELDS = `number createdAt mergedAt title body headRefName
+var EVIDENCE_FIELDS = `number createdAt mergedAt title body lastEditedAt headRefName
   reviews(first:100){ ${REVIEWS} }
   userContentEdits(first:100){ ${EDITS} }
   commits(first:100){ ${COMMITS} }`;
@@ -13560,6 +13569,7 @@ function normalizeEvidence(pr2) {
     merged_at: pr2["mergedAt"] ?? null,
     title: pr2["title"],
     body: pr2["body"] ?? null,
+    ...pr2["lastEditedAt"] === null || typeof pr2["lastEditedAt"] === "string" ? { last_edited_at: pr2["lastEditedAt"] } : {},
     head_ref: pr2["headRefName"] ?? null,
     reviews: present(pr2["reviews"]).map((review) => ({ id: review.id, state: review.state, submitted_at: review.submittedAt, author: review.author?.login ?? null })),
     dismissals: [],
@@ -13763,6 +13773,11 @@ function chunkNumbers(numbers) {
   for (let i = 0; i < sorted.length; i += EVIDENCE_BATCH_SIZE) chunks.push(sorted.slice(i, i + EVIDENCE_BATCH_SIZE));
   return chunks;
 }
+function needsBodyProof(value) {
+  if (!value || !("body_edits" in value) || !value.merged_at || value.last_edited_at !== void 0 || value.body === null) return false;
+  const merged = Date.parse(value.merged_at);
+  return value.body_edits.every((edit) => Date.parse(edit.at) <= merged) && bodyAt(value, value.merged_at) === null;
+}
 function captureRepo(kind, repo, repoDir, numbers, graphql, log, now = () => /* @__PURE__ */ new Date()) {
   const dir = captureDir(repoDir, kind);
   mkdirSync2(dir, { recursive: true, mode: 448 });
@@ -13772,13 +13787,19 @@ function captureRepo(kind, repo, repoDir, numbers, graphql, log, now = () => /* 
   chunks.forEach((chunk, index) => {
     const path4 = batchPath(dir, chunk);
     const cached = readCapturedBatch(repoDir, kind, chunk);
-    const itemsByNumber = new Map(cached?.items.filter((item) => item.error !== "capture_failed").map((item) => [item.pr_number, item]));
-    const pending = chunk.filter((number) => !itemsByNumber.has(number));
+    const itemsByNumber = new Map(cached?.items.map((item) => [item.pr_number, item]));
+    const pending = chunk.filter((number) => {
+      const item = itemsByNumber.get(number);
+      return !item || item.error === "capture_failed" || needsBodyProof(item.value);
+    });
     if (!pending.length) return;
     const items = fetchBatch(kind, repo, pending, graphql, log);
     failed += items.filter((item) => item.error === "capture_failed").length;
     fetched += pending.length;
-    for (const item of items) itemsByNumber.set(item.pr_number, item);
+    for (const item of items) {
+      if (item.error === "capture_failed" && itemsByNumber.get(item.pr_number)?.value) continue;
+      itemsByNumber.set(item.pr_number, item);
+    }
     writeBatch(path4, chunk.map((number) => itemsByNumber.get(number)), now);
     if (index % 100 === 0) log(`info: ${repo}: ${kind} batch ${index + 1}/${chunks.length}`);
   });
@@ -16144,8 +16165,10 @@ var SEARCH_QUERY = `query($q:String!,$after:String){
 var COUNT_QUERY = `query($q:String!){ search(type:ISSUE, query:$q, first:1){ issueCount } }`;
 var SEARCH_CAP = 1e3;
 var DAY_MS2 = 864e5;
+var SECOND_MS = 1e3;
 var EMPTY_TREE_SHA3 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 var isoDay = (ms2) => new Date(ms2).toISOString().slice(0, 10);
+var isoSecond = (ms2) => new Date(ms2).toISOString().replace(".000Z", "Z");
 function enumerateCorpusRepo(target2, deps) {
   const commits = readFirstParent(target2, deps.runGit);
   const rollups = readRollupMembers(target2, deps.runGit, commits);
@@ -16350,10 +16373,11 @@ function fetchMergedPrs(target2, deps) {
   const out = /* @__PURE__ */ new Map();
   const firstDay = Math.floor(target2.from.getTime() / DAY_MS2) * DAY_MS2;
   const lastDay = Math.floor((target2.until.getTime() - 1) / DAY_MS2) * DAY_MS2;
-  const pending = [[firstDay, lastDay]];
+  const pending = [{ lo: firstDay, hi: lastDay, step: DAY_MS2 }];
   while (pending.length) {
-    const [lo, hi] = pending.shift();
-    const range = `${isoDay(lo)}..${isoDay(hi)}`;
+    const { lo, hi, step } = pending.shift();
+    const format = step === DAY_MS2 ? isoDay : isoSecond;
+    const range = `${format(lo)}..${format(hi)}`;
     const q = `repo:${target2.repo} is:pr is:merged merged:${range}`;
     const cacheKey = `merged:${range}`;
     const cached = deps.cache?.get(cacheKey);
@@ -16363,9 +16387,11 @@ function fetchMergedPrs(target2, deps) {
     }
     const count = deps.graphql(COUNT_QUERY, { q }).search.issueCount;
     if (count > SEARCH_CAP) {
-      if (hi <= lo) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged on ${isoDay(lo)}; cannot slice further`);
-      const mid = lo + Math.floor((hi - lo) / DAY_MS2 / 2) * DAY_MS2;
-      pending.unshift([lo, mid], [mid + DAY_MS2, hi]);
+      if (hi <= lo && step === SECOND_MS) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged at ${isoSecond(lo)}; cannot slice further`);
+      const nextStep = hi <= lo ? SECOND_MS : step;
+      const last = hi <= lo ? hi + DAY_MS2 - SECOND_MS : hi;
+      const mid = lo + Math.floor((last - lo) / nextStep / 2) * nextStep;
+      pending.unshift({ lo, hi: mid, step: nextStep }, { lo: mid + nextStep, hi: last, step: nextStep });
       continue;
     }
     const slice = [];
@@ -16658,7 +16684,7 @@ function readLabelArchive(dir, repo, branch, current, readLabels) {
 
 // src/corpus/fix-archive.ts
 import { createHash as createHash10, randomBytes as randomBytes2 } from "node:crypto";
-import { existsSync as existsSync8, readFileSync as readFileSync8, renameSync as renameSync3, writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync8, renameSync as renameSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { join as join11 } from "node:path";
 var VERSION = "corpus-fix-evidence/1.0.0";
 var digest = (bytes) => createHash10("sha256").update(bytes).digest("hex");
@@ -16669,7 +16695,7 @@ function readJSON(path4) {
 function atomicWrite(path4, data) {
   const pending = `${path4}.${randomBytes2(6).toString("hex")}.partial`;
   writeFileSync5(pending, data, { mode: 384 });
-  renameSync3(pending, path4);
+  renameSync4(pending, path4);
 }
 function readCovered(input, current, source, legacyAllowed) {
   const file = join11(source.dir, "fix-prs.jsonl");

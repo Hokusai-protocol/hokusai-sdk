@@ -201,4 +201,20 @@ describe('enumerateCorpusRepo', () => {
     enumerateCorpusRepo(target, { runGit: git, graphql: second.graphql, cache });
     expect(second.calls.filter((q) => q.includes('2025-01-01..2025-01-16'))).toEqual([]);
   });
+
+  it('splits a capped UTC day into non-overlapping timestamp ranges', () => {
+    const day = '2025-01-02';
+    const singleDay = { ...target, from: new Date(day), until: new Date('2025-01-03') };
+    const store = new Map<string, unknown>();
+    const cache = { get: (k: string) => store.get(k), set: (k: string, v: unknown) => void store.set(k, v) };
+    const first = fakeGraphql([], [], (q) => q.endsWith(`merged:${day}..${day}`) ? 2018 : 800);
+    enumerateCorpusRepo(singleDay, { runGit: fakeGit([]), graphql: first.graphql, cache });
+    expect([...store.keys()]).toEqual([
+      `merged:${day}T00:00:00Z..${day}T11:59:59Z`,
+      `merged:${day}T12:00:00Z..${day}T23:59:59Z`,
+    ]);
+    const second = fakeGraphql([], [], () => 2018);
+    enumerateCorpusRepo(singleDay, { runGit: fakeGit([]), graphql: second.graphql, cache });
+    expect(second.calls).toEqual([`repo:${REPO} is:pr is:merged merged:${day}..${day}`]);
+  });
 });
