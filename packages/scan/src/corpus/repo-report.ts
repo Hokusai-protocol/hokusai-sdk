@@ -143,10 +143,9 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
   let withoutDiff = 0;
   let missingLabels = 0;
 
-  // Never let git fetch a missing object: an unreadable diff stays unknown.
-  const previousLazy = process.env.GIT_NO_LAZY_FETCH;
-  process.env.GIT_NO_LAZY_FETCH = '1';
-  try {
+  // The CLI sets GIT_NO_LAZY_FETCH=1 so git never fetches a missing object
+  // from the blobless clone: an unreadable diff stays unknown.
+  {
     const byNumber = new Map(records.map((record) => [record.pr_number, record]));
     for (const chunk of chunkNumbers(records.map((record) => record.pr_number))) {
       const { evidence } = loadEvidenceChunk(repoDir, chunk);
@@ -188,9 +187,6 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
         evidenceRows.push({ pr_number: number, merge_sha: record.merge_sha, agent_at_merge: agentAtMerge(record, ev, markerByPr.get(number) ?? null) });
       }
     }
-  } finally {
-    if (previousLazy === undefined) delete process.env.GIT_NO_LAZY_FETCH;
-    else process.env.GIT_NO_LAZY_FETCH = previousLazy;
   }
 
   const dates = rows.map((row) => row.merged_at).sort();

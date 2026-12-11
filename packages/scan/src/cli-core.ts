@@ -257,6 +257,8 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
     if (command.startsWith('corpus-')) {
+      // corpus-repo-report reads blobless clones offline: never fetch a missing object.
+      if (command === 'corpus-repo-report') process.env.GIT_NO_LAZY_FETCH = '1';
       const result = runCorpusCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd() });
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
