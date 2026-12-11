@@ -26,6 +26,7 @@ import {
   type ArbiterSurvivalLabelV1,
   type HorizonDays,
   type ReportPolicy,
+  type SurvivalLabelProjectionV1,
 } from '@hokusai/core';
 import { attributePullRequest, resolveAttributionConfig, toReportAttribution } from '../attribution/engine.js';
 import { extractCandidateFeatures } from '../candidate-features.js';
@@ -71,9 +72,19 @@ export interface CorpusRepoReportResult {
 
 type FeatureRowLite = { pr_number: number; merge_sha: string; features: Record<string, unknown> };
 
-function readGzipJsonl<T>(path: string): T[] {
-  // gunzip reads every member of a multi-member file.
-  return gunzipSync(readFileSync(path)).toString('utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as T);
+/**
+ * Each row of a gzipped JSONL file (every member of a multi-member file).
+ * Lines are decoded one at a time: a large repo's S2 file decompresses past
+ * the longest string Node can hold.
+ */
+function* readGzipJsonl<T>(path: string): Generator<T> {
+  const raw = gunzipSync(readFileSync(path));
+  for (let start = 0; start < raw.length; ) {
+    const end = raw.indexOf(0x0a, start);
+    const stop = end === -1 ? raw.length : end;
+    if (stop > start) yield JSON.parse(raw.toString('utf8', start, stop)) as T;
+    start = stop + 1;
+  }
 }
 
 /** The live scanner's rule (merge-evidence.ts): a missing identity never reads as "no agent". */
@@ -110,10 +121,13 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
     return true;
   });
 
-  const labelsByPr = new Map<string, Map<number, ArbiterSurvivalLabelV1>>();
+  // Projected as they are read: the projection hashes the full label, and only it is kept.
+  const inWindow = new Set(records.map((record) => record.pr_url));
+  const labelsByPr = new Map<string, Map<number, SurvivalLabelProjectionV1>>();
   for (const row of readGzipJsonl<ArbiterSurvivalLabelV1>(join(repoDir, 's2.jsonl.gz'))) {
-    const byHorizon = labelsByPr.get(row.prUrl) ?? new Map<number, ArbiterSurvivalLabelV1>();
-    byHorizon.set(row.horizon_days, row);
+    if (!inWindow.has(row.prUrl)) continue;
+    const byHorizon = labelsByPr.get(row.prUrl) ?? new Map<number, SurvivalLabelProjectionV1>();
+    byHorizon.set(row.horizon_days, projectSurvivalLabel(row));
     labelsByPr.set(row.prUrl, byHorizon);
   }
   const markerByPr = new Map<number, unknown>();
@@ -167,7 +181,7 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
         const labels = horizons.flatMap((horizon) => {
           const label = byHorizon?.get(horizon);
           if (!label) { missingLabels++; return []; }
-          return [projectSurvivalLabel(label)];
+          return [label];
         });
         rows.push({ pr_number: number, merged_at: record.merged_at, attribution, features, labels, cost: null, prediction: null });
         cohort.push({ pr_number: number, merge_sha: record.merge_sha, merged_at: record.merged_at });
