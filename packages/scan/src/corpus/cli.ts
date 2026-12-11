@@ -52,6 +52,8 @@
  */
 
 import { runFeatureAudit } from './feature-audit.js';
+import { runCorpusRepoReportCli } from './repo-report.js';
+import { SCAN_VERSION } from '../version.js';
 import { FEATURE_STEPS, runCorpusFeatures, type FeatureStep } from './feature-run.js';
 import { CiCaptureDeferred } from './feature-capture.js';
 import { insideGitWorkTree, runFeatureReplay } from './feature-replay.js';
@@ -149,6 +151,7 @@ export const CORPUS_COMMANDS = [
   'corpus-feature-audit',
   'corpus-features',
   'corpus-feature-replay',
+  'corpus-repo-report',
 ] as const;
 
 const RETRYABLE = /HTTP 50[234]|secondary rate limit|abuse|timed? ?out|ETIMEDOUT|ECONNRESET|was submitted too quickly|Something went wrong while executing your query|connection reset by peer|unexpected EOF|error connecting to|could not resolve host|unexpected end of JSON input/i;
@@ -336,6 +339,7 @@ export function runCorpusCli(command: string, argv: readonly string[], io: Corpu
     return { exitCode: 2 };
   }
   if (command === 'corpus-feature-audit') return runFeatureAudit(argv, io);
+  if (command === 'corpus-repo-report') return runCorpusRepoReportCli(argv, io, SCAN_VERSION);
   type Values = { manifest?: string; 'cache-dir'?: string; repo?: string; 'as-of'?: string; out?: string; notes?: string; plan?: string; 'exclude-slice'?: string; 'exclude-sample'?: string[]; seed?: string; sample?: string; gold?: string; sheet?: string; definition?: string; step?: string; 'ci-capture-from'?: string; 'archive-cache-dir'?: string };
   let values: Values;
   let entries: CohortRepo[];
