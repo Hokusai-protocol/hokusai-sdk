@@ -27,7 +27,13 @@ const read = (name: string): any =>
   JSON.parse(readFileSync(join(root, name), 'utf8'));
 const schema = read('arbiter-report.v2.schema.json') as Record<string, unknown>;
 const ajv = new Ajv2020({ allErrors: true, strict: false }).compile(schema);
-const VALID = ['retrospective', 'time-split', 'suppressed', 'unavailable'];
+const VALID = [
+  'retrospective',
+  'time-split',
+  'reader-split',
+  'suppressed',
+  'unavailable',
+];
 
 describe('arbiter_report/v2 (proposed)', () => {
   it('exports the per-prediction rules the validator applies', () => {
@@ -186,8 +192,10 @@ describe('deriveRetrospectiveCounts', () => {
     horizon_days: 30,
     calibration_ref: 'c',
     segment: 'all',
+    period: 'all',
   };
   type Spec = {
+    merged?: string;
     agent?: PrRowV2['agent_at_merge'];
     flagged?: boolean | null;
     positive?: boolean | null;
@@ -198,6 +206,7 @@ describe('deriveRetrospectiveCounts', () => {
     specs.map(
       (s) =>
         ({
+          merged_at: s.merged ?? '2026-03-01T00:00:00Z',
           agent_at_merge: s.agent ?? 'agent',
           targets: [
             {
@@ -232,6 +241,25 @@ describe('deriveRetrospectiveCounts', () => {
           ],
         }) as unknown as PrRowV2,
     );
+
+  it('splits at the reader cutoff by UTC day, and gives the base rate', () => {
+    const specs: Spec[] = [
+      { merged: '2026-06-30T23:59:59Z', flagged: true, positive: true },
+      { merged: '2026-07-01T00:00:00Z', flagged: true, positive: false },
+      { merged: '2026-08-01T00:00:00Z', flagged: false, positive: true },
+      { merged: 'not a time', flagged: true, positive: true },
+    ];
+    const after: RetrospectiveKey = { ...key, period: 'after_reader_cutoff' };
+    const all = deriveRetrospectiveCounts(rows(specs), key, '2026-06-30');
+    expect(all.counts).toMatchObject({ scored: 4, positive: 3 });
+    expect(all.base_rate).toEqual({ n: 4, value: 0.75 });
+    const late = deriveRetrospectiveCounts(rows(specs), after, '2026-06-30');
+    // The PR merged on the cutoff day and the one with no readable time are not "after".
+    expect(late.counts).toMatchObject({ scored: 2, tp: 0, fp: 1, fn: 1 });
+    expect(late.base_rate).toEqual({ n: 2, value: 0.5 });
+    // No cutoff: the period is empty, never the whole cohort.
+    expect(deriveRetrospectiveCounts(rows(specs), after).counts.scored).toBe(0);
+  });
 
   it('counts a perfect predictor', () => {
     const d = deriveRetrospectiveCounts(

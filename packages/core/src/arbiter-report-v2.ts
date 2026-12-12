@@ -12,9 +12,11 @@
  * - `retrospective.calibrations`: the portable prior and the repo-calibrated
  *   variant, each with its threshold and fit provenance, or a typed reason it
  *   is unavailable.
- * - `retrospective.results`: one per (target, horizon, calibration, segment),
- *   with confusion counts, exclusion reasons and precision/recall/flag-rate
- *   cells whose denominators are declared.
+ * - `retrospective.results`: one per (target, horizon, calibration, segment,
+ *   period), with confusion counts, exclusion reasons and precision, recall,
+ *   flag-rate and base-rate cells whose denominators are declared.
+ * - A head whose scores depend on a language model names that reader and its
+ *   knowledge cutoff, and every result is repeated for PRs merged after it.
  * - Per PR: target outcomes per (target, horizon), one prediction per
  *   calibration with its eligibility, and agent attribution as of merge.
  *
@@ -46,6 +48,12 @@ export const RETROSPECTIVE_TARGETS = Object.freeze(
 export type RetrospectiveTarget = string;
 export const RETROSPECTIVE_SEGMENTS = ['all', 'agent_attributed'] as const;
 export type RetrospectiveSegment = (typeof RETROSPECTIVE_SEGMENTS)[number];
+/**
+ * `after_reader_cutoff`: only PRs merged after the reader's knowledge cutoff.
+ * The reader cannot have seen those PRs, or what happened to them, in training.
+ */
+export const RETROSPECTIVE_PERIODS = ['all', 'after_reader_cutoff'] as const;
+export type RetrospectivePeriod = (typeof RETROSPECTIVE_PERIODS)[number];
 export const RETROSPECTIVE_CALIBRATION_KINDS = [
   'portable',
   'repo_calibrated',
@@ -80,6 +88,23 @@ export const RETROSPECTIVE_UNAVAILABLE_REASONS = [
 export type RetrospectiveUnavailableReason =
   (typeof RETROSPECTIVE_UNAVAILABLE_REASONS)[number];
 
+/**
+ * Why a PR that was scored has no row in the report. The report has one row per
+ * commit that landed on the default branch; a file of scores has one per PR.
+ *
+ * - `shared_landing_commit`: several PRs landed in one commit, and the report's
+ *   row for that commit is another PR.
+ * - `outside_report_window`: the PR merged outside the report's window.
+ * - `not_in_report`: the PR's landing commit has no row in the report.
+ */
+export const SCORED_NOT_REPORTED_REASONS = [
+  'shared_landing_commit',
+  'outside_report_window',
+  'not_in_report',
+] as const;
+export type ScoredNotReportedReason =
+  (typeof SCORED_NOT_REPORTED_REASONS)[number];
+
 export const ARBITER_REPORT_V2_INVARIANT_CODES = [
   'retrospective_status_mismatch',
   'reference_unknown',
@@ -99,6 +124,9 @@ export const ARBITER_REPORT_V2_INVARIANT_CODES = [
   'result_counts_not_reproducible',
   'result_metric_mismatch',
   'zero_denominator_shown',
+  'reader_cutoff_missing',
+  'reader_period_missing',
+  'scored_not_reported_inconsistent',
 ] as const;
 export type ArbiterReportV2InvariantCode =
   (typeof ARBITER_REPORT_V2_INVARIANT_CODES)[number];
@@ -117,14 +145,23 @@ export interface RetrospectiveHeadV2 {
   target: RetrospectiveTarget;
   horizon_days: 14 | 30 | 60;
   score_direction: 'higher_is_riskier';
+  /**
+   * The language model whose reading of each PR feeds the score, or null when
+   * the head uses none. PRs merged on or before `knowledge_cutoff` (a UTC
+   * date) may have been in the reader's own training data.
+   */
+  reader: { model: string; knowledge_cutoff: string } | null;
   training: {
     corpus_id: string;
-    dataset_version: string;
+    /** The training dataset: a version, a content hash, or both. */
+    dataset_version: string | null;
+    dataset_sha256: string | null;
     repo_count: number;
     /** Whether this report's repo is in the training, tuning or calibration data. */
     repo_membership: 'excluded' | 'included';
     split: 'leave_repo_out' | 'time_split';
-    split_manifest_sha256: string;
+    /** Null when the membership list is inside the artifact itself, which `artifact_sha256` covers. */
+    split_manifest_sha256: string | null;
     /** Latest merge time among training rows. */
     rows_merged_before: string;
     /** When the training labels were observed; later than every training merge. */
@@ -169,6 +206,7 @@ export interface RetrospectiveResultV2 {
   horizon_days: 14 | 30 | 60;
   calibration_ref: string;
   segment: RetrospectiveSegment;
+  period: RetrospectivePeriod;
   basis: 'out_of_sample_prediction';
   status: 'shown' | 'suppressed';
   suppression_reasons: SuppressionReason[];
@@ -182,6 +220,29 @@ export interface RetrospectiveResultV2 {
   recall: ReportCell;
   /** n = scored: flagged share of every scored PR, including immature ones. */
   flag_rate: ReportCell;
+  /** n = evaluable: the share of scored PRs with a known outcome that were reverted or repaired. */
+  base_rate: ReportCell;
+}
+
+/**
+ * What became of every PR in a file of scores, so that none is dropped
+ * silently. The PRs themselves are not in the payload: these are counts.
+ */
+export interface ScoredNotReportedV2 {
+  head_ref: string;
+  /** The calibration whose threshold decides `not_reported_flagged`. */
+  calibration_ref: string;
+  /** `all`, and `after_reader_cutoff` when the head names a reader. */
+  periods: {
+    period: RetrospectivePeriod;
+    /** PRs in the file of scores. Equals `reported` plus every `not_reported` count. */
+    scored: number;
+    /** Scored PRs that have a row in this report. */
+    reported: number;
+    not_reported: CountByReason<ScoredNotReportedReason>;
+    /** Of `not_reported`, the PRs whose score is at or above the threshold. */
+    not_reported_flagged: CountByReason<ScoredNotReportedReason>;
+  }[];
 }
 
 export interface PrTargetV2 {
@@ -229,6 +290,8 @@ export interface ArbiterReportV2 extends Omit<
     heads: RetrospectiveHeadV2[];
     calibrations: RetrospectiveCalibrationV2[];
     results: RetrospectiveResultV2[];
+    /** Null unless the head's scores came from a file of scores. */
+    scored_not_reported: ScoredNotReportedV2 | null;
   };
 }
 
@@ -308,13 +371,15 @@ const head = k.obj({
   target,
   horizon_days: horizon,
   score_direction: { const: 'higher_is_riskier' },
+  reader: k.nullable(k.obj({ model: k.modelId, knowledge_cutoff: k.date })),
   training: k.obj({
     corpus_id: k.id,
-    dataset_version: k.semver,
+    dataset_version: k.nullable(k.semver),
+    dataset_sha256: k.nullable(sha256),
     repo_count: k.int(1),
     repo_membership: k.en(['excluded', 'included']),
     split: k.en(['leave_repo_out', 'time_split']),
-    split_manifest_sha256: sha256,
+    split_manifest_sha256: k.nullable(sha256),
     rows_merged_before: k.timestamp,
     labels_observed_by: k.timestamp,
   }),
@@ -345,6 +410,7 @@ const result = k.obj({
   horizon_days: horizon,
   calibration_ref: k.id,
   segment: k.en(RETROSPECTIVE_SEGMENTS),
+  period: k.en(RETROSPECTIVE_PERIODS),
   basis: { const: 'out_of_sample_prediction' },
   status: k.en(['shown', 'suppressed']),
   suppression_reasons: k.reasons,
@@ -365,6 +431,7 @@ const result = k.obj({
   precision: k.cell,
   recall: k.cell,
   flag_rate: k.cell,
+  base_rate: k.cell,
 });
 
 const keptProps = without(v1.properties, ['retrospective', 'model_provenance']);
@@ -383,6 +450,22 @@ export const ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
       heads: k.arr(head, 4),
       calibrations: k.arr(calibration, 8),
       results: k.arr(result, 64),
+      scored_not_reported: k.nullable(
+        k.obj({
+          head_ref: k.id,
+          calibration_ref: k.id,
+          periods: k.arr(
+            k.obj({
+              period: k.en(RETROSPECTIVE_PERIODS),
+              scored: k.int(),
+              reported: k.int(),
+              not_reported: counted(SCORED_NOT_REPORTED_REASONS),
+              not_reported_flagged: counted(SCORED_NOT_REPORTED_REASONS),
+            }),
+            RETROSPECTIVE_PERIODS.length,
+          ),
+        }),
+      ),
     }),
   }),
   $defs: v1.$defs,
@@ -393,7 +476,7 @@ export const ARBITER_REPORT_V2_JSON_SCHEMA = Object.freeze({
 /** The key of one retrospective result. */
 export type RetrospectiveKey = Pick<
   RetrospectiveResultV2,
-  'target' | 'horizon_days' | 'calibration_ref' | 'segment'
+  'target' | 'horizon_days' | 'calibration_ref' | 'segment' | 'period'
 >;
 
 export interface DerivedRetrospective {
@@ -405,13 +488,29 @@ export interface DerivedRetrospective {
   precision: { n: number; value: number | null };
   recall: { n: number; value: number | null };
   flag_rate: { n: number; value: number | null };
+  base_rate: { n: number; value: number | null };
 }
 
-/** The three per-PR fields the counts are derived from. A full {@link PrRowV2} qualifies. */
+/** The per-PR fields the counts are derived from. A full {@link PrRowV2} qualifies. */
 export type RetrospectiveCountRow = Pick<
   PrRowV2,
-  'agent_at_merge' | 'targets' | 'predictions'
+  'merged_at' | 'agent_at_merge' | 'targets' | 'predictions'
 >;
+
+/**
+ * True when a PR merged after the reader's knowledge cutoff, a UTC date: on a
+ * later UTC day. An unreadable merge time is never "after".
+ */
+export const mergedAfterReaderCutoff = (
+  mergedAt: string,
+  knowledgeCutoff: string,
+): boolean => {
+  const time = Date.parse(mergedAt);
+  return (
+    Number.isFinite(time) &&
+    new Date(time).toISOString().slice(0, 10) > knowledgeCutoff
+  );
+};
 
 const tally = <R extends string>(
   order: readonly R[],
@@ -426,14 +525,21 @@ const tally = <R extends string>(
  * The single definition of a result's counts, shared by the validator and the
  * scanner (HOK-2826 step 4). The agent segment is PRs attributed to an agent
  * at merge; unknown attribution is in neither the agent segment nor counted
- * as human. Unknown outcomes are never negatives.
+ * as human. Unknown outcomes are never negatives. The `after_reader_cutoff`
+ * period keeps only PRs merged after `readerCutoff`, the knowledge cutoff of
+ * the result's head; with no cutoff it is empty.
  */
 export function deriveRetrospectiveCounts(
   prs: readonly RetrospectiveCountRow[],
   key: RetrospectiveKey,
+  readerCutoff: string | null = null,
 ): DerivedRetrospective {
   const rows = prs.filter(
-    (pr) => key.segment === 'all' || pr.agent_at_merge === 'agent',
+    (pr) =>
+      (key.segment === 'all' || pr.agent_at_merge === 'agent') &&
+      (key.period === 'all' ||
+        (readerCutoff !== null &&
+          mergedAfterReaderCutoff(pr.merged_at, readerCutoff))),
   );
   const c: RetrospectiveCountsV2 = {
     eligible: 0,
@@ -495,6 +601,7 @@ export function deriveRetrospectiveCounts(
     precision: ratio(c.tp, c.tp + c.fp),
     recall: ratio(c.tp, c.tp + c.fn),
     flag_rate: ratio(c.flagged, c.scored),
+    base_rate: ratio(c.positive, c.evaluable),
   };
 }
 
@@ -552,6 +659,67 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
       : !retro.unavailable_reasons.length || retro.results.length > 0
   )
     add('retrospective_status_mismatch', 'retrospective');
+
+  // Scored PRs without a row: the counts must add up, and never appear without a head to belong to.
+  const unreported = retro.scored_not_reported;
+  if (unreported) {
+    const path = 'retrospective.scored_not_reported';
+    const head = retro.heads.find((h) => h.head_ref === unreported.head_ref);
+    const calibration = retro.calibrations.find(
+      (c) => c.calibration_ref === unreported.calibration_ref,
+    );
+    if (!head) add('reference_unknown', `${path}.head_ref`);
+    if (
+      !calibration ||
+      calibration.head_ref !== unreported.head_ref ||
+      calibration.status !== 'available'
+    )
+      add('reference_unknown', `${path}.calibration_ref`);
+    const cutoff = head?.reader?.knowledge_cutoff ?? null;
+    const wanted = RETROSPECTIVE_PERIODS.filter(
+      (period) => period === 'all' || cutoff !== null,
+    );
+    const total = (counts: CountByReason<ScoredNotReportedReason>) =>
+      counts.reduce((sum, item) => sum + item.count, 0);
+    const of = (
+      counts: CountByReason<ScoredNotReportedReason>,
+      reason: ScoredNotReportedReason,
+    ) => counts.find((item) => item.reason === reason)?.count ?? 0;
+    const ordered = (counts: CountByReason<ScoredNotReportedReason>) =>
+      counts
+        .map((item) => SCORED_NOT_REPORTED_REASONS.indexOf(item.reason))
+        .every((index, i, all) => i === 0 || index > all[i - 1]!);
+    if (
+      unreported.periods.length !== wanted.length ||
+      unreported.periods.some((p, i) => p.period !== wanted[i])
+    )
+      add('scored_not_reported_inconsistent', `${path}.periods`);
+    const all = unreported.periods.find((p) => p.period === 'all');
+    unreported.periods.forEach((p, i) => {
+      const inPeriod = report.prs.filter(
+        (pr) =>
+          p.period === 'all' ||
+          (cutoff !== null && mergedAfterReaderCutoff(pr.merged_at, cutoff)),
+      ).length;
+      if (
+        p.scored !== p.reported + total(p.not_reported) ||
+        p.reported > inPeriod ||
+        !ordered(p.not_reported) ||
+        !ordered(p.not_reported_flagged) ||
+        SCORED_NOT_REPORTED_REASONS.some(
+          (reason) =>
+            of(p.not_reported_flagged, reason) > of(p.not_reported, reason) ||
+            (all !== undefined &&
+              (of(p.not_reported, reason) > of(all.not_reported, reason) ||
+                of(p.not_reported_flagged, reason) >
+                  of(all.not_reported_flagged, reason))),
+        ) ||
+        (all !== undefined &&
+          (p.scored > all.scored || p.reported > all.reported))
+      )
+        add('scored_not_reported_inconsistent', `${path}.periods[${i}]`);
+    });
+  }
 
   const heads = new Map<string, RetrospectiveHeadV2>();
   retro.heads.forEach((h, i) => {
@@ -679,7 +847,7 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
   const keys = new Set<string>();
   retro.results.forEach((r, i) => {
     const path = `retrospective.results[${i}]`;
-    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}`;
+    const key = `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}/${r.period}`;
     if (keys.has(key)) add('result_key_duplicate', path);
     keys.add(key);
     if (!report.scan.horizons_days.includes(r.horizon_days))
@@ -700,7 +868,10 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
     if (r.status === 'shown' && !report.eligibility.retrospective)
       add('model_table_ineligible_but_shown', path);
 
-    const d = deriveRetrospectiveCounts(report.prs, r);
+    const cutoff = h?.reader?.knowledge_cutoff ?? null;
+    if (r.period === 'after_reader_cutoff' && cutoff === null)
+      add('reader_cutoff_missing', `${path}.period`);
+    const d = deriveRetrospectiveCounts(report.prs, r, cutoff);
     // Key order is not part of a JSON value: a report re-read from sorted-key JSON must still match.
     const same = (a: unknown, b: unknown) => sortedJson(a) === sortedJson(b);
     if (
@@ -710,7 +881,12 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
       !same(d.not_evaluable, r.not_evaluable)
     )
       add('result_counts_not_reproducible', `${path}.counts`);
-    for (const m of ['precision', 'recall', 'flag_rate'] as const) {
+    for (const m of [
+      'precision',
+      'recall',
+      'flag_rate',
+      'base_rate',
+    ] as const) {
       const cell = r[m];
       checkCell(cell, `${path}.${m}`, 'out_of_sample_prediction');
       if (r.status === 'suppressed' && !cell.suppressed)
@@ -725,6 +901,20 @@ function invariantV2(report: ArbiterReportV2): HokusaiFieldError[] {
           add('result_metric_mismatch', `${path}.${m}`);
       }
     }
+  });
+  // A head with a reader: every result is also given for PRs merged after the reader's cutoff.
+  retro.results.forEach((r, i) => {
+    const reader = heads.get(
+      calibrations.get(r.calibration_ref)?.head_ref ?? '',
+    )?.reader;
+    if (
+      reader &&
+      r.period === 'all' &&
+      !keys.has(
+        `${r.target}@${r.horizon_days}/${r.calibration_ref}/${r.segment}/after_reader_cutoff`,
+      )
+    )
+      add('reader_period_missing', `retrospective.results[${i}]`);
   });
   return errors;
 }

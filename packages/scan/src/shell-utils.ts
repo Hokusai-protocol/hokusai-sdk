@@ -20,6 +20,7 @@ export interface ExecArgvCommandResult {
   exitCode: number;
   /** Whether spawning the executable itself failed (for example ENOENT). */
   failed: boolean;
+  timedOut?: true;
 }
 
 function commandOutputToString(value: unknown): string {
@@ -117,6 +118,7 @@ export function execArgvCommand(
       stderr: commandOutputToString(commandError.stderr),
       exitCode: typeof commandError.status === 'number' ? commandError.status : -1,
       failed,
+      ...(commandError.code === 'ETIMEDOUT' ? { timedOut: true } : {}),
     };
   }
 }

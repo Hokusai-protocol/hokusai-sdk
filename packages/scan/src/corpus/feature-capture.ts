@@ -15,18 +15,30 @@
  * events. The timeline step splits any batch whose total nears the cap.
  */
 
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { GraphqlRunner } from './enumerate.js';
-import { CI_FAILED_STATES, type CiEvidence, type PrEvidence } from './features.js';
+import { bodyAt, CI_FAILED_STATES, type CiEvidence, type PrEvidence } from './features.js';
 
 export const EVIDENCE_BATCH_SIZE = 25;
 
-/** The probe found no retained CI before 2025Q4; this leaves a quarter of margin. */
+/**
+ * The corpus default for the earliest merge whose CI is captured. The cohort probe found no
+ * retained CI before 2025Q4; this leaves a quarter of margin. A run over another repo or window
+ * passes its own date (`corpus-features --ci-capture-from`).
+ */
 export const CI_CAPTURE_FROM = '2025-07-01T00:00:00Z';
 
 export type CaptureKind = 'evidence' | 'ci' | 'timeline';
+export type CiDeferralReason = 'retry_exhausted' | 'time_budget_exhausted' | 'rate_limited' | 'incomplete_response';
+
+export class CiCaptureDeferred extends Error {
+  constructor(readonly reason: CiDeferralReason) {
+    super(reason);
+  }
+}
 
 /** Well under the ~310 timeline nodes GitHub returns per query before it silently truncates. */
 export const TIMELINE_SPLIT_NODES = 150;
@@ -46,7 +58,7 @@ const EDITS = `${PAGE} nodes{ editedAt diff }`;
 const COMMITS = `${PAGE} nodes{ commit{ oid message author{ name email user{ login } } } }`;
 const CONTEXTS = `${PAGE} nodes{ __typename ... on CheckRun{ completedAt conclusion } ... on StatusContext{ createdAt state } }`;
 
-const EVIDENCE_FIELDS = `number createdAt mergedAt title body headRefName
+const EVIDENCE_FIELDS = `number createdAt mergedAt title body lastEditedAt headRefName
   reviews(first:100){ ${REVIEWS} }
   userContentEdits(first:100){ ${EDITS} }
   commits(first:100){ ${COMMITS} }`;
@@ -136,6 +148,7 @@ export function normalizeEvidence(pr: PrResponse): PrEvidence {
     merged_at: (pr['mergedAt'] as string | null) ?? null,
     title: pr['title'] as string,
     body: (pr['body'] as string | null) ?? null,
+    ...(pr['lastEditedAt'] === null || typeof pr['lastEditedAt'] === 'string' ? { last_edited_at: pr['lastEditedAt'] } : {}),
     head_ref: (pr['headRefName'] as string | null) ?? null,
     reviews: present<RawReview>(pr['reviews']).map((review) => ({ id: review.id, state: review.state, submitted_at: review.submittedAt, author: review.author?.login ?? null })),
     dismissals: [],
@@ -161,35 +174,91 @@ export function normalizeCi(pr: PrResponse): CiEvidence | null {
   };
 }
 
+function ciContexts(pr: PrResponse | null | undefined): Connection<RawContext> | null {
+  const commits = pr?.['commits'] as { nodes: { commit: { statusCheckRollup: { contexts: Connection<RawContext> } | null } }[] } | undefined;
+  if (!Array.isArray(commits?.nodes)) throw new CiCaptureDeferred('incomplete_response');
+  const rollup = commits.nodes[0]?.commit?.statusCheckRollup;
+  if (rollup === null || commits.nodes.length === 0) return null;
+  if (!rollup?.contexts) throw new CiCaptureDeferred('incomplete_response');
+  return rollup.contexts;
+}
+
 function drainContexts(pr: PrResponse, repo: string, graphql: GraphqlRunner): void {
-  const rollup = (pr['commits'] as { nodes: ({ commit: { statusCheckRollup: { contexts: Connection<unknown> } | null } } | null)[] | null }).nodes?.[0]?.commit.statusCheckRollup;
-  if (!rollup) return;
-  let info = rollup.contexts.pageInfo;
-  while (info.hasNextPage) {
-    const page = runQuery(graphql, repo, `pr: pullRequest(number:${pr.number}){ commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:100,after:${JSON.stringify(info.endCursor)}){ ${CONTEXTS} } } } } } }`);
-    const next = (page['pr']?.['commits'] as { nodes: { commit: { statusCheckRollup: { contexts: Connection<unknown> } | null } }[] } | undefined)?.nodes[0]?.commit.statusCheckRollup?.contexts;
-    if (!next) break;
-    rollup.contexts.nodes = [...(rollup.contexts.nodes ?? []), ...(next.nodes ?? [])];
-    info = next.pageInfo;
+  const first = ciContexts(pr);
+  if (!first) return;
+  const seen = new Set<string>();
+  let page = first;
+  for (;;) {
+    if (!Array.isArray(page.nodes) || page.nodes.some((node) => node === null) || typeof page.pageInfo?.hasNextPage !== 'boolean') {
+      throw new CiCaptureDeferred('incomplete_response');
+    }
+    if (!page.pageInfo.hasNextPage) return;
+    const cursor = page.pageInfo.endCursor;
+    if (!cursor || seen.has(cursor)) throw new CiCaptureDeferred('incomplete_response');
+    seen.add(cursor);
+    const next = runQuery(graphql, repo, `pr: pullRequest(number:${pr.number}){ commits(last:1){ nodes{ commit{ statusCheckRollup{ contexts(first:100,after:${JSON.stringify(cursor)}){ ${CONTEXTS} } } } } } }`);
+    const contexts = ciContexts(next?.['pr']);
+    if (!Array.isArray(contexts?.nodes)) throw new CiCaptureDeferred('incomplete_response');
+    first.nodes = [...(first.nodes ?? []), ...contexts.nodes];
+    page = contexts;
   }
 }
 
 export type CapturedItem<T> = { pr_number: number; value: T | null; error: string | null };
+
+/** Validates and normalizes one PR's strict capture. Throws or returns null when anything is missing. */
+function finishStrictEvidence(pr: PrResponse | null | undefined, timeline: PrResponse | null | undefined, number: number, repo: string, graphql: GraphqlRunner): PrEvidence | null {
+  if (!pr || !timeline) return null;
+  drainCompleteConnections(pr, repo, graphql, FOLLOW_UPS);
+  drainCompleteConnections(timeline, repo, graphql, TIMELINE_FOLLOW_UP);
+  if (pr.number !== number || timeline.number !== number || typeof pr['title'] !== 'string' || (pr['body'] !== null && typeof pr['body'] !== 'string')) return null;
+  if (present<RawTimeline>(timeline['timelineItems']).some((event) => event.__typename === 'RenamedTitleEvent' && (typeof event.previousTitle !== 'string' || typeof event.currentTitle !== 'string'))) return null;
+  return { ...normalizeEvidence(pr), ...normalizeTimeline(timeline), history_complete: { title: true, body: true } };
+}
 
 /** Capture one PR in memory, without writing raw evidence or upstream errors to disk or diagnostics. */
 export function capturePrEvidence(repo: string, number: number, graphql: GraphqlRunner): PrEvidence | null {
   try {
     const pr = runQuery(graphql, repo, `pr: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`)['pr'];
     const timeline = runQuery(graphql, repo, `pr: pullRequest(number:${number}){ ${TIMELINE_FIELDS} }`)['pr'];
-    if (!pr || !timeline) return null;
-    drainCompleteConnections(pr, repo, graphql, FOLLOW_UPS);
-    drainCompleteConnections(timeline, repo, graphql, TIMELINE_FOLLOW_UP);
-    if (pr.number !== number || timeline.number !== number || typeof pr['title'] !== 'string' || (pr['body'] !== null && typeof pr['body'] !== 'string')) return null;
-    if (present<RawTimeline>(timeline['timelineItems']).some((event) => event.__typename === 'RenamedTitleEvent' && (typeof event.previousTitle !== 'string' || typeof event.currentTitle !== 'string'))) return null;
-    return { ...normalizeEvidence(pr), ...normalizeTimeline(timeline), history_complete: { title: true, body: true } };
+    return finishStrictEvidence(pr, timeline, number, repo, graphql);
   } catch {
     return null;
   }
+}
+
+/**
+ * `capturePrEvidence` for several PRs in two queries instead of two per PR.
+ * Each PR passes the same checks as a single capture. A batch that fails, or
+ * whose timeline nears GitHub's per-query node cap, is split; a PR that still
+ * cannot be read in a batch is captured on its own.
+ */
+export function capturePrEvidenceBatch(repo: string, numbers: readonly number[], graphql: GraphqlRunner): Map<number, PrEvidence | null> {
+  const out = new Map<number, PrEvidence | null>();
+  if (numbers.length === 0) return out;
+  if (numbers.length === 1) return out.set(numbers[0]!, capturePrEvidence(repo, numbers[0]!, graphql));
+  const split = () => {
+    const middle = numbers.length >>> 1;
+    return new Map([...capturePrEvidenceBatch(repo, numbers.slice(0, middle), graphql), ...capturePrEvidenceBatch(repo, numbers.slice(middle), graphql)]);
+  };
+  let prs: Repository;
+  let timelines: Repository;
+  try {
+    prs = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`).join('\n'));
+    timelines = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${TIMELINE_FIELDS} }`).join('\n'));
+    const nodes = numbers.reduce((sum, number) => sum + (((timelines[`pr${number}`]?.['timelineItems'] as Connection<unknown> | undefined)?.nodes ?? []).length), 0);
+    if (nodes >= TIMELINE_SPLIT_NODES) return split();
+  } catch {
+    return split();
+  }
+  for (const number of numbers) {
+    let value: PrEvidence | null;
+    try { value = finishStrictEvidence(prs[`pr${number}`], timelines[`pr${number}`], number, repo, graphql); }
+    catch { value = null; }
+    // The single capture decides: a PR a batch could not read may still be readable alone.
+    out.set(number, value ?? capturePrEvidence(repo, number, graphql));
+  }
+  return out;
 }
 
 /** Capture CI from an immutable commit, never the PR's mutable current head. */
@@ -215,21 +284,47 @@ export function captureCommitCi(repo: string, number: number, sha: string, graph
   return { pr_number: number, contexts };
 }
 
+/**
+ * `captureCommitCi` for several commits in one query. Only complete answers
+ * are returned: a commit that is missing here (more than one page of checks,
+ * or a failed query) is the single capture's to answer.
+ */
+export function captureCommitCiBatch(repo: string, items: readonly { number: number; sha: string }[], graphql: GraphqlRunner): Map<string, CiEvidence | null> {
+  const out = new Map<string, CiEvidence | null>();
+  const valid = items.filter((item) => /^[0-9a-f]{40}$/i.test(item.sha));
+  if (valid.length === 0) return out;
+  let result: Repository;
+  try {
+    result = runQuery(graphql, repo, valid.map((item, index) => `c${index}: object(oid:${JSON.stringify(item.sha)}){ ... on Commit { statusCheckRollup { contexts(first:100){ ${CONTEXTS} } } } }`).join('\n'));
+  } catch {
+    if (valid.length === 1) return out;
+    const middle = valid.length >>> 1;
+    return new Map([...captureCommitCiBatch(repo, valid.slice(0, middle), graphql), ...captureCommitCiBatch(repo, valid.slice(middle), graphql)]);
+  }
+  valid.forEach((item, index) => {
+    const commit = result[`c${index}`] as unknown as { statusCheckRollup?: { contexts?: Connection<RawContext> } | null } | null | undefined;
+    if (commit === undefined) return;
+    const connection = commit?.statusCheckRollup?.contexts;
+    if (!connection) { out.set(`${item.number}:${item.sha}`, null); return; }
+    if (!connection.pageInfo || connection.pageInfo.hasNextPage !== false) return;
+    out.set(`${item.number}:${item.sha}`, {
+      pr_number: item.number,
+      contexts: (connection.nodes ?? []).filter((node): node is RawContext => node !== null).map((context) => ({ at: context.completedAt ?? context.createdAt ?? null, failed: CI_FAILED_STATES.includes(context.conclusion ?? context.state ?? '') })),
+    });
+  });
+  return out;
+}
+
 /** A batch that fails is split, so one oversized PR cannot lose its neighbours. */
-function fetchBatch<T>(kind: CaptureKind, repo: string, numbers: readonly number[], graphql: GraphqlRunner, log: (line: string) => void): CapturedItem<T>[] {
+function fetchBatch<T>(kind: Exclude<CaptureKind, 'ci'>, repo: string, numbers: readonly number[], graphql: GraphqlRunner, log: (line: string) => void): CapturedItem<T>[] {
   if (kind === 'timeline') return fetchTimeline(repo, numbers, graphql, log) as CapturedItem<T>[];
   try {
-    const fields = kind === 'evidence' ? EVIDENCE_FIELDS : CI_FIELDS;
-    const repository = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${fields} }`).join('\n'));
+    const repository = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${EVIDENCE_FIELDS} }`).join('\n'));
     return numbers.map((number) => {
       const pr = repository[`pr${number}`];
       if (!pr) return { pr_number: number, value: null, error: 'not_found' };
-      if (kind === 'evidence') {
-        drainConnections(pr, repo, graphql);
-        return { pr_number: number, value: normalizeEvidence(pr) as T, error: null };
-      }
-      drainContexts(pr, repo, graphql);
-      return { pr_number: number, value: normalizeCi(pr) as T | null, error: null };
+      drainConnections(pr, repo, graphql);
+      return { pr_number: number, value: normalizeEvidence(pr) as T, error: null };
     });
   } catch (error) {
     if (numbers.length > 1) {
@@ -276,6 +371,12 @@ function fetchTimeline(repo: string, numbers: readonly number[], graphql: Graphq
 export const captureDir = (repoDir: string, kind: CaptureKind) => join(repoDir, 'feature-evidence', kind);
 const batchPath = (dir: string, numbers: readonly number[]) => join(dir, `${numbers[0]}-${numbers.at(-1)}.json.gz`);
 
+function writeBatch(path: string, items: CapturedItem<unknown>[], now: () => Date): void {
+  const scratch = `${path}.${randomUUID()}.partial`;
+  writeFileSync(scratch, gzipSync(JSON.stringify({ captured_at: now().toISOString(), items })), { mode: 0o600 });
+  renameSync(scratch, path);
+}
+
 export function chunkNumbers(numbers: readonly number[]): number[][] {
   const sorted = [...numbers].sort((a, b) => a - b);
   const chunks: number[][] = [];
@@ -283,8 +384,16 @@ export function chunkNumbers(numbers: readonly number[]): number[][] {
   return chunks;
 }
 
+function needsBodyProof(value: PrEvidence | TimelineEvidence | null): boolean {
+  if (!value || !('body_edits' in value) || !value.merged_at ||
+      value.last_edited_at !== undefined || value.body === null) return false;
+  const merged = Date.parse(value.merged_at);
+  return value.body_edits.every((edit) => Date.parse(edit.at) <= merged) &&
+    bodyAt(value, value.merged_at) === null;
+}
+
 export function captureRepo(
-  kind: CaptureKind,
+  kind: Exclude<CaptureKind, 'ci'>,
   repo: string,
   repoDir: string,
   numbers: readonly number[],
@@ -299,16 +408,76 @@ export function captureRepo(
   let failed = 0;
   chunks.forEach((chunk, index) => {
     const path = batchPath(dir, chunk);
-    if (existsSync(path)) return;
-    const items = fetchBatch(kind, repo, chunk, graphql, log);
+    const cached = readCapturedBatch<PrEvidence | TimelineEvidence>(repoDir, kind, chunk);
+    const itemsByNumber = new Map(cached?.items.map((item) => [item.pr_number, item]));
+    const pending = chunk.filter((number) => {
+      const item = itemsByNumber.get(number);
+      return !item || item.error === 'capture_failed' || needsBodyProof(item.value);
+    });
+    if (!pending.length) return;
+    const items = fetchBatch<PrEvidence | TimelineEvidence>(kind, repo, pending, graphql, log);
     failed += items.filter((item) => item.error === 'capture_failed').length;
-    fetched += chunk.length;
-    const scratch = `${path}.partial`;
-    writeFileSync(scratch, gzipSync(JSON.stringify({ captured_at: now().toISOString(), items })), { mode: 0o600 });
-    renameSync(scratch, path);
+    fetched += pending.length;
+    for (const item of items) {
+      // Keep the rest of the original evidence when a proof refresh fails.
+      if (item.error === 'capture_failed' && itemsByNumber.get(item.pr_number)?.value) continue;
+      itemsByNumber.set(item.pr_number, item);
+    }
+    writeBatch(path, chunk.map((number) => itemsByNumber.get(number)!), now);
     if (index % 100 === 0) log(`info: ${repo}: ${kind} batch ${index + 1}/${chunks.length}`);
   });
   return { batches: chunks.length, fetched, failed };
+}
+
+function fetchCiBatch(repo: string, numbers: readonly number[], graphql: GraphqlRunner): CapturedItem<CiEvidence>[] {
+  const repository = runQuery(graphql, repo, numbers.map((number) => `pr${number}: pullRequest(number:${number}){ ${CI_FIELDS} }`).join('\n'));
+  return numbers.map((number) => {
+    const pr = repository?.[`pr${number}`];
+    if (pr === null) return { pr_number: number, value: null, error: 'not_found' };
+    if (pr?.number !== number) throw new CiCaptureDeferred('incomplete_response');
+    drainContexts(pr, repo, graphql);
+    return { pr_number: number, value: normalizeCi(pr), error: null };
+  });
+}
+
+export function readCiBatches(repoDir: string, numbers: readonly number[]) {
+  return chunkNumbers(numbers).map((chunk) => {
+    const cached = readCapturedBatch<CiEvidence>(repoDir, 'ci', chunk);
+    const completed = new Map(cached?.items
+      .filter((item) => chunk.includes(item.pr_number) && (item.error === null || item.error === 'not_found'))
+      .map((item) => [item.pr_number, item]));
+    return { chunk, completed };
+  });
+}
+
+export function captureRepoCi(
+  repo: string,
+  repoDir: string,
+  batches: ReturnType<typeof readCiBatches>,
+  graphql: GraphqlRunner,
+  log: (line: string) => void,
+  now: () => Date = () => new Date(),
+): { fetched: number; deferred: CiDeferralReason | null } {
+  const dir = captureDir(repoDir, 'ci');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let fetched = 0;
+  for (const [index, { chunk, completed }] of batches.entries()) {
+    const pending = chunk.filter((number) => !completed.has(number));
+    if (!pending.length) continue;
+    let items: CapturedItem<CiEvidence>[];
+    try {
+      items = fetchCiBatch(repo, pending, graphql);
+    } catch (error) {
+      if (error instanceof CiCaptureDeferred) return { fetched, deferred: error.reason };
+      throw error;
+    }
+    // Merge into the existing checkpoint, including successful rows in older partial batches.
+    for (const item of items) completed.set(item.pr_number, item);
+    writeBatch(batchPath(dir, chunk), chunk.map((number) => completed.get(number)!), now);
+    fetched += items.length;
+    if (index % 100 === 0) log(`info: ${repo}: ci batch ${index + 1}/${batches.length}`);
+  }
+  return { fetched, deferred: null };
 }
 
 export function readCapturedBatch<T>(repoDir: string, kind: CaptureKind, chunk: readonly number[]): { captured_at: string; items: CapturedItem<T>[] } | null {

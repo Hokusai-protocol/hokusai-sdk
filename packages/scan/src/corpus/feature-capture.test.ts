@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GraphqlRunner } from './enumerate.js';
-import { TIMELINE_SPLIT_NODES, captureCommitCi, capturePrEvidence, captureRepo, chunkNumbers, normalizeCi, normalizeEvidence, normalizeTimeline, readCapturedBatch, type TimelineEvidence } from './feature-capture.js';
+import { createGhGraphql } from './cli.js';
+import { TIMELINE_SPLIT_NODES, captureCommitCi, capturePrEvidence, captureRepo, captureRepoCi, chunkNumbers, normalizeCi, normalizeEvidence, normalizeTimeline, readCapturedBatch, readCiBatches, type TimelineEvidence } from './feature-capture.js';
 import type { PrEvidence } from './features.js';
 
 const page = (nodes: unknown[], hasNextPage = false, endCursor: string | null = null) => ({ pageInfo: { hasNextPage, endCursor }, nodes });
@@ -151,6 +152,28 @@ describe('captureRepo', () => {
     expect(calls).toBe(1);
   });
 
+  it('refreshes only legacy PRs with recoverable missing merge-time bodies', () => {
+    const repoDir = tempDir();
+    const edit = '2026-01-01T01:00:00Z';
+    const missing = apiPr(2, { userContentEdits: page([{ editedAt: edit, diff: null }]) });
+    captureRepo('evidence', 'org/repo', repoDir, [1, 2], () => ({
+      repository: { pr1: apiPr(1), pr2: missing },
+    }), () => {});
+    const old = readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2])!.items[1];
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2], () => { throw new Error('offline'); }, () => {}).failed).toBe(1);
+    expect(readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2])!.items[1]).toEqual(old);
+    const graphql = vi.fn<GraphqlRunner>((query) => {
+      expect(fromBatch(query)).toEqual([2]);
+      expect(query).toContain('lastEditedAt');
+      return { repository: { pr2: { ...missing, lastEditedAt: edit } } };
+    });
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2], graphql, () => {}).fetched).toBe(1);
+    const repaired = readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2])!.items[1]!.value!;
+    expect(repaired.last_edited_at).toBe(edit);
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2], graphql, () => {}).fetched).toBe(0);
+    expect(graphql).toHaveBeenCalledTimes(1);
+  });
+
   it('follows every page of a truncated connection', () => {
     const graphql: GraphqlRunner = (query) => {
       if (query.includes('after:')) return { repository: { pr: { reviews: page([{ id: 'r2', state: 'APPROVED', submittedAt: 'b', author: null }]) } } };
@@ -173,6 +196,7 @@ describe('captureRepo', () => {
     expect(result.failed).toBe(1);
     const items = readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1, 2, 3])!.items;
     expect(items.map((item) => item.error)).toEqual([null, 'capture_failed', null]);
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1, 2, 3], graphql, () => {})).toMatchObject({ fetched: 1, failed: 1 });
   });
 
   it('records a deleted PR without failing the batch', () => {
@@ -185,5 +209,61 @@ describe('captureRepo', () => {
   it('chunks the same numbers the same way, whatever their order', () => {
     const numbers = Array.from({ length: 60 }, (_, index) => index + 1);
     expect(chunkNumbers([...numbers].reverse())).toEqual(chunkNumbers(numbers));
+  });
+});
+
+describe('optional CI checkpoints', () => {
+  const ok = (query: string) => ({
+    data: { repository: Object.fromEntries(fromBatch(query).map((number) => [`pr${number}`, apiPr(number, {
+      commits: page([{ commit: { statusCheckRollup: { contexts: page([{ __typename: 'CheckRun', completedAt: BEFORE_CI, conclusion: 'FAILURE' }]) } } }]),
+    })])) },
+  });
+  const success = (value: unknown) => ({ stdout: JSON.stringify(value), stderr: '', exitCode: 0, failed: false });
+
+  it('bounds transient retries, preserves the finished batch, and resumes only unfinished batches', () => {
+    const repoDir = tempDir();
+    const numbers = Array.from({ length: 51 }, (_, i) => i + 1);
+    const report = () => readCiBatches(repoDir, numbers);
+    const run = vi.fn((_file: string, args: readonly string[]) => {
+      const query = args[3]!;
+      if (fromBatch(query).includes(26)) {
+        return { stdout: '', stderr: 'HTTP 504', exitCode: 1, failed: false };
+      }
+      return success(ok(query));
+    });
+    const sleep = vi.fn();
+    const bounded = createGhGraphql(sleep, () => {}, performance.now() + 60_000, run);
+    expect(captureRepoCi('org/repo', repoDir, report(), bounded, () => {})).toEqual({ fetched: 25, deferred: 'retry_exhausted' });
+    expect(run.mock.calls.map(([, args]) => fromBatch(args[3]!)[0])).toEqual([1, 26, 26, 26]);
+    expect(sleep.mock.calls).toEqual([[1000], [2000]]);
+    const first = join(repoDir, 'feature-evidence', 'ci', '1-25.json.gz');
+    const checkpoint = readFileSync(first);
+    expect(report().map((batch) => batch.completed.size)).toEqual([25, 0, 0]);
+    const resumed = vi.fn<GraphqlRunner>((query) => ok(query).data);
+    expect(captureRepoCi('org/repo', repoDir, report(), resumed, () => {})).toEqual({ fetched: 26, deferred: null });
+    expect(resumed.mock.calls.map(([query]) => fromBatch(query)[0])).toEqual([26, 51]);
+    expect(readFileSync(first)).toEqual(checkpoint);
+    expect(report().map((batch) => batch.completed.size)).toEqual([25, 25, 1]);
+  });
+
+  it('caps the child process timeout and does not wait past the capture budget', () => {
+    const run = vi.fn(() => ({ stdout: '', stderr: '', exitCode: -1, failed: false, timedOut: true as const }));
+    const sleep = vi.fn();
+    const bounded = createGhGraphql(sleep, () => {}, performance.now() + 500, run);
+    expect(() => bounded('query', {})).toThrow('time_budget_exhausted');
+    expect(run).toHaveBeenCalledExactlyOnceWith('gh', expect.any(Array), expect.objectContaining({ timeout: expect.any(Number), killSignal: 'SIGKILL' }));
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('leaves CI unknown when a page disappears instead of retaining a partial count', () => {
+    const repoDir = tempDir();
+    const batches = readCiBatches(repoDir, [1]);
+    const graphql: GraphqlRunner = (query) => ({
+      repository: query.includes('after:') ? { pr: null } : { pr1: apiPr(1, {
+        commits: page([{ commit: { statusCheckRollup: { contexts: page([], true, 'next') } } }]),
+      }) },
+    });
+    expect(captureRepoCi('org/repo', repoDir, batches, graphql, () => {})).toEqual({ fetched: 0, deferred: 'incomplete_response' });
+    expect(readCapturedBatch(repoDir, 'ci', [1])).toBeNull();
   });
 });

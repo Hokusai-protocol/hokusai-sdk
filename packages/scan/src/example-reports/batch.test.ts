@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { reportDraftFixtures } from '../../../core/src/fixtures/arbiter-report.js';
 import { DEFAULT_REPORT_POLICY, applyReportSuppression } from '../report/suppression.js';
-import { runExampleBatch, type BatchDeps, type BatchOptions } from './batch.js';
+import { runExampleBatch, type BatchDeps, type BatchOptions, type ScanFiles, type ScoreOutcome, type ScoredInputs } from './batch.js';
 import { TrainingExclusion, type ExampleManifest } from './select.js';
 
 const dirs: string[] = [];
@@ -137,5 +137,84 @@ describe('runExampleBatch', () => {
     const h = harness();
     runExampleBatch({ ...h.opts, exclusion: new TrainingExclusion().addCorpusManifest({ repos: [{ repo: 'acme/one' }] }) }, h.deps);
     expect(h.calls).toEqual([]);
+  });
+});
+
+describe('runExampleBatch with scoring', () => {
+  const SCORED: ScoredInputs = { scores: '/out/scores.json', scoresSha256: 'a'.repeat(64), lookbackDays: 365, minAgeDays: 30 };
+  function scoring(outcomes: ScoreOutcome[]) {
+    const scans: (ScoredInputs | undefined)[] = [];
+    const files: (ScanFiles | undefined)[] = [];
+    const scoreCalls: { repo: string; dir: string; force: boolean }[] = [];
+    const h = harness({
+      runScore: (repo, _asOf, dir, force) => {
+        scoreCalls.push({ repo, dir, force });
+        return outcomes.shift() ?? { status: 'done', wallMs: 60_000, costUsd: 29.08, scored: SCORED };
+      },
+    });
+    const base = h.deps.runScan.bind(h.deps);
+    h.deps.runScan = (repo, asOf, out, scored, scanFiles) => (scans.push(scored), files.push(scanFiles), base(repo, asOf, out));
+    return { ...h, scans, files, scoreCalls };
+  }
+
+  it('scores first, pins both scans to the scores, and records cost and wall time per report', () => {
+    const h = scoring([]);
+    const state = runExampleBatch(h.opts, h.deps);
+    const one = state.repos['acme/one']!;
+    expect(h.scoreCalls).toEqual([{ repo: 'acme/one', dir: join(h.outDir, 'acme__one', 'scored'), force: false }]);
+    expect(h.scans).toEqual([SCORED, SCORED]);
+    expect(one.steps.score).toMatchObject({ status: 'done', wall_ms: 60_000, cost_usd: 29.08 });
+    expect(one.steps.render?.status).toBe('unavailable');
+    // Collection and scoring, two scans of one second each, and the review.
+    expect(one.totals).toEqual({ wall_ms: 62_000 + (one.steps.review?.wall_ms ?? 0), cost_usd: 29.08 });
+  });
+
+  it('does not scan a repo whose scoring stopped at the cap, and picks it up on the next run', () => {
+    const h = scoring([{ status: 'partial', wallMs: 30_000, costUsd: 40, detail: 'score: partial' }]);
+    const stopped = runExampleBatch(h.opts, h.deps).repos['acme/one']!;
+    expect(stopped.steps.score).toMatchObject({ status: 'partial', cost_usd: 40 });
+    expect(stopped.steps.scan).toBeUndefined();
+    expect(h.calls).toEqual([]);
+    expect(stopped.totals).toEqual({ wall_ms: 30_000, cost_usd: 40 });
+
+    const resumed = runExampleBatch(h.opts, h.deps).repos['acme/one']!;
+    expect(resumed.steps.score?.status).toBe('done');
+    expect(h.calls).toEqual(['acme/one', 'acme/one']);
+  });
+
+  it('records a refused or failed scoring run and moves on', () => {
+    const h = scoring([{ status: 'failed', wallMs: 0, costUsd: 0, detail: 'consent_required: acme/one is private' }]);
+    const one = runExampleBatch(h.opts, h.deps).repos['acme/one']!;
+    expect(one.steps.score).toMatchObject({ status: 'failed', detail: 'consent_required: acme/one is private' });
+    expect(h.calls).toEqual([]);
+    expect(one.review).toBeUndefined();
+  });
+
+  it('gives the scan and the re-scan each its own checkpoint and log, so either resumes and neither reuses the other', () => {
+    const h = scoring([]);
+    runExampleBatch(h.opts, h.deps);
+    const dir = join(h.outDir, 'acme__one');
+    expect(h.files).toEqual([
+      { stateDir: join(dir, 'scan-state'), logPath: join(dir, 'logs', 'scan.log') },
+      { stateDir: join(dir, 'rescan-state'), logPath: join(dir, 'logs', 'rescan.log') },
+    ]);
+  });
+
+  it('re-scans when new scores arrive, even at the same cost, and not when they are unchanged', () => {
+    const h = scoring([]);
+    runExampleBatch(h.opts, h.deps);
+    runExampleBatch(h.opts, h.deps);
+    expect(h.calls).toHaveLength(2);
+    // A narrower window can rewrite the scores file without changing what the readings cost.
+    h.deps.runScore = () => ({ status: 'done', wallMs: 90_000, costUsd: 29.08, scored: { ...SCORED, scoresSha256: 'b'.repeat(64) } });
+    runExampleBatch(h.opts, h.deps);
+    expect(h.calls).toHaveLength(4);
+    expect(h.scans.at(-1)!.scoresSha256).toBe('b'.repeat(64));
+  });
+
+  it('never scores a corpus repo', () => {
+    const h = scoring([]);
+    runExampleBatch({ ...h.opts, exclusion: new TrainingExclusion().addCorpusManifest({ repos: [{ repo: 'acme/one' }] }) }, h.deps);
+    expect(h.scoreCalls).toEqual([]);
   });
 });
