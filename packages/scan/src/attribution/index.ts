@@ -5,3 +5,5 @@ export type { AgentMarkerCommit, AgentMarkerInput, AgentMarkers } from './agent-
 export { extractMetadataBlock } from './metadata-block.js';
 export { detectBodyDisclosure, hasAiCodemodSubject, isUpstreamImportTitle } from './disclosures.js';
 export type { BodyDisclosureRule } from './disclosures.js';
+export { attributePublicAgent, PUBLIC_AGENT_ATTRIBUTION_VERSION, PUBLIC_AGENTS } from './public-agents.js';
+export type { PublicAgent, PublicAgentAttribution, PublicAgentInput } from './public-agents.js';

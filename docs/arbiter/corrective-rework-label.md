@@ -286,6 +286,33 @@ Every step runs on the owner's machine. Whoever builds or tunes the HOK-3028 arm
    - stdout gives the new sample and gold SHA-256s: post them on HOK-3269 before the sheet goes out.
    - Send the blank to the same auditor. Save the returned copy as `sheet-h-topup.csv` and score again (step 7). The scorer reads both audit sheets. Until the top-up is back, its items count as unlabelled and its hidden rows are not scored.
 
+### Reuse a historical corpus cache
+
+Run `corpus-enumerate` for the current cohort first. Use separate cache roots
+for the current run and the historical archive. Set the same cutoff on both
+labelling commands.
+
+```sh
+node packages/scan/dist/cli.js corpus-label \
+  --manifest "$cohort" --cache-dir "$current" --archive-cache-dir "$archive" \
+  --as-of "$cutoff" --out "$current/s2-run.json"
+node packages/scan/dist/cli.js corpus-corrective \
+  --manifest "$cohort" --cache-dir "$current" --archive-cache-dir "$archive" \
+  --as-of "$cutoff" --out "$current/corrective-run.json"
+node packages/scan/dist/cli.js corpus-corrective-derive \
+  --manifest "$cohort" --cache-dir "$current" --definition cr-0.2.0
+```
+
+Reused S2 rows retain the original computation timestamp and label hash.
+Missing, immature or incompatible rows are evaluated at the requested cutoff.
+The corrective pass checks the fix capture against the current first-parent
+history and enumerates uncovered portions of the requested window. For an
+older capture without a source manifest, the last observed fix day and any
+following days are enumerated again when needed.
+
+Keep both caches and the run manifests local. The manifests record source
+hashes, row counts, recomputation reasons and newly enumerated windows.
+
 ## 6. Results
 
 Plan 1.1.0, scored 2026-11-13: 170 items, model labels on all of them, and 81 audited by the person (53 at 1.0.0, 28 in the top-up). Weighted estimates with 95% stratified-bootstrap intervals.

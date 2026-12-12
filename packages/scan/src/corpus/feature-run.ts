@@ -12,13 +12,13 @@
  * so publishing one says nothing about a sealed repo.
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { REWORK_RISK_FEATURE_MANIFEST_VERSION, validateFeatureColumns, validateFeatureManifest, REWORK_RISK_FEATURE_MANIFEST } from '@hokusai/core';
 import type { CohortRepo } from './manifest.js';
 import type { CorpusPrRecord, GraphqlRunner } from './enumerate.js';
-import { CI_CAPTURE_FROM, captureRepo, chunkNumbers, readCapturedBatch, type CaptureKind, type TimelineEvidence } from './feature-capture.js';
+import { CI_CAPTURE_FROM, captureRepo, captureRepoCi, chunkNumbers, readCapturedBatch, readCiBatches, type CiDeferralReason, type TimelineEvidence } from './feature-capture.js';
 import { buildHistoryIndex, gitColumns, type HistoryIndex } from './feature-git.js';
 import { MANIFEST_COLUMNS, extractPrFeatures, type CiEvidence, type FeatureRow, type PrEvidence } from './features.js';
 
@@ -41,6 +41,56 @@ interface FeatureSummary {
   file: string;
   sha256: string;
   bytes: number;
+  ci_capture?: CiCoverage;
+}
+
+interface CiCoverage {
+  capture_from: string;
+  eligible_prs: number;
+  captured_prs: number;
+  unavailable_prs: number;
+  pending_prs: number;
+  pending_batches: number;
+  status: 'complete' | 'deferred' | 'incomplete';
+  reason: CiDeferralReason | 'missing_capture' | null;
+}
+
+const ciNumbersFor = (records: readonly CorpusPrRecord[], from: string) => {
+  const since = Date.parse(from);
+  return records.filter((record) => Date.parse(record.merged_at) >= since).map((record) => record.pr_number);
+};
+
+const ciCensusHash = (batches: ReturnType<typeof readCiBatches>) =>
+  createHash('sha256').update(JSON.stringify(batches.map(({ chunk }) => chunk))).digest('hex');
+
+function writeCiReceipt(repoDir: string, coverage: CiCoverage, censusSha256: string): void {
+  const path = join(repoDir, 'ci.summary.json');
+  const pending = `${path}.${randomUUID()}.partial`;
+  writeFileSync(pending, `${JSON.stringify({ coverage, census_sha256: censusSha256 }, null, 2)}\n`, { mode: 0o600 });
+  renameSync(pending, path);
+}
+
+function ciCoverage(batches: ReturnType<typeof readCiBatches>, captureFrom: string, deferred: CiDeferralReason | null): CiCoverage {
+  let eligible = 0;
+  let unavailable = 0;
+  let pending = 0;
+  let pendingBatches = 0;
+  for (const { chunk, completed } of batches) {
+    eligible += chunk.length;
+    unavailable += [...completed.values()].filter((item) => item.value === null).length;
+    pending += chunk.length - completed.size;
+    if (completed.size < chunk.length) pendingBatches++;
+  }
+  return {
+    capture_from: captureFrom,
+    eligible_prs: eligible,
+    captured_prs: eligible - pending - unavailable,
+    unavailable_prs: unavailable,
+    pending_prs: pending,
+    pending_batches: pendingBatches,
+    status: pending === 0 ? 'complete' : deferred ? 'deferred' : 'incomplete',
+    reason: pending === 0 ? null : deferred ?? 'missing_capture',
+  };
 }
 
 export function readRecords(repoDir: string): CorpusPrRecord[] {
@@ -59,12 +109,15 @@ export function authorEmails(record: CorpusPrRecord, evidence: PrEvidence | null
  * One chunk's evidence with its timeline events. A PR with evidence but no captured
  * timeline gets null: its labels, title and review states at `as_of` are unknown.
  */
-export function loadEvidenceChunk(repoDir: string, chunk: readonly number[]): { capturedAt: string | null; evidence: Map<number, PrEvidence | null> } {
+export function loadEvidenceChunk(repoDir: string, chunk: readonly number[], failOnCaptureError = false): { capturedAt: string | null; evidence: Map<number, PrEvidence | null> } {
   const batch = readCapturedBatch<PrEvidence>(repoDir, 'evidence', chunk);
   const out = new Map<number, PrEvidence | null>(chunk.map((number) => [number, null]));
   if (!batch) return { capturedAt: null, evidence: out };
   const timeline = readCapturedBatch<TimelineEvidence>(repoDir, 'timeline', chunk);
   if (!timeline) throw new Error(`no timeline capture for PRs ${chunk[0]}-${chunk.at(-1)}; run --step timeline first`);
+  if (failOnCaptureError && [...batch.items, ...timeline.items].some((item) => item.error === 'capture_failed')) {
+    throw new Error(`required evidence capture failed for PRs ${chunk[0]}-${chunk.at(-1)}; rerun --step evidence and --step timeline`);
+  }
   const events = new Map(timeline.items.map((item) => [item.pr_number, item.value]));
   for (const item of batch.items) {
     const found = events.get(item.pr_number);
@@ -78,7 +131,7 @@ export function landingMessage(record: CorpusPrRecord, index: HistoryIndex): str
   return record.batched ? null : index.landingMessages.get(record.merge_sha) ?? null;
 }
 
-export function extractRepo(repo: string, repoDir: string, writeRows: (path: string, rows: readonly FeatureRow[]) => void, log: (line: string) => void): FeatureSummary {
+export function extractRepo(repo: string, repoDir: string, writeRows: (path: string, rows: readonly FeatureRow[]) => void, log: (line: string) => void, ciCaptureFrom: string = CI_CAPTURE_FROM): FeatureSummary {
   const manifestErrors = validateFeatureManifest(REWORK_RISK_FEATURE_MANIFEST);
   const columnErrors = validateFeatureColumns(MANIFEST_COLUMNS, { allowSegments: true });
   if (manifestErrors.length || columnErrors.length) throw new Error(`manifest failed validation: ${[...manifestErrors, ...columnErrors][0]!.message}`);
@@ -93,10 +146,15 @@ export function extractRepo(repo: string, repoDir: string, writeRows: (path: str
   log(`info: ${repo}: indexing history`);
   const index = buildHistoryIndex(gitDir, `refs/heads/${branch}`, join(repoDir, '.feature-index'), new Set(records.map((record) => record.merge_sha)));
 
-  const ciNumbers = records.filter((record) => record.merged_at >= CI_CAPTURE_FROM).map((record) => record.pr_number);
+  const ciBatches = readCiBatches(repoDir, ciNumbersFor(records, ciCaptureFrom));
+  const ciReceiptPath = join(repoDir, 'ci.summary.json');
+  const receipt = existsSync(ciReceiptPath) ? JSON.parse(readFileSync(ciReceiptPath, 'utf8')) as { coverage: CiCoverage; census_sha256: string } : null;
+  const previousReason = receipt?.coverage.reason;
+  const deferred = receipt && previousReason && previousReason !== 'missing_capture' && receipt.coverage.capture_from === ciCaptureFrom && receipt.census_sha256 === ciCensusHash(ciBatches)
+    ? previousReason : null;
   const ci = new Map<number, CiEvidence>();
-  for (const chunk of chunkNumbers(ciNumbers)) {
-    for (const item of readCapturedBatch<CiEvidence>(repoDir, 'ci', chunk)?.items ?? []) if (item.value) ci.set(item.pr_number, item.value);
+  for (const { completed } of ciBatches) {
+    for (const item of completed.values()) if (item.value) ci.set(item.pr_number, item.value);
   }
 
   const rows: FeatureRow[] = [];
@@ -106,7 +164,7 @@ export function extractRepo(repo: string, repoDir: string, writeRows: (path: str
   let capturedUntil: string | null = null;
   const chunks = chunkNumbers(records.map((record) => record.pr_number));
   chunks.forEach((chunk, position) => {
-    const { capturedAt, evidence: items } = loadEvidenceChunk(repoDir, chunk);
+    const { capturedAt, evidence: items } = loadEvidenceChunk(repoDir, chunk, true);
     if (capturedAt) {
       if (!capturedFrom || capturedAt < capturedFrom) capturedFrom = capturedAt;
       if (!capturedUntil || capturedAt > capturedUntil) capturedUntil = capturedAt;
@@ -146,6 +204,7 @@ export function extractRepo(repo: string, repoDir: string, writeRows: (path: str
     file: 'features.jsonl.gz',
     sha256: createHash('sha256').update(bytes).digest('hex'),
     bytes: bytes.length,
+    ci_capture: ciCoverage(ciBatches, ciCaptureFrom, deferred),
   };
   writeFileSync(join(repoDir, 'features.summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
   return summary;
@@ -157,12 +216,15 @@ export function runCorpusFeatures(input: {
   cacheRoot: string;
   cohortSha256: string;
   out?: string;
+  /** Earliest merge whose CI is captured and read, as an ISO timestamp. Default: the corpus date. */
+  ciCaptureFrom?: string;
   graphql: GraphqlRunner;
   writeRows: (path: string, rows: readonly FeatureRow[]) => void;
   io: FeatureRunIO;
   log: (line: string) => void;
 }): { exitCode: number } {
   const { step, entries, cacheRoot, io, log } = input;
+  const ciCaptureFrom = input.ciCaptureFrom ?? CI_CAPTURE_FROM;
   const repoDirOf = (repo: string) => join(cacheRoot, repo.replace('/', '__'));
 
   if (step === 'manifest') {
@@ -192,26 +254,44 @@ export function runCorpusFeatures(input: {
   }
 
   let failures = 0;
+  let skipCi: CiDeferralReason | null = null;
+  const ciReports: ({ repo: string; ci_capture: CiCoverage } | { repo: string; error: 'capture_failed' })[] = [];
   for (const entry of entries) {
     const repoDir = repoDirOf(entry.repo);
     try {
       if (step === 'extract') {
-        const summary = extractRepo(entry.repo, repoDir, input.writeRows, log);
+        const summary = extractRepo(entry.repo, repoDir, input.writeRows, log, ciCaptureFrom);
         io.writeStdout(`${JSON.stringify({ repo: summary.repo, rows: summary.rows, failed_rows: summary.failed_rows, rows_without_evidence: summary.rows_without_evidence })}\n`);
         if (summary.failed_rows) failures++;
         continue;
       }
-      const kind: CaptureKind = step;
       const records = readRecords(repoDir);
-      const numbers = (kind === 'ci' ? records.filter((record) => record.merged_at >= CI_CAPTURE_FROM) : records).map((record) => record.pr_number);
-      const result = captureRepo(kind, entry.repo, repoDir, numbers, input.graphql, log);
+      if (step === 'ci') {
+        const numbers = ciNumbersFor(records, ciCaptureFrom);
+        const batches = readCiBatches(repoDir, numbers);
+        const result: ReturnType<typeof captureRepoCi> = skipCi ? { fetched: 0, deferred: skipCi } : captureRepoCi(entry.repo, repoDir, batches, input.graphql, log);
+        if (result.deferred && result.deferred !== 'incomplete_response') skipCi = result.deferred;
+        const coverage = ciCoverage(batches, ciCaptureFrom, result.deferred);
+        if (coverage.status === 'deferred') log(`warn: ${entry.repo}: deferred CI for ${coverage.pending_prs} PRs (${coverage.reason})`);
+        writeCiReceipt(repoDir, coverage, ciCensusHash(batches));
+        ciReports.push({ repo: entry.repo, ci_capture: coverage });
+        io.writeStdout(`${JSON.stringify({ repo: entry.repo, step, prs: numbers.length, batches: batches.length, fetched: result.fetched, failed: 0, ci_capture: coverage })}\n`);
+        continue;
+      }
+      const numbers = records.map((record) => record.pr_number);
+      const result = captureRepo(step, entry.repo, repoDir, numbers, input.graphql, log);
       io.writeStdout(`${JSON.stringify({ repo: entry.repo, step, prs: numbers.length, ...result })}\n`);
       if (result.failed) failures++;
     } catch (error) {
       failures++;
+      if (step === 'ci') ciReports.push({ repo: entry.repo, error: 'capture_failed' });
       io.writeStdout(`${JSON.stringify({ repo: entry.repo, step, error: (error as Error).message.slice(0, 200) })}\n`);
       log(`error: ${entry.repo}: ${(error as Error).message.slice(0, 200)}`);
     }
+  }
+  if (step === 'ci' && input.out) {
+    mkdirSync(dirname(input.out), { recursive: true });
+    writeFileSync(input.out, `${JSON.stringify({ step, cohort_manifest_sha256: input.cohortSha256, failures, repos: ciReports }, null, 2)}\n`);
   }
   return { exitCode: failures ? 3 : 0 };
 }

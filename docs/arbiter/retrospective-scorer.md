@@ -1,8 +1,12 @@
 # Retrospective scorer adapter (HOK-2826 step 3)
 
 **Status: fixture-only.** The adapter scores synthetic `data_origin: fixture`
-artifacts. No head has been released (HOK-2825), no scanner calls the adapter,
-and no predictive number is produced or claimed from it.
+artifacts, and the report scan calls it when an artifact is pinned
+([retrospective-scan.md](retrospective-scan.md)). No head runs inside the
+scanner (HOK-2825), so no predictive number comes from this adapter.
+`rework-risk/0.2.0` is scored outside the scanner and enters through
+`precomputed.ts`, which returns the same value this adapter does
+([scored-report.md](scored-report.md)).
 
 - Code: `packages/scan/src/retrospective/scorer.ts`
 - Exports: `loadRetrospectiveScorer`, `scoreRetrospective` in `@hokusai/scan`

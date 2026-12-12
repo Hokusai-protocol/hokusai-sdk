@@ -13,7 +13,8 @@ import { NULL_STATIC_FEATURES } from '../shadow/scorer.js';
 import { isAncestor } from '../shadow/discover.js';
 import { SCAN_CONTRACT } from '../contract.js';
 import { ScanUpstreamError } from '../default-deps.js';
-import { readScanState, writeScanState, type ScanStateVersions } from './state.js';
+import { openScanProgress, readScanState, writeScanState, type ScanStateVersions } from './state.js';
+import { batchedEvidenceCapture, batchedLabellerGitHubClient, batchedScanGitHubClient } from './batched-github.js';
 import { collectMergeEvidence, discoverMergeAssociations, unavailableMergeEvidence, type MergeEvidenceResult } from './merge-evidence.js';
 import { collectCorrectiveLabels } from './corrective-labels.js';
 import type { CiEvidence, PrEvidence } from '../corpus/features.js';
@@ -21,6 +22,7 @@ import { CORRECTIVE_LABELLER_VERSION } from '../corpus/corrective.js';
 import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
 import { buildRetrospective, type RetrospectiveBuild, type RetrospectiveLabelInputs } from '../retrospective/results.js';
 import { loadRetrospectiveScorer, type LoadedRetrospectiveScorer, type RetrospectiveScoring, type ScorerLoadCheck } from '../retrospective/scorer.js';
+import { loadPrecomputedScores, ScoreAfterMergeError, type MembershipCheck } from '../retrospective/precomputed.js';
 
 export interface ScanReportDeps {
   runGit: GitRunner; github: ScanGitHubClient; labeller: SurvivalLabellerDeps; now: () => Date;
@@ -41,6 +43,20 @@ export interface RetrospectivePin {
   target: string;
   horizon_days: number;
 }
+/**
+ * A scores file a scan is pinned to (HOK-3552): scores computed outside the
+ * scanner, by a head that reads PR text through a language model. The file
+ * must match all of this, or the scan fails.
+ */
+export interface RetrospectiveScoresPin {
+  scores: Uint8Array;
+  scores_sha256: string;
+  target: string;
+  horizon_days: number;
+  /** Repos in the training data or the held-out slice. Empty or null fails the scan. */
+  membership: MembershipCheck | null;
+}
+const isScoresPin = (pin: RetrospectivePin | RetrospectiveScoresPin): pin is RetrospectiveScoresPin => 'scores' in pin;
 export interface RetrospectiveScanResult {
   build: RetrospectiveBuild;
   /** `fixture` when the artifact is synthetic: the report it goes into must say so. */
@@ -48,7 +64,7 @@ export interface RetrospectiveScanResult {
 }
 export interface RetrospectiveScanOptions {
   /** Null: no artifact. The retrospective is then `unavailable: no_artifact`. */
-  pin: RetrospectivePin | null;
+  pin: RetrospectivePin | RetrospectiveScoresPin | null;
   /** Receives the retrospective. The scan's return value stays the `arbiter_report/v1` draft. */
   onResult: (result: RetrospectiveScanResult) => void;
 }
@@ -66,9 +82,10 @@ export class RetrospectiveUnavailableError extends Error {
  * scan-state config hash, so changing the artifact, its feature contract, its
  * target or horizon, or its split invalidates the cache.
  */
-export function retrospectiveStateConfig(head: RetrospectiveHeadV2) {
+export function retrospectiveStateConfig(head: RetrospectiveHeadV2, scoresSha256: string | null = null) {
   return {
-    results: 'retrospective-results/1',
+    results: 'retrospective-results/2',
+    ...(scoresSha256 ? { scores_sha256: scoresSha256 } : {}),
     artifact_sha256: head.artifact_sha256,
     feature_contract: `${head.feature_contract.id}/${head.feature_contract.version}`,
     target: head.target,
@@ -76,11 +93,14 @@ export function retrospectiveStateConfig(head: RetrospectiveHeadV2) {
     split: head.training.split,
     split_manifest_sha256: head.training.split_manifest_sha256,
     dataset_version: head.training.dataset_version,
+    dataset_sha256: head.training.dataset_sha256,
     corrective_labeller: CORRECTIVE_LABELLER_VERSION,
   };
 }
 export interface RunReportScanOptions {
   lookbackDays?: number; maxLookbackDays?: number; maxPrs?: number; horizons?: HorizonDays[];
+  /** The window ends this many days before the clock, so every PR in it can have an outcome. Default 0. */
+  minAgeDays?: number;
   attributionConfig?: AttributionConfig; staticAnalysis?: 'off' | 'committed'; policy?: ReportPolicy; scannerVersion: string; stateDir?: string;
   /** Allows the CLI to checkpoint only after it has successfully emitted the report. */
   onStateSave?: (save: () => void) => void;
@@ -105,10 +125,20 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   if (requested > maxLookback) deps.onDiagnostic?.(`warn: lookback clamped to ${maxLookback} days`);
   const maxPrs = options.maxPrs ?? 500;
   const from = new Date(now.getTime() - lookbackDays * 86_400_000);
+  // Outcomes are still observed up to `now`; only the PRs reported on end earlier.
+  const windowTo = new Date(now.getTime() - Math.max(0, options.minAgeDays ?? 0) * 86_400_000);
   // A pinned artifact is verified before any scan work, so a bad pin fails fast.
   let scorer: LoadedRetrospectiveScorer | null = null;
   const pin = options.retrospective?.pin ?? null;
-  if (pin) {
+  if (pin && isScoresPin(pin)) {
+    const loaded = loadPrecomputedScores({
+      scores: pin.scores, expected: { scores_sha256: pin.scores_sha256, target: pin.target, horizon_days: pin.horizon_days },
+      repo: `${target.owner}/${target.repo}`, membership: pin.membership,
+    });
+    if (loaded.status !== 'ok') throw new RetrospectiveUnavailableError(loaded.reasons, loaded.failed_checks);
+    if (!(options.horizons ?? [14, 30, 60]).includes(loaded.head.horizon_days)) throw new RetrospectiveUnavailableError(['target_not_supported'], ['horizon_mismatch']);
+    scorer = loaded;
+  } else if (pin) {
     const repository = await deps.github.getRepo();
     const loaded = loadRetrospectiveScorer({
       artifact: pin.artifact, splitManifest: pin.splitManifest,
@@ -134,7 +164,11 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
         else bySha.set(item.mergeSha, item.prNumber);
         byPr.set(item.prNumber, item.mergeSha);
       }
-    } catch { throw new Error('Unable to discover historical PR landings'); }
+    } catch (error) {
+      // A GitHub failure keeps its classified message and exit code; a scan with a checkpoint resumes.
+      if (error instanceof ScanUpstreamError) throw error;
+      throw new Error('Unable to discover historical PR landings');
+    }
   }
   const associate = (merge: WindowMerge): WindowMerge => {
     const mapped = ambiguous.has(merge.mergeSha) ? undefined : bySha.get(merge.mergeSha);
@@ -142,14 +176,14 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     if (merge.prNumber !== null && byPr.has(merge.prNumber) && byPr.get(merge.prNumber) !== merge.mergeSha) return { ...merge, prNumber: null };
     return merge;
   };
-  const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head) } : {}) } };
+  const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head, pin && isScoresPin(pin) ? pin.scores_sha256 : null) } : {}) } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha) => isAncestor(deps.runGit, sha, target.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.('info: incremental cache invalidated; performing a full rescan');
-  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: now, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
+  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: windowTo, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
   let merges = enumerated.merges.map(associate);
   if (merges.length > maxPrs) { merges = merges.slice(-maxPrs); deps.onDiagnostic?.(`warn: capped report at newest ${maxPrs} PRs`); }
   const allLocal = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from: new Date(0), to: now }).merges.map(associate);
-  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(now.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
+  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(windowTo.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
   merges = merges.filter((merge) => reportMergeShas.has(merge.mergeSha));
   const config = resolveAttributionConfig(options.attributionConfig);
   const reportRows = new Map<string, ArbiterReportV1['prs'][number]>();
@@ -157,6 +191,11 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     reportRows.set(row.merge_sha, { pr_number: row.pr_number, merged_at: row.merged_at, attribution: row.attribution, features: row.features, labels: Object.values(row.labels_by_horizon), cost: null, prediction: null });
   }
   const cachedBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
+  // Rows an interrupted scan finished are reused like checkpoint rows: metadata and mature labels are kept.
+  const progress = options.stateDir ? openScanProgress(options.stateDir, stateVersions, cached?.header?.last_seen_merge_sha ?? null) : null;
+  const inProgress = new Set<string>();
+  for (const row of progress?.rows ?? []) { inProgress.add(row.merge_sha); if (!cachedBySha.has(row.merge_sha)) cachedBySha.set(row.merge_sha, row); }
+  if (inProgress.size) deps.onDiagnostic?.(`info: resuming an interrupted scan; ${inProgress.size} PRs already done`);
   const stateBySha = new Map((cached?.rows ?? []).map((row) => [row.merge_sha, row]));
   const horizons = options.horizons ?? [14, 30, 60];
   const label = deps.label ?? labelMergedPr;
@@ -167,6 +206,13 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     mergedAtEpoch: merge.mergedAtEpoch, subject: `#${merge.prNumber}`,
   }]);
   const refBySha = new Map(refs.map((ref) => [ref.mergeSha, ref]));
+  // One query answers a batch of PRs; anything a batch cannot answer is asked per PR as before.
+  const repoName = `${target.owner}/${target.repo}`;
+  const batchGraphql = deps.github.offline ? undefined : deps.github.graphql;
+  const github = batchedScanGitHubClient(deps.github, repoName, merges.flatMap((merge) => merge.prNumber === null || cachedBySha.has(merge.mergeSha) ? [] : [merge.prNumber]));
+  const labeller: SurvivalLabellerDeps = batchGraphql
+    ? { ...deps.labeller, github: batchedLabellerGitHubClient(deps.labeller.github, repoName, refs.map((ref) => ref.prNumber), batchGraphql) }
+    : deps.labeller;
   let failedPrs = 0;
   const attemptedPrs = merges.filter((merge) => merge.prNumber !== null).length;
   for (const merge of merges) {
@@ -183,14 +229,21 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       attribution = previous.attribution;
       features = previous.features;
     } else {
-      const apiPr = await deps.github.getPullRequest(merge.prNumber);
+      const apiPr = await github.getPullRequest(merge.prNumber);
       if (!apiPr && !deps.github.offline) { deps.onDiagnostic?.(`warn: GitHub could not find PR #${merge.prNumber}; skipped`); continue; }
       const pr = apiPr ?? { number: merge.prNumber, title: '', body: null, authorLogin: null, authorType: null, headRef: '', headSha: merge.headSha, labels: [], mergedAt: new Date(merge.mergedAtEpoch * 1000).toISOString() };
-      const commits = deps.github.offline ? deps.runGit(['log', '--format=%B', `${merge.parentSha}..${merge.mergeSha}`]).stdout.split('\n\n').filter(Boolean) : await deps.github.listPullCommits(pr.number);
-      attribution = toReportAttribution(attributePullRequest({ ...pr, commitMessages: commits }, config));
-      mergedAt = pr.mergedAt;
+      const commits = deps.github.offline ? deps.runGit(['log', '--format=%B', `${merge.parentSha}..${merge.mergeSha}`]).stdout.split('\n\n').filter(Boolean) : await github.listPullCommits(pr.number);
+      // A PR closed without merging landed in this commit: its time is the landing commit's, as in the corpus.
+      mergedAt = pr.mergedAt ?? new Date(merge.mergedAtEpoch * 1000).toISOString();
+      attribution = toReportAttribution(attributePullRequest({ ...pr, mergedAt, commitMessages: commits }, config));
       if (deps.extract) {
         features = deps.extract({ ...merge, prNumber: merge.prNumber }, { taskText: `${pr.title}\n\n${pr.body ?? ''}` });
+      } else if (options.staticAnalysis === 'off') {
+        // Without static analysis the features are diff statistics, which git reads from its objects: no checkout.
+        features = extractCandidateFeatures({ checkoutDir: target.repoDir, prNumber: pr.number, baseRef: merge.parentSha, headRef: merge.mergeSha, offline: true,
+          staticFeatures: NULL_STATIC_FEATURES,
+          contract: { taskText: `${pr.title}\n\n${pr.body ?? ''}` },
+        });
       } else {
         const checkoutParent = fs.mkdtempSync(path.join(os.tmpdir(), 'hokusai-scan-report-'));
         const checkoutDir = path.join(checkoutParent, 'checkout');
@@ -201,7 +254,6 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
             if (deps.runGit(args).exitCode !== 0) throw new Error('Unable to check out PR merge');
           }
           features = extractCandidateFeatures({ checkoutDir, prNumber: pr.number, baseRef: merge.parentSha, offline: true,
-            staticFeatures: options.staticAnalysis === 'off' ? NULL_STATIC_FEATURES : undefined,
             contract: { taskText: `${pr.title}\n\n${pr.body ?? ''}` },
           });
         } finally {
@@ -209,7 +261,6 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
           fs.rmSync(checkoutParent, { recursive: true, force: true });
         }
       }
-      await deps.github.getCheckConclusion(pr.headSha);
     }
     const ref = refBySha.get(merge.mergeSha)!;
     const labelCache = previous?.labels_by_horizon ?? {};
@@ -220,7 +271,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       if (old && matured && !old.outcome.reason_codes.includes('missing_horizon')) labelsByHorizon.set(horizon, old);
     }
     if (horizons.some((horizon) => !labelsByHorizon.has(horizon))) {
-      const fresh = label(labellerTarget, deps.labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
+      const fresh = label(labellerTarget, labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
       for (const item of fresh) {
         const old = labelCache[String(item.horizon_days)];
         const matured = merge.mergedAtEpoch + item.horizon_days * 86_400 <= Math.floor(now.getTime() / 1000);
@@ -230,7 +281,9 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
     const labels = horizons.map((horizon) => labelsByHorizon.get(horizon)).filter((item): item is ReturnType<typeof projectSurvivalLabel> => !!item);
     const reportRow: ArbiterReportV1['prs'][number] = { pr_number: prNumber, merged_at: mergedAt, attribution, features, labels, cost: null, prediction: null };
     reportRows.set(merge.mergeSha, reportRow);
-    stateBySha.set(merge.mergeSha, { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) });
+    const stateRow = { merge_sha: merge.mergeSha, merged_at_epoch: merge.mergedAtEpoch, pr_number: prNumber, merged_at: mergedAt, attribution, features, labels_by_horizon: Object.fromEntries(labels.map((item) => [String(item.horizon_days), item])) };
+    stateBySha.set(merge.mergeSha, stateRow);
+    if (progress && !inProgress.has(merge.mergeSha)) { progress.append(stateRow); inProgress.add(merge.mergeSha); }
     } catch (error) {
       if (error instanceof ScanUpstreamError) throw error;
       failedPrs++;
@@ -252,7 +305,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
       if (old && matured && !old.outcome.reason_codes.includes('missing_horizon')) labelsByHorizon.set(horizon, old);
     }
     if (horizons.some((horizon) => !labelsByHorizon.has(horizon))) {
-      const fresh = label(labellerTarget, deps.labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
+      const fresh = label(labellerTarget, labeller, ref, { horizons, allMergedPrs: refs }).map(projectSurvivalLabel);
       for (const item of fresh) {
         const old = previous.labels_by_horizon[String(item.horizon_days)];
         const matured = previous.merged_at_epoch + item.horizon_days * 86_400 <= Math.floor(now.getTime() / 1000);
@@ -270,9 +323,10 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   if (rows.length || options.onMergeEvidence) {
     try {
       const prs = [...reportRows.entries()].map(([merge_sha, row]) => ({ merge_sha, pr_number: row.pr_number }));
-      evidence = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...(deps.evidenceCapture ?? {}) }) : unavailableMergeEvidence(prs);
+      evidence = deps.github.graphql && prs.length ? collectMergeEvidence({ target: evidenceTarget, runGit: deps.runGit, graphql: deps.github.graphql, from, to: now, prs, ...(deps.evidenceCapture ?? batchedEvidenceCapture(repoName, prs.map((pr) => pr.pr_number), deps.github.graphql)) }) : unavailableMergeEvidence(prs);
       options.onMergeEvidence?.(evidence);
-    } catch {
+    } catch (error) {
+      if (error instanceof ScanUpstreamError) throw error;
       throw new Error('Unable to reconstruct historical evidence');
     }
   }
@@ -296,11 +350,18 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
             return prUrl && label ? [{ pr_number: row.pr_number, merge_sha, pr_url: prUrl, computed_at: null, label }] : [];
           });
           labels = { s2Labels, repairPairs: detected.repairPairs, envelope: detected.envelope };
-        } catch {
+        } catch (error) {
+          // Seen on cli/cli: a transient GraphQL failure here was reported as an internal error, with nothing to say it was GitHub.
+          if (error instanceof ScanUpstreamError) throw error;
           throw new Error('Unable to derive corrective-rework labels');
         }
       }
-      scoring = scorer.score(cohort, evidence.rows);
+      try { scoring = scorer.score(cohort, evidence.rows, { merged_from: from.toISOString(), merged_to: windowTo.toISOString() }); }
+      catch (error) {
+        // A score built for a time after its PR merged: no report is produced from this file.
+        if (error instanceof ScoreAfterMergeError) throw new RetrospectiveUnavailableError(['provenance_invalid'], error.failedChecks);
+        throw error;
+      }
     }
     const build = buildRetrospective({
       scoring, prs: cohort, evidence: evidence.rows, labels, policy: options.policy ?? DEFAULT_REPORT_POLICY,
@@ -311,7 +372,7 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   }
   if (options.stateDir) {
     const lastSeen = allLocal.at(-1)?.mergeSha ?? null;
-    const save = () => writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]);
+    const save = () => { writeScanState(options.stateDir!, stateVersions, lastSeen, [...stateBySha.values()]); progress?.clear(); };
     if (options.onStateSave) options.onStateSave(save);
     else save();
   }
@@ -319,6 +380,6 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   return buildReportDraft({
     owner: target.owner, repo: target.repo, integrationBranch: target.integrationBranch,
     scannerVersion: options.scannerVersion, scannedAt: now.toISOString(), asOf: now.toISOString(), lookbackDays,
-    mergedFrom: dates[0] ?? from.toISOString(), mergedTo: now.toISOString(), horizons, prs: rows, ...(options.policy ? { policy: options.policy } : {}),
+    mergedFrom: dates[0] ?? from.toISOString(), mergedTo: windowTo.toISOString(), horizons, prs: rows, ...(options.policy ? { policy: options.policy } : {}),
   });
 }

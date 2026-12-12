@@ -180,9 +180,11 @@ const COUNT_QUERY = `query($q:String!){ search(type:ISSUE, query:$q, first:1){ i
 /** GitHub search returns at most 1,000 results per query. */
 const SEARCH_CAP = 1000;
 const DAY_MS = 86_400_000;
+const SECOND_MS = 1_000;
 const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 const isoDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const isoSecond = (ms: number) => new Date(ms).toISOString().replace('.000Z', 'Z');
 
 export function enumerateCorpusRepo(
   target: CorpusEnumerateTarget,
@@ -407,10 +409,13 @@ function readRollupMembers(target: CorpusEnumerateTarget, runGit: GitRunner, com
 /** Merged PRs in the window, splitting date ranges until each fits under the search cap. */
 function fetchMergedPrs(target: CorpusEnumerateTarget, deps: CorpusEnumerateDeps): ApiPr[] {
   const out = new Map<number, ApiPr>();
-  const pending: [number, number][] = [[target.from.getTime(), target.until.getTime() - DAY_MS]];
+  const firstDay = Math.floor(target.from.getTime() / DAY_MS) * DAY_MS;
+  const lastDay = Math.floor((target.until.getTime() - 1) / DAY_MS) * DAY_MS;
+  const pending = [{ lo: firstDay, hi: lastDay, step: DAY_MS }];
   while (pending.length) {
-    const [lo, hi] = pending.shift()!;
-    const range = `${isoDay(lo)}..${isoDay(hi)}`;
+    const { lo, hi, step } = pending.shift()!;
+    const format = step === DAY_MS ? isoDay : isoSecond;
+    const range = `${format(lo)}..${format(hi)}`;
     const q = `repo:${target.repo} is:pr is:merged merged:${range}`;
     const cacheKey = `merged:${range}`;
     const cached = deps.cache?.get(cacheKey) as ApiPr[] | undefined;
@@ -420,9 +425,13 @@ function fetchMergedPrs(target: CorpusEnumerateTarget, deps: CorpusEnumerateDeps
     }
     const count = (deps.graphql(COUNT_QUERY, { q }) as { search: { issueCount: number } }).search.issueCount;
     if (count > SEARCH_CAP) {
-      if (hi <= lo) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged on ${isoDay(lo)}; cannot slice further`);
-      const mid = lo + Math.floor((hi - lo) / DAY_MS / 2) * DAY_MS;
-      pending.unshift([lo, mid], [mid + DAY_MS, hi]);
+      if (hi <= lo && step === SECOND_MS) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged at ${isoSecond(lo)}; cannot slice further`);
+      // Search ranges are inclusive. Preserve day-sized cache keys, then
+      // partition overfull days at second precision.
+      const nextStep = hi <= lo ? SECOND_MS : step;
+      const last = hi <= lo ? hi + DAY_MS - SECOND_MS : hi;
+      const mid = lo + Math.floor((last - lo) / nextStep / 2) * nextStep;
+      pending.unshift({ lo, hi: mid, step: nextStep }, { lo: mid + nextStep, hi: last, step: nextStep });
       continue;
     }
     const slice: ApiPr[] = [];

@@ -135,6 +135,19 @@ The coverage probe above is the one exception. It reports evidence availability 
 
 Capture resumes where it stopped. `extract` reads no network or clock, so it can be repeated from the same evidence.
 
+The optional CI step allows up to three attempts per GitHub request, with a 20-second
+request timeout and a five-minute budget for the invocation. If GitHub keeps failing,
+hits a primary rate limit or exhausts the budget, the step checkpoints what it captured
+and reports the remainder as deferred. Feature extraction and outcome labelling can
+continue, with missing CI values left null.
+
+To resume, repeat `--step ci` with the same cohort and `--ci-capture-from`. Use
+`--repo <owner/name>` to target one repository. The step reads finished batches from
+disk and queries only pending PRs. Use the same cutoff on `--step extract` and rerun it
+after CI capture to refresh the features. The feature manifest records the CI status,
+reason and counts seen at extraction time. You can also pass `--out <file>` to the CI
+step for an immediate capture report.
+
 **Timeline events are captured on their own.** GitHub returns about 310 timeline nodes per query, across all the PRs batched into it. Past that it drops the rest and still reports `hasNextPage: false`, with no error. The spot check found this: one 25-PR batch returned 0 of a PR's 34 label events. Reviews, body edits and commits were complete in every batch tested. The timeline step splits any batch whose total reaches 150 nodes, and extract takes timeline events only from that step. A PR with evidence but no timeline capture has no evidence row.
 
 - **Rows:** every row has all manifest columns, plus `repo`, `pr_number`, `merge_sha`, `base_sha`, `landed_by`, `as_of` and `as_of_basis`. `as_of_basis` is null when no evidence could be captured for the PR.

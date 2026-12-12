@@ -15,6 +15,8 @@ import type {
 } from '../arbiter-report.js';
 import {
   ARBITER_REPORT_V2_SCHEMA_VERSION,
+  RETROSPECTIVE_PERIODS,
+  mergedAfterReaderCutoff,
   RETROSPECTIVE_SEGMENTS,
   deriveRetrospectiveCounts,
   type ArbiterReportV2,
@@ -28,6 +30,7 @@ import {
 export type V2FixtureKind =
   | 'retrospective'
   | 'time_split'
+  | 'reader_split'
   | 'suppressed'
   | 'unavailable';
 export type IntervalFn = (
@@ -43,7 +46,11 @@ const day = (start: string, days: number) =>
     .toISOString()
     .replace('.000Z', 'Z');
 
-function head(kind: V2FixtureKind, splitAt: string): RetrospectiveHeadV2 {
+function head(
+  kind: V2FixtureKind,
+  splitAt: string,
+  readerCutoff: string | null,
+): RetrospectiveHeadV2 {
   const timeSplit = kind === 'time_split';
   return {
     head_ref: 'head-1',
@@ -55,9 +62,13 @@ function head(kind: V2FixtureKind, splitAt: string): RetrospectiveHeadV2 {
     target: TARGET,
     horizon_days: HORIZON,
     score_direction: 'higher_is_riskier',
+    reader: readerCutoff
+      ? { model: 'fixture-reader', knowledge_cutoff: readerCutoff }
+      : null,
     training: {
       corpus_id: 'fixture-corpus',
       dataset_version: '1.0.0',
+      dataset_sha256: null,
       repo_count: 20,
       repo_membership: timeSplit ? 'included' : 'excluded',
       split: timeSplit ? 'time_split' : 'leave_repo_out',
@@ -158,6 +169,11 @@ export function buildReportV2Fixture(
     kind === 'time_split'
       ? day(start, Math.floor(v1.prs.length / 3) + 0.5)
       : day(start, -10);
+  // The reader's cutoff falls a third of the way into the PRs, so both periods have PRs.
+  const readerCutoff =
+    kind === 'reader_split'
+      ? day(start, Math.floor(v1.prs.length / 3)).slice(0, 10)
+      : null;
   const available = kind !== 'unavailable';
   const scoring =
     available && score
@@ -243,9 +259,10 @@ export function buildReportV2Fixture(
       ? {
           status: 'available',
           unavailable_reasons: [],
-          heads: [scoring?.head ?? head(kind, splitAt)],
+          heads: [scoring?.head ?? head(kind, splitAt, readerCutoff)],
           calibrations: scoring?.calibrations ?? calibrations(),
           results: [],
+          scored_not_reported: null,
         }
       : {
           status: 'unavailable',
@@ -253,21 +270,30 @@ export function buildReportV2Fixture(
           heads: [],
           calibrations: [],
           results: [],
+          scored_not_reported: null,
         },
   };
   if (!available) return report;
+  const cutoff =
+    report.retrospective.heads[0]!.reader?.knowledge_cutoff ?? null;
+  const periods = RETROSPECTIVE_PERIODS.filter(
+    (period) => period === 'all' || cutoff !== null,
+  );
   const keys = report.retrospective.calibrations
     .filter((c) => c.status === 'available')
     .flatMap((c) =>
-      RETROSPECTIVE_SEGMENTS.map((segment) => ({
-        target,
-        horizon_days: horizon,
-        calibration_ref: c.calibration_ref,
-        segment,
-      })),
+      periods.flatMap((period) =>
+        RETROSPECTIVE_SEGMENTS.map((segment) => ({
+          target,
+          horizon_days: horizon,
+          calibration_ref: c.calibration_ref,
+          segment,
+          period,
+        })),
+      ),
     );
   report.retrospective.results = keys.map((key): RetrospectiveResultV2 => {
-    const d = deriveRetrospectiveCounts(prs, key);
+    const d = deriveRetrospectiveCounts(prs, key, cutoff);
     const forced: SuppressionReason[] =
       d.counts.positive < policy.min_reworked_for_retrospective
         ? ['reworked_below_floor']
@@ -305,8 +331,48 @@ export function buildReportV2Fixture(
         ci,
         forced,
       ),
+      base_rate: cell(
+        d.base_rate.n,
+        d.base_rate.value,
+        d.counts.positive,
+        policy.min_cell_n,
+        ci,
+        forced,
+      ),
     };
   });
+  // The reader fixture also shows scored PRs that have no row: two shared a landing commit, one merged outside the window.
+  if (kind === 'reader_split' && cutoff !== null)
+    report.retrospective.scored_not_reported = {
+      head_ref: report.retrospective.heads[0]!.head_ref,
+      calibration_ref: report.retrospective.calibrations.find(
+        (c) => c.status === 'available',
+      )!.calibration_ref,
+      periods: [
+        {
+          period: 'all',
+          scored: report.prs.length + 3,
+          reported: report.prs.length,
+          not_reported: [
+            { reason: 'shared_landing_commit', count: 2 },
+            { reason: 'outside_report_window', count: 1 },
+          ],
+          not_reported_flagged: [{ reason: 'shared_landing_commit', count: 1 }],
+        },
+        {
+          period: 'after_reader_cutoff',
+          scored:
+            report.prs.filter((pr) =>
+              mergedAfterReaderCutoff(pr.merged_at, cutoff),
+            ).length + 2,
+          reported: report.prs.filter((pr) =>
+            mergedAfterReaderCutoff(pr.merged_at, cutoff),
+          ).length,
+          not_reported: [{ reason: 'shared_landing_commit', count: 2 }],
+          not_reported_flagged: [{ reason: 'shared_landing_commit', count: 1 }],
+        },
+      ],
+    };
   // Eligibility follows what is shown, with the suppression reason when nothing is.
   const shown = report.retrospective.results.some((r) => r.status === 'shown');
   report.eligibility = {

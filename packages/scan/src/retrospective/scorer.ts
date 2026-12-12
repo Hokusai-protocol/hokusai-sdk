@@ -28,6 +28,7 @@ import {
   mergedAtOrBeforeCutoff,
   type PrPredictionV2,
   type RetrospectiveCalibrationV2,
+  type ScoredNotReportedV2,
   type RetrospectiveHeadV2,
   type RetrospectiveUnavailableReason,
 } from '@hokusai/core';
@@ -82,6 +83,13 @@ export const SCORER_LOAD_CHECKS = {
   split_manifest_inconsistent: 'provenance_invalid',
   repo_identity_missing: 'provenance_invalid',
   split_unsupported: 'provenance_invalid',
+  // Precomputed scores (HOK-3552, `precomputed.ts`).
+  scores_incomplete: 'artifact_unverified',
+  scores_flag_mismatch: 'artifact_unverified',
+  scores_repo_mismatch: 'provenance_invalid',
+  scores_after_merge: 'provenance_invalid',
+  repo_in_training_or_holdout: 'provenance_invalid',
+  membership_unverifiable: 'provenance_invalid',
 } as const satisfies Record<string, RetrospectiveUnavailableReason>;
 export type ScorerLoadCheck = keyof typeof SCORER_LOAD_CHECKS;
 
@@ -171,6 +179,14 @@ export interface RetrospectiveScoringOk {
   head: RetrospectiveHeadV2;
   calibrations: RetrospectiveCalibrationV2[];
   prs: PrScoring[];
+  /** What became of every PR in a file of scores. Absent when the scores are computed here. */
+  scored_not_reported?: ScoredNotReportedV2 | null;
+}
+
+/** The report's window, so a file of scores can say which of its PRs fall outside it. */
+export interface ScoringWindow {
+  merged_from: string;
+  merged_to: string;
 }
 export interface RetrospectiveScoringUnavailable {
   status: 'unavailable';
@@ -191,6 +207,7 @@ export interface LoadedRetrospectiveScorer {
   score(
     prs: readonly ScorablePr[],
     evidence: readonly MergeEvidenceRow[],
+    window?: ScoringWindow,
   ): RetrospectiveScoringOk;
 }
 
@@ -654,9 +671,11 @@ export function loadRetrospectiveScorer(
     target: env.target,
     horizon_days: env.horizon_days as 14 | 30 | 60,
     score_direction: 'higher_is_riskier' as const,
+    reader: null,
     training: {
       corpus_id: training.corpus_id,
       dataset_version: training.dataset_version,
+      dataset_sha256: null,
       repo_count: training.repo_count,
       repo_membership:
         split === 'time_split' ? ('included' as const) : ('excluded' as const),

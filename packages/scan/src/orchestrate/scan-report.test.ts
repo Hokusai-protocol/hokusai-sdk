@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { completeCandidateFeaturesV1Fixture } from '../../../core/src/fixtures/candidate-features.js';
 import { harvestedSurvivalLabelFixture } from '../../../core/src/fixtures/arbiter-survival-label.js';
 import { runReportScan } from './scan-report.js';
+import { ScanUpstreamError } from '../default-deps.js';
 import type { MergeEvidenceResult } from './merge-evidence.js';
 import type { GitCommandResult } from '../survival-labeller.js';
 const merge = 'a'.repeat(40), parent = 'b'.repeat(40), head = 'c'.repeat(40);
@@ -38,6 +39,82 @@ describe('runReportScan', () => {
     expect(historical?.rows[0]?.agent_at_merge).toBe('unknown');
     expect(historical?.missing.landing_unavailable).toBeGreaterThan(0);
     expect(bytes).not.toContain('agent_at_merge');
+  });
+});
+
+describe('per-PR work a scan no longer does', () => {
+  it('reads diff statistics without a checkout and never asks for check runs', async () => {
+    const gitCalls: string[] = [];
+    const runGit = (args: readonly string[]): GitCommandResult => {
+      gitCalls.push(args.join(' '));
+      return { stdout: args[0] === 'log' ? `${merge}\t${parent} ${head}\t1780272000\tMerge pull request #123 from org/agent` : '', stderr: '', exitCode: 0 };
+    };
+    const draft = await runReportScan({ owner: 'org', repo: 'repo', repoDir: '/nonexistent-repo', integrationBranch: 'develop' }, {
+      runGit, now: () => new Date('2026-10-16T00:00:00Z'), labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now: () => new Date('2026-10-16T00:00:00Z') },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest() { await Promise.resolve(); return { number: 123, title: 't', body: null, authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['m']; },
+        async getCheckConclusion() { await Promise.resolve(); throw new Error('check runs requested'); },
+      },
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', staticAnalysis: 'off' });
+    expect(draft.prs).toHaveLength(1);
+    expect(gitCalls.some((call) => call.includes('worktree') || call.includes('checkout'))).toBe(false);
+  });
+});
+
+describe('a window that ends before the clock', () => {
+  it('reports only PRs old enough, and still dates outcomes from the clock', async () => {
+    const recent = 'e'.repeat(40);
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log'
+        ? [`${recent}\t${merge} ${head}\t1790812800\tMerge pull request #124 from org/agent`, `${merge}\t${parent} ${head}\t1780272000\tMerge pull request #123 from org/agent`].join('\n')
+        : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const scan = (minAgeDays: number) => runReportScan({ owner: 'org', repo: 'repo', repoDir: '/repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return { number, title: '', body: '', authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['']; }, async getCheckConclusion() { await Promise.resolve(); return 'success'; },
+      },
+      extract: () => completeCandidateFeaturesV1Fixture,
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', minAgeDays });
+    // #124 merged 15 days before the clock.
+    expect((await scan(0)).prs.map((pr) => pr.pr_number).sort()).toEqual([123, 124]);
+    const aged = await scan(30);
+    expect(aged.prs.map((pr) => pr.pr_number)).toEqual([123]);
+    expect(aged.scan.window.merged_to).toBe('2026-09-16T00:00:00.000Z');
+    expect(aged.scan.as_of).toBe('2026-10-16T00:00:00.000Z');
+  });
+});
+
+describe('a PR closed without merging whose change landed', () => {
+  it('is reported, dated by its landing commit; a PR GitHub does not have is still skipped', async () => {
+    const other = 'e'.repeat(40);
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log'
+        ? [`${other}\t${merge} ${head}\t1780358400\tAdd a thing (#999)`, `${merge}\t${parent} ${head}\t1780272000\tDeclare undeclared deps (#123)`].join('\n')
+        : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const diagnostics: string[] = [];
+    const draft = await runReportScan({ owner: 'org', repo: 'repo', repoDir: '/repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return number === 123 ? { number, title: 't', body: null, authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: null } : null; },
+        async listPullCommits() { await Promise.resolve(); return ['m']; }, async getCheckConclusion() { await Promise.resolve(); return 'success'; },
+      },
+      extract: () => completeCandidateFeaturesV1Fixture,
+      label: () => [harvestedSurvivalLabelFixture],
+      onDiagnostic: (line) => diagnostics.push(line),
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0' });
+    expect(draft.prs.map((pr) => [pr.pr_number, pr.merged_at])).toEqual([[123, '2026-06-01T00:00:00.000Z']]);
+    expect(diagnostics).toContain('warn: GitHub could not find PR #999; skipped');
   });
 });
 
@@ -83,5 +160,47 @@ describe('incremental report cache', () => {
       expect(incremental.coverage).toEqual(full.coverage);
       expect(incremental.prs).toEqual(full.prs);
     } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
+  });
+});
+
+describe('an interrupted scan', () => {
+  it('resumes without repeating finished PRs and matches a single pass', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-report-resume-'));
+    const recent = 'e'.repeat(40);
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log'
+        ? [`${recent}\t${merge} ${head}\t1790812800\tMerge pull request #124 from org/agent`, `${merge}\t${parent} ${head}\t1780272000\tMerge pull request #123 from org/agent`].join('\n')
+        : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const extracted: number[] = [];
+    const scan = (stateDir: string, killAfter: number | null) => runReportScan({ owner: 'org', repo: 'repo', repoDir: '/repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, github: { getPrMetadata: () => null, listCrossReferences: () => [] }, now },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return { number, title: '', body: '', authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['']; }, async getCheckConclusion() { await Promise.resolve(); return 'success'; },
+      },
+      extract: (pr) => { if (killAfter !== null && extracted.length >= killAfter) throw new ScanUpstreamError('killed'); extracted.push(pr.prNumber); return completeCandidateFeaturesV1Fixture; },
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', stateDir });
+    try {
+      const interrupted = path.join(root, 'interrupted');
+      await expect(scan(interrupted, 1)).rejects.toThrow(ScanUpstreamError);
+      expect(extracted).toHaveLength(1);
+      // Nothing that reads as a finished checkpoint, and no PR text.
+      expect(fs.existsSync(path.join(interrupted, 'state.json'))).toBe(false);
+      expect(fs.readFileSync(path.join(interrupted, 'progress.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+      const resumed = await scan(interrupted, null);
+      expect(extracted).toHaveLength(2);
+      expect(new Set(extracted).size).toBe(2);
+      expect(fs.existsSync(path.join(interrupted, 'state.json'))).toBe(true);
+      expect(fs.existsSync(path.join(interrupted, 'progress.jsonl'))).toBe(false);
+      const single = await scan(path.join(root, 'single'), null);
+      expect(resumed).toEqual(single);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });

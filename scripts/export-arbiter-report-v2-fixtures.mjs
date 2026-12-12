@@ -31,6 +31,7 @@ const files = new Map();
 const bases = {
   retrospective: 'prediction',
   time_split: 'prediction',
+  reader_split: 'prediction',
   suppressed: 'sparse',
   unavailable: 'full',
 };
@@ -88,7 +89,7 @@ function trimmedV1(base) {
   return r;
 }
 const small = {};
-for (const kind of ['retrospective', 'time_split']) {
+for (const kind of ['retrospective', 'time_split', 'reader_split']) {
   small[kind] = buildReportV2Fixture(
     trimmedV1('prediction'),
     kind,
@@ -143,6 +144,16 @@ const enableRepoCalibration = (r, labelsObservedBy) => {
     pr.predictions.push({ ...pr.predictions[0], calibration_ref: 'repo' });
 };
 
+invalid(
+  'scored_not_reported_inconsistent',
+  'scored_not_reported_inconsistent',
+  'retrospective.scored_not_reported.periods[0]',
+  (r) => {
+    // One scored PR is in neither the report nor a named reason.
+    r.retrospective.scored_not_reported.periods[0].scored += 1;
+  },
+  'reader_split',
+);
 invalid(
   'retrospective_status_mismatch',
   'retrospective_status_mismatch',
@@ -302,6 +313,27 @@ invalid(
       if (pr.predictions[0].status === 'scored')
         pr.predictions[0].flagged = pr.predictions[0].score >= 1;
   },
+);
+invalid(
+  'reader_cutoff_missing',
+  'reader_cutoff_missing',
+  'retrospective.results[0].period',
+  (r) => {
+    // A result for PRs merged after a cutoff that no head declares.
+    r.retrospective.results[0].period = 'after_reader_cutoff';
+  },
+);
+invalid(
+  'reader_period_missing',
+  'reader_period_missing',
+  'retrospective.results[0]',
+  (r) => {
+    // The head names a reader, but results after its cutoff are left out.
+    r.retrospective.results = r.retrospective.results.filter(
+      (x) => x.period === 'all',
+    );
+  },
+  'reader_split',
 );
 invalid(
   'forbidden_prediction_title',

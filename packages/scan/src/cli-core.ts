@@ -60,9 +60,12 @@ import { runShadowCli } from './shadow/cli.js';
 import { runCorpusCli } from './corpus/cli.js';
 import { SCAN_VERSION } from './version.js';
 import { runExampleCli } from './example-reports/cli.js';
+import { runExamplePublishCli } from './example-reports/publish.js';
+import { runScoredReportCli } from './scored-report/cli.js';
 import { createOfflineScanGitHubClient } from './orchestrate/github.js';
 import { IntegrationBranchError, resolveIntegrationBranch } from './orchestrate/integration-branch.js';
-import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult } from './orchestrate/scan-report.js';
+import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult, type RetrospectiveScoresPin } from './orchestrate/scan-report.js';
+import { TrainingExclusion } from './example-reports/select.js';
 import { AttributionConfigError, resolveAttributionConfig } from './attribution/engine.js';
 import { emitReport, emitReportV2 } from './report/build.js';
 import { buildContributionPayload, submitReport } from './report/contribute.js';
@@ -101,11 +104,14 @@ extract  --repo <path> --pr <n> [--base-ref <ref>] [--config-path <path>]
 scan     --repo <path> --integration-branch <name> --pr <n> [common options]
 report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          [--integration-mode promotion|direct]
-         [--lookback-days <n>] [--max-prs <n>] [--horizons 14,30,60]
+         [--lookback-days <n>] [--min-age-days <n>] [--max-prs <n>] [--horizons 14,30,60]
          [--state-dir <path>] [--contribute [--dry-run]] [--wait-on-rate-limit]
          [--report-v2 [--retrospective-artifact <path> --retrospective-split-manifest <path>
                        --retrospective-artifact-sha256 <hex> --retrospective-target <cr-x.y.z>
                        --retrospective-horizon 14|30|60]]
+                     | --report-v2 --retrospective-scores <path> --retrospective-scores-sha256 <hex>
+                       --retrospective-target <cr-x.y.z> --retrospective-horizon 14|30|60
+                       (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)]
          (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
           The --retrospective-* options pin a head artifact and must be given together.
           See docs/arbiter/retrospective-scan.md)
@@ -120,14 +126,19 @@ shadow-report    --data-dir <path> [--window-days 30] [--horizon-days 30]
 
 corpus-enumerate --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
                  (HOK-3022 corpus; prs.jsonl in the cache holds raw titles/bodies and stays local)
+corpus-backfill  --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>]
 corpus-label     --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
-                 (S2 v1.1.0 rows per enumerated PR × 14/30/60 into <cache>/<repo>/s2.jsonl)
+                 [--archive-cache-dir <path>] [--out <run-manifest.json>]
+                 (S2 v1.1.0 rows per enumerated PR × 14/30/60 into <cache>/<repo>/s2.jsonl.gz)
 corpus-corrective --manifest <cohort.json> --cache-dir <path> [--repo <owner/name>] [--as-of <iso>]
+                 [--archive-cache-dir <path>] [--out <run-manifest.json>]
                  (corrective-rework candidates, repair pairs and rows per labelled repo; HOK-3267)
 corpus-corrective-derive --manifest <cohort.json> --cache-dir <path> --definition <cr-x.y.z> [--repo <owner/name>]
                  (corrective rows under another definition, from existing repair pairs; HOK-3269)
 corpus-report    --manifest <cohort.json> --cache-dir <path> --as-of <iso> --out <dir> [--notes <flag-notes.json>]
                  (per repo × horizon sanity report, flags and run manifest from persisted outputs; HOK-3268)
+corpus-repo-report --cache-dir <path> --repo <owner/name> [--repo ...] --merged-from <date> --merged-until <date> --as-of <iso> --out <dir>
+                 (descriptive arbiter_report/v2 per repo from a finished corpus run; no GitHub or model calls; HOK-3656)
 corpus-calibration-sample --manifest <cohort.json> --cache-dir <path> --plan <plan.json> --exclude-slice <slice.json> [--exclude-sample <sample.json> ...] --out <private dir>
                  (stratified calibration sample, evaluation slice excluded; HOK-3269)
 corpus-calibration-evidence --manifest <cohort.json> --cache-dir <path> --sample <private dir>
@@ -140,7 +151,7 @@ corpus-calibration-screen --gold <gold.json> (--out <blank sheet> | --sheet <fil
                  (write or grade the auditor screening test; HOK-3269)
 corpus-calibration-topup --sample <private dir> --plan <plan.json> --gold <gold.json>
                  (audit top-up under a later plan: re-derive audit flags, write the blank top-up sheet with new hidden rows; HOK-3269)
-corpus-features  --manifest <cohort.json> --cache-dir <path> --step ci|evidence|extract|manifest [--repo <owner/name>] [--out <file>]
+corpus-features  --manifest <cohort.json> --cache-dir <path> --step ci|evidence|timeline|extract|manifest [--repo <owner/name>] [--out <file>] [--ci-capture-from <iso>]
                  (merge-time feature rows per enumerated PR; raw evidence stays local; HOK-3023)
 corpus-feature-replay --manifest <cohort.json> --cache-dir <path> --exclude-slice <slice.json> --out <private dir> [--seed <hex>]
                  (leakage replay on sampled development-repo PRs; stdout holds pooled counts only; HOK-3023)
@@ -149,7 +160,15 @@ corpus-feature-audit --columns <columns.json> [--allow-segments] | --print-manif
 
 example-review   --report <json> --repo <owner/name> --manifest <example manifest> [--rescan <json>] [--page <html>] [--out <json>]
                  (automated honesty checks on one example report; exit 1 means it cannot be published; HOK-3515)
+report-scored    <owner/name> --out <dir outside git> --model <fitted model> --pipeline-dir <hokusai-data-pipeline>
+                 --cap-usd <dollars> (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)
+                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>] [--force] [--no-report]
+                 (collects a repository outside the corpus, scores it with rework-risk/0.2.0 and writes arbiter_report/v2;
+                  see docs/arbiter/scored-report.md)
+example-publish  --manifest <example manifest> --opt-outs <json> [--out <batch dir> | --withdraw-only] [--approvals <json>] [--site <origin>] [--apply | --refresh-plan | --capture-previews]
 example-batch    --manifest <example manifest> --probe <probe.json> --batch <name> --out <dir> [--as-of <iso>] [--roles primary,swap] [--repo <owner/name>] [--force] [--no-rescan]
+                 [--model <fitted model> --pipeline-dir <hokusai-data-pipeline> --cap-usd <dollars per repo> [--cap-usd-for <owner/name>=<dollars>]...
+                  [--lookback-days 365] [--min-age-days 30] [--max-prs 2000] [--python <bin>]]
                  (scan, re-scan and review every eligible repo of a batch; resumable; HOK-3515)
 `;
 
@@ -172,6 +191,7 @@ const OPTION_SPEC = {
   'debug': { type: 'boolean' },
   'lookback-days': { type: 'string' },
   'max-lookback-days': { type: 'string' },
+  'min-age-days': { type: 'string' },
   'static-analysis': { type: 'string' },
   'state-dir': { type: 'string' },
   'no-state': { type: 'boolean' },
@@ -182,6 +202,10 @@ const OPTION_SPEC = {
   'retrospective-artifact-sha256': { type: 'string' },
   'retrospective-target': { type: 'string' },
   'retrospective-horizon': { type: 'string' },
+  'retrospective-scores': { type: 'string' },
+  'retrospective-scores-sha256': { type: 'string' },
+  'exclude-corpus-manifest': { type: 'string', multiple: true },
+  'exclude-hashes': { type: 'string' },
   'attribution-config': { type: 'string' },
   'contribute': { type: 'boolean' },
   'dry-run': { type: 'boolean' },
@@ -224,11 +248,17 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
       });
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
+    if (command === 'report-scored') {
+      const result = runScoredReportCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
+      return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
+    }
     if (command.startsWith('example-')) {
       const result = runExampleCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
     if (command.startsWith('corpus-')) {
+      // corpus-repo-report reads blobless clones offline: never fetch a missing object.
+      if (command === 'corpus-repo-report') process.env.GIT_NO_LAZY_FETCH = '1';
       const result = runCorpusCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd() });
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
@@ -236,7 +266,7 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
       throw new ScanInputError(`unknown subcommand ${command}; expected label, extract, or scan`);
     }
 
-    let values: Record<string, string | boolean | undefined>;
+    let values: Record<string, string | boolean | string[] | undefined>;
     try {
       ({ values } = parseArgs({ args: [...rest], options: OPTION_SPEC, strict: true, allowPositionals: false }));
     } catch (error) {
@@ -327,26 +357,55 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
 }
 
 const RETROSPECTIVE_PIN_OPTIONS = ['retrospective-artifact', 'retrospective-split-manifest', 'retrospective-artifact-sha256', 'retrospective-target', 'retrospective-horizon'] as const;
+const RETROSPECTIVE_SCORES_OPTIONS = ['retrospective-scores', 'retrospective-scores-sha256', 'retrospective-target', 'retrospective-horizon'] as const;
 
-/** The pinned artifact, or null when none is named. The five options are all-or-none and need --report-v2. */
-function parseRetrospectivePin(values: Record<string, string | boolean | undefined>, reportV2: boolean): RetrospectivePin | null {
-  const given = RETROSPECTIVE_PIN_OPTIONS.filter((name) => values[name] !== undefined);
+/**
+ * The pinned artifact or scores file, or null when none is named. Each set of
+ * options is all-or-none, the two sets exclude each other, and both need
+ * --report-v2.
+ */
+function parseRetrospectivePin(values: Record<string, string | boolean | string[] | undefined>, reportV2: boolean): RetrospectivePin | RetrospectiveScoresPin | null {
+  const scores = values['retrospective-scores'] !== undefined || values['retrospective-scores-sha256'] !== undefined;
+  const names: readonly string[] = scores ? RETROSPECTIVE_SCORES_OPTIONS : RETROSPECTIVE_PIN_OPTIONS;
+  const all = [...new Set([...RETROSPECTIVE_PIN_OPTIONS, ...RETROSPECTIVE_SCORES_OPTIONS, 'exclude-corpus-manifest', 'exclude-hashes'])];
+  const given = all.filter((name) => values[name] !== undefined);
   if (!given.length) return null;
   if (!reportV2) throw new ScanInputError('the --retrospective-* options require --report-v2');
-  if (given.length !== RETROSPECTIVE_PIN_OPTIONS.length) throw new ScanInputError(`pinning an artifact needs all of: ${RETROSPECTIVE_PIN_OPTIONS.map((name) => `--${name}`).join(', ')}`);
-  const sha = values['retrospective-artifact-sha256'] as string;
-  if (!/^[0-9a-f]{64}$/.test(sha)) throw new ScanInputError('--retrospective-artifact-sha256 must be 64 lowercase hex characters');
+  if (scores && (values['retrospective-artifact'] !== undefined || values['retrospective-split-manifest'] !== undefined || values['retrospective-artifact-sha256'] !== undefined))
+    throw new ScanInputError('pin either an artifact (--retrospective-artifact) or a scores file (--retrospective-scores), not both');
+  if (names.some((name) => values[name] === undefined)) throw new ScanInputError(`pinning ${scores ? 'a scores file' : 'an artifact'} needs all of: ${names.map((name) => `--${name}`).join(', ')}`);
+  if (!scores && (values['exclude-corpus-manifest'] !== undefined || values['exclude-hashes'] !== undefined)) throw new ScanInputError('--exclude-corpus-manifest and --exclude-hashes apply only to --retrospective-scores');
+  const shaName = scores ? 'retrospective-scores-sha256' : 'retrospective-artifact-sha256';
+  const sha = values[shaName] as string;
+  if (!/^[0-9a-f]{64}$/.test(sha)) throw new ScanInputError(`--${shaName} must be 64 lowercase hex characters`);
   const horizon = Number(values['retrospective-horizon']);
   if (![14, 30, 60].includes(horizon)) throw new ScanInputError('--retrospective-horizon must be 14, 30 or 60');
-  const read = (name: 'retrospective-artifact' | 'retrospective-split-manifest'): Uint8Array => {
-    try { return new Uint8Array(readFileSync(resolve(values[name] as string))); }
+  const read = (name: string, path = values[name] as string): Uint8Array => {
+    try { return new Uint8Array(readFileSync(resolve(path))); }
     catch { throw new ScanInputError(`--${name} must point to a readable file`); }
   };
-  return { artifact: read('retrospective-artifact'), splitManifest: read('retrospective-split-manifest'), artifact_sha256: sha, target: values['retrospective-target'] as string, horizon_days: horizon };
+  const target = values['retrospective-target'] as string;
+  if (!scores) return { artifact: read('retrospective-artifact'), splitManifest: read('retrospective-split-manifest'), artifact_sha256: sha, target, horizon_days: horizon };
+  // Membership: every corpus manifest lists repos the model trained on or is held out for.
+  const membership = new TrainingExclusion();
+  const json = (name: string, path: string): unknown => {
+    try { return JSON.parse(Buffer.from(read(name, path)).toString('utf8')); }
+    catch (error) { if (error instanceof ScanInputError) throw error; throw new ScanInputError(`--${name} must point to valid JSON`); }
+  };
+  try {
+    for (const path of (values['exclude-corpus-manifest'] as string[] | undefined) ?? []) membership.addCorpusManifest(json('exclude-corpus-manifest', path) as Parameters<TrainingExclusion['addCorpusManifest']>[0]);
+    if (values['exclude-hashes'] !== undefined) membership.addHashedList(json('exclude-hashes', values['exclude-hashes'] as string) as Parameters<TrainingExclusion['addHashedList']>[0]);
+  } catch (error) { if (error instanceof ScanInputError) throw error; throw new ScanInputError(`unreadable exclusion list: ${(error as Error).message}`); }
+  if (membership.size === 0) throw new ScanInputError('--retrospective-scores needs --exclude-corpus-manifest or --exclude-hashes: without them the scan cannot show the repo is outside the training data');
+  return { scores: read('retrospective-scores'), scores_sha256: sha, target, horizon_days: horizon, membership };
 }
 
 /** Async entry point for report scans; existing commands keep their synchronous API. */
 export async function runScanCliAsync(argv: readonly string[], io: CliIo): Promise<CliRunResult> {
+  if (argv[0] === 'example-publish') {
+    const result = await runExamplePublishCli(argv.slice(1), { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd(), env: io.env });
+    return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
+  }
   if (argv[0] !== 'report') return runScanCli(argv, io);
   return runReportCli(argv.slice(1), io);
 }
@@ -417,6 +476,9 @@ async function runReportCli(argv: readonly string[], io: CliIo): Promise<CliRunR
     }
     const lookback = parsePositiveInteger(values['lookback-days'] as string | undefined, 180, '--lookback-days', 3650);
     const maxLookback = parsePositiveInteger(values['max-lookback-days'] as string | undefined, 730, '--max-lookback-days', 3650);
+    const minAgeText = values['min-age-days'] as string | undefined;
+    const minAgeDays = minAgeText === undefined ? 0 : Number(minAgeText);
+    if (!Number.isInteger(minAgeDays) || minAgeDays < 0 || minAgeDays >= lookback) throw new ScanInputError('--min-age-days must be a whole number of days, shorter than the lookback');
     const maxPrs = parsePositiveInteger(values['max-prs'] as string | undefined, 500, '--max-prs', 20000);
     const horizons = validateHorizons(values.horizons as string | undefined);
     const staticAnalysis = values['static-analysis'] === undefined ? 'off' : values['static-analysis'];
@@ -435,7 +497,7 @@ async function runReportCli(argv: readonly string[], io: CliIo): Promise<CliRunR
     const draft = await runReportScan({ ...resolvedGithub, repoDir, integrationBranch, integrationMode }, {
       runGit: reportDeps.deps.runGit, labeller: reportDeps.deps, github: scanGithub, now: () => asOf,
       onDiagnostic: (line) => io.writeStderr(`${line.startsWith('info:') || line.startsWith('warn:') || line.startsWith('error:') ? '' : 'info: '}${line}\n`),
-    }, { lookbackDays: lookback, maxLookbackDays: maxLookback, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => { saveState = save; }, ...(stateDir ? { stateDir } : {}), ...(reportV2 ? { retrospective: { pin, onResult: (result: RetrospectiveScanResult) => { retrospective = result; } } } : {}) });
+    }, { lookbackDays: lookback, maxLookbackDays: maxLookback, minAgeDays, maxPrs, horizons, attributionConfig, staticAnalysis, scannerVersion: SCAN_VERSION, onStateSave: (save) => { saveState = save; }, ...(stateDir ? { stateDir } : {}), ...(reportV2 ? { retrospective: { pin, onResult: (result: RetrospectiveScanResult) => { retrospective = result; } } } : {}) });
     const output = reportV2 && retrospective ? emitReportV2(draft, retrospective) : emitReport(draft);
     const outSpec = (values.out as string | undefined) ?? '-';
     const outputPath = outSpec === '-' ? null : resolve(outSpec);

@@ -684,6 +684,17 @@ function redispatchIndex(all: readonly MergedPrRef[]): Map<string, { epoch: numb
   return index;
 }
 
+/** Whether another merged change carries the same task key before this horizon. */
+export function hasTaskRedispatch(pr: MergedPrRef, all: readonly MergedPrRef[], cutoffEpoch: number, keys = extractIssueKeys(pr.subject)): boolean {
+  if (keys.size === 0) return false;
+  const index = redispatchIndex(all);
+  return [...keys].some((key) =>
+    (index.get(key) ?? []).some(
+      (other) => other.mergeSha !== pr.mergeSha && other.epoch > pr.mergedAtEpoch && other.epoch <= cutoffEpoch,
+    ),
+  );
+}
+
 /** Deterministic reason-code emission order. */
 const REASON_CODE_ORDER: readonly ReasonCode[] = [
   'exact_revert',
@@ -740,7 +751,7 @@ export interface HorizonTerminalIndex {
   prefixMin: number[];
 }
 
-export function buildHorizonTerminalIndex(deps: SurvivalLabellerDeps, branch: string): HorizonTerminalIndex | null {
+export function buildHorizonTerminalIndex(deps: Pick<SurvivalLabellerDeps, 'runGit'>, branch: string): HorizonTerminalIndex | null {
   const result = deps.runGit(['log', '--first-parent', '--pretty=format:%H %ct', branch]);
   if (result.exitCode !== 0) return null;
   const shas: string[] = [];
@@ -757,7 +768,7 @@ export function buildHorizonTerminalIndex(deps: SurvivalLabellerDeps, branch: st
   return { shas, prefixMin };
 }
 
-function lookupHorizonTerminal(index: HorizonTerminalIndex, cutoffEpoch: number): string | null {
+export function lookupHorizonTerminal(index: HorizonTerminalIndex, cutoffEpoch: number): string | null {
   let lo = 0;
   let hi = index.prefixMin.length;
   while (lo < hi) {
@@ -823,16 +834,6 @@ export function labelMergedPr(
   };
 
   const issueKeys = extractIssueKeys(pr.subject);
-  const redispatchAt = (cutoffEpoch: number): boolean => {
-    if (issueKeys.size === 0 || !options.allMergedPrs) return false;
-    const index = redispatchIndex(options.allMergedPrs);
-    return [...issueKeys].some((key) =>
-      (index.get(key) ?? []).some(
-        (other) => other.mergeSha !== pr.mergeSha && other.epoch > pr.mergedAtEpoch && other.epoch <= cutoffEpoch,
-      ),
-    );
-  };
-
   const labels: ArbiterSurvivalLabelV1[] = [];
   for (const horizon of horizons) {
     const cutoffEpoch = pr.mergedAtEpoch + horizon * DAY_SECONDS;
@@ -870,7 +871,7 @@ export function labelMergedPr(
       ? 1
       : analysis.survivingLines / analysis.totalLines;
     const linked = linkedReferencesAt(cutoffEpoch);
-    const redispatched = redispatchAt(cutoffEpoch);
+    const redispatched = options.allMergedPrs !== undefined && hasTaskRedispatch(pr, options.allMergedPrs, cutoffEpoch, issueKeys);
     const preMergeHumanEdit = options.preMergeHumanEdit === true;
     const followup =
       analysis.rangeFollowup || linked || redispatched || preMergeHumanEdit;

@@ -14,6 +14,7 @@ import type { ScanGitHubClient, ScanPullRequest, CheckConclusion } from './orche
 import {
   GIT_OUTPUT_MAX_BUFFER,
   type GitCommandResult,
+  type CrossReference,
   type GitRunner,
   type SurvivalGitHubClient,
   type SurvivalLabellerDeps,
@@ -69,6 +70,8 @@ export interface CreateDefaultDepsOptions {
   now?: (() => Date) | undefined;
   /** Wait out GitHub rate limits instead of failing. Default: fail at once. */
   rateLimitWait?: RateLimitWait | undefined;
+  /** Test seam for the `gh` runner. Default: the local `gh`. */
+  runGh?: ((args: readonly string[]) => GhResult) | undefined;
 }
 
 type GhResult = GitCommandResult & { failed: boolean };
@@ -125,6 +128,11 @@ export function withRateLimitWait<A>(run: (args: A) => GhResult, wait: RateLimit
   };
 }
 
+/** Cross-references read per PR: the batched lookup's `first:100`. */
+const CROSS_REFERENCE_LIMIT = 100;
+/** Timeline pages read per PR before giving up on finding more. */
+const CROSS_REFERENCE_MAX_PAGES = 50;
+
 /** Default deps: local `git`, `gh` for PR metadata/cross-references, wall clock. */
 export function createDefaultDeps(
   target: SurvivalLabellerTarget,
@@ -138,7 +146,7 @@ export function createDefaultDeps(
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
     });
   const runGh = withRateLimitWait(
-    (args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir }),
+    options.runGh ?? ((args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir })),
     options.rateLimitWait,
     env,
   );
@@ -175,24 +183,34 @@ export function createDefaultDeps(
       }
     },
     listCrossReferences(prNumber) {
-      const result = runGh([
-        'api',
-        `repos/${target.owner}/${target.repo}/issues/${prNumber}/timeline?per_page=100`,
-        '-H', 'Accept: application/vnd.github+json',
-      ]);
-      if (result.exitCode !== 0) {
-        // Never strict here: labelMergedPr already degrades a failed
-        // cross-reference lookup to a diagnostic plus an empty list, and the
-        // pre-extraction behaviour returned [] on failure.
-        return [];
-      }
-      try {
-        const events = JSON.parse(result.stdout) as Array<{
+      // The first 100 cross-references, as the batched lookup returns them. A busy
+      // PR has them past the first page of its timeline, so every page is read.
+      const refs: CrossReference[] = [];
+      for (let page = 1; page <= CROSS_REFERENCE_MAX_PAGES && refs.length < CROSS_REFERENCE_LIMIT; page++) {
+        const result = runGh([
+          'api',
+          `repos/${target.owner}/${target.repo}/issues/${prNumber}/timeline?per_page=100${page > 1 ? `&page=${page}` : ''}`,
+          '-H', 'Accept: application/vnd.github+json',
+        ]);
+        if (result.exitCode !== 0) {
+          // Never strict here: labelMergedPr already degrades a failed
+          // cross-reference lookup to a diagnostic plus an empty list, and the
+          // pre-extraction behaviour returned [] on failure. A partial list
+          // would look complete, so a failed page empties the answer too.
+          return [];
+        }
+        let events: Array<{
           event?: string;
           created_at?: string;
           source?: { issue?: { html_url?: string; user?: { login?: string; type?: string } } };
         }>;
-        return events
+        try {
+          events = JSON.parse(result.stdout) as typeof events;
+          if (!Array.isArray(events)) return [];
+        } catch {
+          return [];
+        }
+        refs.push(...events
           .filter((event) => event.event === 'cross-referenced' && event.created_at)
           .map((event) => ({
             createdAtEpoch: Math.floor(Date.parse(event.created_at as string) / 1000),
@@ -201,10 +219,10 @@ export function createDefaultDeps(
             sourceAuthorLogin: event.source?.issue?.user?.login ?? null,
             sourceAuthorType: event.source?.issue?.user?.type ?? null,
           }))
-          .filter((ref) => Number.isFinite(ref.createdAtEpoch));
-      } catch {
-        return [];
+          .filter((ref) => Number.isFinite(ref.createdAtEpoch)));
+        if (events.length < 100) break;
       }
+      return refs.slice(0, CROSS_REFERENCE_LIMIT);
     },
   };
   return { runGit, github, now: options.now ?? (() => new Date()) };
@@ -219,16 +237,38 @@ export function createOfflineGitHubClient(): SurvivalGitHubClient {
 }
 
 
+const GATEWAY_ERROR = /HTTP 50[234]/i;
+const GATEWAY_RETRY_WAITS_MS = [2_000, 10_000, 30_000];
+
+/**
+ * Wraps a `gh` runner so a gateway error (502, 503, 504) is retried a few times. A report
+ * scan makes thousands of calls and one transient failure otherwise ends it. Other failures,
+ * a 500 included, are returned at once.
+ */
+export function withGatewayRetry<A>(run: (args: A) => GhResult, sleep: (ms: number) => void = (ms) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)): (args: A) => GhResult {
+  return (args) => {
+    for (let attempt = 0; ; attempt++) {
+      const result = run(args);
+      const wait = GATEWAY_RETRY_WAITS_MS[attempt];
+      if (result.exitCode === 0 || wait === undefined || !GATEWAY_ERROR.test(result.stderr)) return result;
+      sleep(wait);
+    }
+  };
+}
+
 /** GitHub API adapter for report scans. This ambient shell is the only place the token is read. */
 export function createDefaultScanGitHubClient(
   target: { owner: string; repo: string; repoDir: string; token?: string },
-  options: { rateLimitWait?: RateLimitWait | undefined; runGh?: ((args: readonly string[]) => GhResult) | undefined } = {},
+  options: { rateLimitWait?: RateLimitWait | undefined; runGh?: ((args: readonly string[]) => GhResult) | undefined; gatewaySleep?: ((ms: number) => void) | undefined } = {},
 ): ScanGitHubClient {
   const env = target.token ? { ...process.env, GH_TOKEN: target.token } : process.env;
-  const runGh = withRateLimitWait(
-    options.runGh ?? ((args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir, maxBuffer: 16 * 1024 * 1024 })),
-    options.rateLimitWait,
-    env,
+  const runGh = withGatewayRetry(
+    withRateLimitWait(
+      options.runGh ?? ((args: readonly string[]): GhResult => execArgvCommand('gh', [...args], { env, cwd: target.repoDir, maxBuffer: 16 * 1024 * 1024 })),
+      options.rateLimitWait,
+      env,
+    ),
+    options.gatewaySleep,
   );
   const fail = (result: GhResult): never => {
     throw new ScanUpstreamError(classifyUpstreamFailure(result));
@@ -244,8 +284,8 @@ export function createDefaultScanGitHubClient(
   const parse = <T>(text: string): T | null => { try { return text ? JSON.parse(text) as T : null; } catch { throw new ScanUpstreamError('GitHub returned malformed JSON'); } };
   const toPull = (raw: { number?: number; title?: string; body?: string | null; user?: { login?: string; type?: string } | null; head?: { ref?: string; sha?: string }; labels?: { name?: string }[]; merged_at?: string | null } | null): ScanPullRequest | null => {
     if (!raw) return null;
-    if (!raw.number || !raw.head?.ref || !raw.head.sha || !raw.merged_at) return null;
-    return { number: raw.number, title: raw.title ?? '', body: raw.body ?? null, authorLogin: raw.user?.login ?? null, authorType: raw.user?.type ?? null, headRef: raw.head.ref, headSha: raw.head.sha, labels: (raw.labels ?? []).flatMap((label) => label.name ? [label.name] : []), mergedAt: raw.merged_at };
+    if (!raw.number || !raw.head?.ref || !raw.head.sha) return null;
+    return { number: raw.number, title: raw.title ?? '', body: raw.body ?? null, authorLogin: raw.user?.login ?? null, authorType: raw.user?.type ?? null, headRef: raw.head.ref, headSha: raw.head.sha, labels: (raw.labels ?? []).flatMap((label) => label.name ? [label.name] : []), mergedAt: raw.merged_at ?? null };
   };
   /**
    * REST `pulls/{n}` answers 422 for a PR that changed too many files (it
@@ -274,6 +314,12 @@ export function createDefaultScanGitHubClient(
         if (value !== null) args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
       }
       const result = runGh(args);
+      // gh exits 1 on any GraphQL error but still prints the partial response. NOT_FOUND is
+      // per-alias: a commit message that names an issue or a deleted PR. Enumeration reads
+      // those aliases as null, exactly as the corpus runner (createGhGraphql) does.
+      type Partial = { data?: unknown; errors?: { type?: string }[] } | null;
+      const partial = ((): Partial => { try { return result.stdout ? JSON.parse(result.stdout) as Partial : null; } catch { return null; } })();
+      if (partial?.data && partial.errors?.length && partial.errors.every((error) => error.type === 'NOT_FOUND')) return partial.data;
       if (result.exitCode !== 0) return fail(result);
       const response = parse<{ data?: unknown; errors?: unknown[] }>(result.stdout);
       if (!response?.data || response.errors?.length) throw new ScanUpstreamError('GitHub historical evidence is unavailable');
