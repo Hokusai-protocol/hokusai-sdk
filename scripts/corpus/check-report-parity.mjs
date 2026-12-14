@@ -43,18 +43,21 @@ export function parseCsv(text) {
   return body.map((r) => Object.fromEntries(header.map((h, i) => [h, r[i]])));
 }
 
-/** The dataset's per-PR view: eligible, named agent and reworked, keyed by PR number. */
+/**
+ * The dataset's per-PR view: eligible, named agent and reworked, keyed by PR
+ * number, per repo. Repo keys are lowercase: GitHub names ignore case.
+ */
 export function datasetPrs(rows) {
   const byRepo = new Map();
   for (const r of rows) {
     if (r.in_window !== 'true') continue;
-    const prs = byRepo.get(r.repo) ?? new Map();
+    const prs = byRepo.get(r.repo.toLowerCase()) ?? new Map();
     prs.set(Number(r.pr_number), {
       eligible: r.eligible_30 === 'true',
       agent: r.agent !== '',
       rework: r.rework_30 === 'true',
     });
-    byRepo.set(r.repo, prs);
+    byRepo.set(r.repo.toLowerCase(), prs);
   }
   return byRepo;
 }
@@ -146,8 +149,8 @@ export function checkParity(reportsDir, csvPath, tolerance = 0.5) {
     .sort()) {
     const report = JSON.parse(readFileSync(join(reportsDir, file), 'utf8'));
     const repo = `${report.repo.owner}/${report.repo.name}`;
-    seen.add(repo);
-    const want = dataset.get(repo);
+    seen.add(repo.toLowerCase());
+    const want = dataset.get(repo.toLowerCase());
     if (!want) results.push({ repo, ok: false, error: 'not in dataset' });
     else results.push(compareRepo(repo, reportPrs(report), want, tolerance));
   }
