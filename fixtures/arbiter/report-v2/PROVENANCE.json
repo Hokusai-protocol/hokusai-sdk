@@ -1,7 +1,7 @@
 {
   "status": "proposed",
   "schema_version": "arbiter_report/v2",
-  "source_commit": "ecc08a2c1155ccd8c84adf4ba0edccdbd71ef691",
+  "source_commit": "04ab1ba2a0d20b02f2b41079a1b25d55ab7ae2fb",
   "command": "pnpm export:arbiter-report",
   "files": {
     "retrospective.v2.json": "8b958f3945b0c87d7d244c9202ece8b0403cbf095a04c13c362aab219f7c3d29",
@@ -9,7 +9,7 @@
     "reader-split.v2.json": "9884bc33acaa5f125c708117098f7e573b1777e7abef06e8b14da880c5748509",
     "suppressed.v2.json": "91d0288bcc0ec4880452bad3767572a41e1424bf3b745775dcd37b469e24787d",
     "unavailable.v2.json": "a4babef1c8976f2fba55625d381a6806c3c45a59ff942d287a00dddf53f7804e",
-    "arbiter-report.v2.schema.json": "3cc6480ee434988c7059e6823d739bfbf3ff54e4c5dba6e943dba06ecce6cc7e",
+    "arbiter-report.v2.schema.json": "168193f044364847b3c8d404622d94b41404ffd94347884b52490592d128fa03",
     "invalid/scored_not_reported_inconsistent.json": "e0d355ae6de234e51d740b000301ed5ca0a99a1b9a62c8bba562a00799e117d2",
     "invalid/retrospective_status_mismatch.json": "b089a0e99b9837f523f7b56c359ca359e3fe00ec2ed41a64ffaf5309c43c0abf",
     "invalid/reference_unknown.json": "eb6230e8c814d9aebb561b9d58d9999c211c133ece8525d759de4ec0f0284c61",

@@ -266,8 +266,17 @@ export interface PrPredictionV2 {
 
 type PrRowV1 = ArbiterReportV1['prs'][number];
 export type PrRowV2 = Omit<PrRowV1, 'prediction'> & {
-  /** Agent attribution from evidence that existed at merge time. Unknown is never human. */
+  /**
+   * `agent` when the PR names a coding agent under public agent attribution
+   * protocol 1.0.0, from evidence that existed at merge time; a dependency bot
+   * is never an agent. `not_agent_signal` when no agent signal was found and
+   * the author is known. Unknown is never human.
+   */
   agent_at_merge: 'agent' | 'not_agent_signal' | 'unknown';
+  /** The PR author is a bot account. Absent from reports before HOK-3681. */
+  author_is_bot?: boolean;
+  /** The PR author is a dependency-update bot. Absent from reports before HOK-3681. */
+  dependency_bot?: boolean;
   targets: PrTargetV2[];
   predictions: PrPredictionV2[];
 };
@@ -327,9 +336,24 @@ const without = (
     Object.entries(props).filter(([key]) => !drop.includes(key)),
   );
 const prProps = without(v1Pr.properties, ['prediction']);
-const prRow = k.obj({
+const OPTIONAL_PR_FIELDS = ['author_is_bot', 'dependency_bot'];
+const prRowClosed = k.obj({
   ...prProps,
-  agent_at_merge: k.en(['agent', 'not_agent_signal', 'unknown']),
+  agent_at_merge: {
+    ...k.en(['agent', 'not_agent_signal', 'unknown']),
+    description:
+      'agent: the PR names a coding agent under public agent attribution protocol 1.0.0, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human.',
+  },
+  author_is_bot: {
+    type: 'boolean',
+    description:
+      'The PR author is a bot account. Optional: absent from reports built before HOK-3681.',
+  },
+  dependency_bot: {
+    type: 'boolean',
+    description:
+      'The PR author is a dependency-update bot. Optional: absent from reports built before HOK-3681.',
+  },
   targets: k.arr(
     k.obj({
       target,
@@ -355,6 +379,12 @@ const prRow = k.obj({
     16,
   ),
 });
+const prRow: Schema = {
+  ...prRowClosed,
+  required: (prRowClosed.required as string[]).filter(
+    (key) => !OPTIONAL_PR_FIELDS.includes(key),
+  ),
+};
 const policy = k.obj({
   ...v1Policy.properties,
   min_local_calibration_labels: k.nullable(k.int(1)),

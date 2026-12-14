@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import {
   createWriteStream,
   existsSync,
@@ -10,25 +9,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { gunzipSync } from 'node:zlib';
-import { canonicalHash } from '../../packages/core/dist/index.js';
-import { readGzipJsonlMembers } from '../../packages/scan/dist/corpus/cli.js';
 import {
-  attributePublicAgent,
   PUBLIC_AGENTS,
   PUBLIC_AGENT_ATTRIBUTION_VERSION,
 } from '../../packages/scan/dist/attribution/public-agents.js';
-import { chunkNumbers } from '../../packages/scan/dist/corpus/feature-capture.js';
-import {
-  loadEvidenceChunk,
-  readRecords,
-} from '../../packages/scan/dist/corpus/feature-run.js';
-import {
-  bodyAt,
-  titleAt,
-  labelsAt,
-} from '../../packages/scan/dist/corpus/features.js';
+import { measureCorpusRepo } from '../../packages/scan/dist/corpus/pr-measure.js';
 
+// Read blobless clones offline: never fetch a missing object.
+process.env.GIT_NO_LAZY_FETCH = '1';
 const [planArg, snapshotArg, ...selectedRepos] = process.argv.slice(2);
 if (!planArg || !snapshotArg)
   throw new Error(
@@ -41,13 +29,6 @@ const name = selectedRepos.length ? 'canary' : 'pilot';
 const out = join(snapshot, 'derived');
 mkdirSync(out, { recursive: true, mode: 0o700 });
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const rows = (file) =>
-  gunzipSync(readFileSync(file))
-    .toString('utf8')
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-const number = (r) => Number(r.prUrl.split('/').at(-1));
 const newCounts = () => ({
   prs: 0,
   primary: 0,
@@ -79,35 +60,6 @@ const totals = newCounts(),
 const derived = createWriteStream(join(out, name + '.pr-rows.jsonl.partial'), {
   mode: 0o600,
 });
-function landed(dir, records) {
-  const shas = [
-    ...new Set(records.filter((r) => !r.batched).map((r) => r.merge_sha)),
-  ];
-  if (shas.some((s) => !/^[0-9a-f]{40}$/.test(s))) throw Error('Invalid SHA');
-  if (!shas.length) return new Map();
-  const parts = execFileSync(
-    'git',
-    [
-      '-C',
-      join(dir, 'repo.git'),
-      'log',
-      '--no-walk=unsorted',
-      '--stdin',
-      '--format=%H%x00%B',
-      '-z',
-    ],
-    {
-      input: shas.join('\n') + '\n',
-      encoding: 'utf8',
-      maxBuffer: 32 * 1024 * 1024,
-      env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
-    },
-  ).split('\0');
-  const map = new Map();
-  for (let i = 0; i < parts.length - 1; i += 2) map.set(parts[i], parts[i + 1]);
-  if (shas.some((s) => !map.has(s))) throw Error('Missing landing history');
-  return map;
-}
 for (const { repo, selection } of plan.repos) {
   if (selectedRepos.length && !selectedRepos.includes(repo)) continue;
   const slug = repo.replace('/', '__');
@@ -129,164 +81,59 @@ for (const { repo, selection } of plan.repos) {
   const content = Object.fromEntries(
     files.map((f) => [f, hash(readFileSync(join(dir, f)))]),
   );
-  const records = readRecords(dir);
-  const index = new Map(records.map((r) => [r.pr_number, r]));
-  const featureRows = rows(join(dir, 'features.jsonl.gz'));
-  const features = new Map(featureRows.map((r) => [r.pr_number, r]));
-  const corrections = rows(join(dir, 'corrective.cr-0.2.0.jsonl.gz'));
-  if (
-    corrections.some(
-      (r) =>
-        r.envelope.definition_version !== 'cr-0.2.0' ||
-        Date.parse(r.envelope.as_of) !== Date.parse(plan.as_of),
-    )
-  )
-    throw Error('Label provenance mismatch');
-  const labels = new Map(
-    corrections.map((r) => [`${number(r)}:${r.horizon_days}`, r]),
-  );
-  if (
-    labels.size !== corrections.length ||
-    labels.size !== records.length * plan.horizons_days.length ||
-    index.size !== records.length ||
-    features.size !== featureRows.length
-  )
-    throw Error('Incomplete or duplicate cohort identity');
-  const s2Path = join(dir, 's2.jsonl.gz');
-  let baseCount = 0;
-  const checkedBaseLabels = new Set();
-  for (const row of readGzipJsonlMembers(s2Path)) {
-    const key = `${number(row)}:${row.horizon_days}`;
-    if (
-      checkedBaseLabels.has(key) ||
-      labels.get(key)?.base_label_hash !== canonicalHash(row)
-    )
-      throw Error('Corrective row does not match its S2 label');
-    checkedBaseLabels.add(key);
-    baseCount++;
-  }
-  if (baseCount !== labels.size) throw Error('Incomplete S2 label census');
-  const landing = landed(dir, records);
   const details = newCounts();
   const group = (groups[selection] ??= newCounts());
-  for (const chunk of chunkNumbers([...index.keys()])) {
-    const { evidence } = loadEvidenceChunk(dir, chunk);
-    for (const n of chunk) {
-      const r = index.get(n),
-        e = evidence.get(n),
-        f = features.get(n);
-      const asOf = r.merged_at;
-      if (
-        !f ||
-        f.merge_sha !== r.merge_sha ||
-        Date.parse(f.as_of) !== Date.parse(asOf)
-      )
-        throw Error('Feature identity mismatch');
-      if (e?.merged_at && Date.parse(e.merged_at) !== Date.parse(asOf))
-        throw Error('Evidence identity mismatch');
-      // Batch corpus captures store complete evidence and timeline in separate files
-      // without the strict single-PR helper's history_complete flags.
-      const title =
-        e && !e.renames.some((event) => !event.from || !event.to)
-          ? titleAt(e, asOf)
-          : null;
-      const body = e ? bodyAt(e, asOf) : null;
-      const safeTitle =
-        typeof title === 'string' &&
-        f.features['feature.content.title_sha256'] === hash(title)
-          ? title
-          : null;
-      const safeBody =
-        typeof body === 'string' &&
-        f.features['feature.content.body_sha256'] === hash(body)
-          ? body
-          : null;
-      const knownDiff =
-        typeof f.features['feature.content.diff_sha256'] === 'string';
-      const a = attributePublicAgent({
-        authorLogin: r.author_login,
-        authorType: r.author_type,
-        headRef: e?.head_ref ?? null,
-        headSha: r.head_sha,
-        title: safeTitle,
-        body: safeBody,
-        labels: e ? (labelsAt(e, asOf) ?? []) : [],
-        commits:
-          e?.commits.map((c) => ({
-            message: c.message,
-            authorEmail: c.author_email,
-            authorLogin: c.author_login,
-          })) ?? [],
-        landingMessage: r.batched ? null : (landing.get(r.merge_sha) ?? null),
-      });
-      const dependencyBot =
-        f.features['segment.author.dependency_bot'] === true;
-      const bot = f.features['feature.author.is_bot'] === true;
-      const primary = !dependencyBot && !bot;
-      const leaderboardAgent = dependencyBot ? null : a.agent;
-      const outcomes = {};
+  for (const m of measureCorpusRepo({
+    repoDir: dir,
+    asOf: plan.as_of,
+    horizons: plan.horizons_days,
+  })) {
+    const a = m.attribution,
+      leaderboardAgent = m.leaderboard_agent;
+    for (const t of [totals, group, details]) {
+      t.prs++;
+      if (m.primary) t.primary++;
+      if (leaderboardAgent) t.named++;
+      if (a.model) t.explicit_model++;
+      if (!m.has_text.title) t.no_text.title++;
+      if (!m.has_text.body) t.no_text.body++;
+      if (!m.has_text.diff) t.no_text.diff++;
+      if (!m.captured) t.capture_misses++;
+    }
+    for (const h of plan.horizons_days) {
+      const { status, corrective: result } = m.outcomes[h];
       for (const t of [totals, group, details]) {
-        t.prs++;
-        if (primary) t.primary++;
-        if (leaderboardAgent) t.named++;
-        if (a.model) t.explicit_model++;
-        if (safeTitle === null) t.no_text.title++;
-        if (safeBody === null) t.no_text.body++;
-        if (!knownDiff) t.no_text.diff++;
-        if (!e) t.capture_misses++;
-      }
-      for (const h of plan.horizons_days) {
-        const canResolve =
-          (Date.parse(plan.as_of) - Date.parse(asOf)) / 86400000 >= h;
-        const label = labels.get(`${n}:${h}`);
-        if (!canResolve && label?.corrective != null)
-          throw Error('Immature label resolved');
-        const result = canResolve ? (label?.corrective ?? null) : null;
-        outcomes[h] = {
-          corrective: result,
-          status: !canResolve
-            ? 'immature'
-            : result === null
-              ? 'unresolved'
-              : 'resolved',
-        };
-        for (const t of [totals, group, details]) {
-          const c = t.horizons[h],
-            s = t.agents[leaderboardAgent ?? 'unknown'][h];
-          if (canResolve) c.mature++;
-          else c.immature++;
-          if (canResolve && result === null) c.unresolved++;
-          s.prs++;
-          if (result !== null) {
-            c.resolved++;
-            s.resolved++;
-            if (result) {
-              c.positive++;
-              s.positive++;
-            }
+        const c = t.horizons[h],
+          s = t.agents[leaderboardAgent ?? 'unknown'][h];
+        if (status === 'immature') c.immature++;
+        else c.mature++;
+        if (status === 'unresolved') c.unresolved++;
+        s.prs++;
+        if (result !== null) {
+          c.resolved++;
+          s.resolved++;
+          if (result) {
+            c.positive++;
+            s.positive++;
           }
         }
       }
-      derived.write(
-        JSON.stringify({
-          repo,
-          pr_number: n,
-          merge_sha: r.merge_sha,
-          base_sha: r.base_sha,
-          merged_at: asOf,
-          primary,
-          dependency_bot: dependencyBot,
-          bot,
-          has_text: {
-            title: safeTitle !== null,
-            body: safeBody !== null,
-            diff: knownDiff,
-          },
-          attribution: a,
-          outcomes,
-        }) + '\n',
-      );
     }
+    derived.write(
+      JSON.stringify({
+        repo,
+        pr_number: m.pr_number,
+        merge_sha: m.merge_sha,
+        base_sha: m.base_sha,
+        merged_at: m.merged_at,
+        primary: m.primary,
+        dependency_bot: m.dependency_bot,
+        bot: m.bot,
+        has_text: m.has_text,
+        attribution: a,
+        outcomes: m.outcomes,
+      }) + '\n',
+    );
   }
   const jobs = Object.fromEntries(
     readdirSync(jobDir)
