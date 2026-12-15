@@ -8,14 +8,14 @@ import { canonicalHash, validateArbiterReportV2, type ArbiterSurvivalLabelV1 } f
 import { harvestedSurvivalLabelFixture } from '../../../core/src/fixtures/arbiter-survival-label.js';
 import type { CorpusPrRecord } from './enumerate.js';
 import { agentAtMergeOf, measureCorpusRepo } from './pr-measure.js';
-import { buildCorpusRepoReport, runCorpusRepoReportCli, targetOf } from './repo-report.js';
+import { buildCorpusRepoReport, runCorpusRepoReportCli, targetOf, withNamedAgent } from './repo-report.js';
 
 const REPO = 'acme/widgets';
 const url = (n: number) => `https://github.com/${REPO}/pull/${n}`;
 const SECRET = 'TOP-SECRET-PR-TEXT';
 const dirs: string[] = [];
 type ReportTarget = { target: string; horizon_days: number; status: string; positive: boolean | null };
-type ReportPr = { pr_number: number; agent_at_merge: string; author_is_bot?: boolean; dependency_bot?: boolean; features: Record<string, unknown>; labels: { horizon_days: number }[]; targets: ReportTarget[] };
+type ReportPr = { pr_number: number; agent_at_merge: string; author_is_bot?: boolean; dependency_bot?: boolean; attribution: { agent: { status: string }; harness: { id: string | null; methods: string[] } }; features: Record<string, unknown>; labels: { horizon_days: number }[]; targets: ReportTarget[] };
 type Report = { schema_version: string; repo: unknown; retrospective: { status: string; unavailable_reasons: string[] }; prs: ReportPr[] };
 const parse = (json: string) => JSON.parse(json) as Report;
 const prOf = (report: Report, n: number) => report.prs.find((pr) => pr.pr_number === n)!;
@@ -136,6 +136,13 @@ describe('buildCorpusRepoReport', () => {
     expect(at(4)).toBe('not_agent_signal');
   });
 
+  it('names the agent from the public attribution, only on agent PRs', () => {
+    const report = parse(build().json);
+    // The scanner's own harness evidence never names the Codex connector's bot account.
+    expect(prOf(report, 2).attribution).toMatchObject({ agent: { status: 'agent' }, harness: { id: 'codex', methods: ['bot_author'] } });
+    for (const n of [1, 4]) expect(prOf(report, n).attribution.harness).toEqual({ id: null, confidence: null, methods: [] });
+  });
+
   it('marks bot and dependency-bot authors from the feature row', () => {
     const report = parse(build().json);
     const flags = (n: number) => [prOf(report, n).author_is_bot, prOf(report, n).dependency_bot];
@@ -212,6 +219,31 @@ describe('agentAtMergeOf', () => {
     expect(of(none, null, null)).toBe('unknown');
     expect(of({ agent: null, unknownReason: 'conflicting_agents' })).toBe('unknown');
     expect(of({ agent: null, unknownReason: 'inherited_upstream' })).toBe('unknown');
+  });
+});
+
+describe('withNamedAgent', () => {
+  const scanner = (status: 'agent' | 'unknown', harness: string | null) => ({
+    agent: { status, confidence: status === 'agent' ? 1 : null, methods: status === 'agent' ? ['branch_prefix' as const] : [] },
+    harness: { id: harness, confidence: harness ? 0.8 : null, methods: harness ? ['branch_prefix' as const] : [] },
+    exact_model: { id: null, confidence: null, methods: [], evidence: null },
+  });
+  const measure = (agent: string | null, signals: string[], confidence: string | null = 'high') =>
+    ({ leaderboard_agent: agent, attribution: { agent, signals, confidence } }) as never;
+
+  it('names an agent the scanner missed and marks the PR as an agent PR', () => {
+    expect(withNamedAgent(scanner('unknown', null), measure('claude-code', ['co_author_trailer', 'landing_trailer']))).toMatchObject({
+      agent: { status: 'agent', methods: ['co_authored_by_trailer', 'commit_signature'] },
+      harness: { id: 'claude-code', confidence: 0.8, methods: ['co_authored_by_trailer', 'commit_signature'] },
+    });
+    expect(withNamedAgent(scanner('agent', null), measure('devin', ['branch_prefix'], 'medium')).harness.confidence).toBe(0.5);
+    expect(withNamedAgent(scanner('agent', null), measure('codex', ['coder_route'])).harness.confidence).toBe(1);
+  });
+
+  it('drops a scanner name the dataset does not give, and keeps its agent evidence', () => {
+    const result = withNamedAgent(scanner('agent', 'openhands'), measure(null, []));
+    expect(result.harness).toEqual({ id: null, confidence: null, methods: [] });
+    expect(result.agent).toEqual(scanner('agent', 'openhands').agent);
   });
 });
 

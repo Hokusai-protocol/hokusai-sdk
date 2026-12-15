@@ -10,7 +10,8 @@ import {
 const target = (status, positive) => [
   { target: 'cr-0.2.0', horizon_days: 30, status, positive },
 ];
-const pr = (n, agent, bot, dep, status, positive) => ({
+const pr = (n, agent, bot, dep, status, positive, name = null) => ({
+  attribution: { harness: { id: name } },
   pr_number: n,
   agent_at_merge: agent,
   author_is_bot: bot,
@@ -54,7 +55,7 @@ test('compares rates and lists mismatched PRs', () => {
   ).get('a/b');
   const same = reportPrs({
     prs: [
-      pr(1, 'agent', false, false, 'mature', true),
+      pr(1, 'agent', false, false, 'mature', true, 'codex'),
       pr(2, 'not_agent_signal', false, false, 'mature', false),
     ],
   });
@@ -69,4 +70,32 @@ test('compares rates and lists mismatched PRs', () => {
   assert.equal(result.ok, false);
   assert.equal(result.agent_gap, 50);
   assert.deepEqual(result.mismatches.agent.sample, [1]);
+});
+
+test('fails on a missing or wrong agent name, and on a name without an agent', () => {
+  const dataset = datasetPrs(
+    parseCsv(
+      'repo,pr_number,agent,in_window,eligible_30,rework_30\n' +
+        'a/b,1,codex,true,true,false\n' +
+        'a/b,2,,true,true,false\n',
+    ),
+  ).get('a/b');
+  const check = (first, second) =>
+    compareRepo(
+      'a/b',
+      reportPrs({
+        prs: [
+          pr(1, 'agent', false, false, 'mature', false, first),
+          pr(2, 'not_agent_signal', false, false, 'mature', false, second),
+        ],
+      }),
+      dataset,
+      0.5,
+    );
+  assert.equal(check('codex', null).ok, true);
+  assert.deepEqual(check(null, null).mismatches.name.sample, [1]);
+  assert.equal(check('claude-code', null).ok, false);
+  const extra = check('codex', 'codex');
+  assert.equal(extra.ok, false);
+  assert.deepEqual(extra.mismatches.name_without_agent.sample, [2]);
 });

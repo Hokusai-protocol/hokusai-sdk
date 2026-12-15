@@ -16275,8 +16275,31 @@ function agentAtMergeOf(measure) {
 }
 
 // src/corpus/repo-report.ts
-var CORPUS_REPO_REPORT_VERSION = "2.0.0";
+var CORPUS_REPO_REPORT_VERSION = "2.1.0";
 var DAY_MS4 = 864e5;
+var METHOD_OF_SIGNAL = {
+  bot_account: "bot_author",
+  branch_prefix: "branch_prefix",
+  pr_body_footer: "commit_signature",
+  co_author_trailer: "co_authored_by_trailer",
+  commit_author: "commit_signature",
+  commit_trailer: "commit_signature",
+  landing_trailer: "commit_signature",
+  owner_label: "pr_label",
+  coder_route: "first_party_route_metadata"
+};
+function withNamedAgent(scanner, measure) {
+  const id2 = measure.leaderboard_agent;
+  if (!id2) return { ...scanner, harness: { id: null, confidence: null, methods: [] } };
+  const { signals } = measure.attribution;
+  const methods2 = [...new Set(signals.map((signal) => METHOD_OF_SIGNAL[signal]))].sort();
+  const confidence = signals.includes("coder_route") ? 1 : measure.attribution.confidence === "high" ? 0.8 : 0.5;
+  return {
+    ...scanner,
+    agent: scanner.agent.status === "agent" ? scanner.agent : { status: "agent", confidence: 1, methods: methods2 },
+    harness: { id: id2, confidence, methods: methods2 }
+  };
+}
 function targetOf(horizon3, outcome2) {
   const base = { target: CORPUS_LABEL_DEFINITION, horizon_days: horizon3 };
   if (outcome2?.status === "resolved") return { ...base, status: "mature", positive: outcome2.corrective };
@@ -16329,7 +16352,7 @@ function buildCorpusRepoReport(input) {
         if (!ev) withoutEvidence++;
         const title = ev ? titleAt(ev, record.merged_at) : "";
         const body = ev ? bodyAt(ev, record.merged_at) : null;
-        const attribution = toReportAttribution(attributePullRequest({
+        const attribution = withNamedAgent(toReportAttribution(attributePullRequest({
           number,
           authorLogin: record.author_login,
           authorType: record.author_type,
@@ -16339,7 +16362,7 @@ function buildCorpusRepoReport(input) {
           commitMessages: ev ? ev.commits.map((commit) => commit.message) : [],
           body,
           headSha: record.head_sha ?? ""
-        }, config));
+        }, config)), measures.get(number));
         const features = extractCandidateFeatures({
           checkoutDir: gitDir,
           prNumber: number,
