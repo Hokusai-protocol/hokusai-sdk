@@ -8166,9 +8166,21 @@ var without = (props, drop) => Object.fromEntries(
   Object.entries(props).filter(([key]) => !drop.includes(key))
 );
 var prProps = without(v1Pr.properties, ["prediction"]);
-var prRow = reportSchemaKit.obj({
+var OPTIONAL_PR_FIELDS = ["author_is_bot", "dependency_bot"];
+var prRowClosed = reportSchemaKit.obj({
   ...prProps,
-  agent_at_merge: reportSchemaKit.en(["agent", "not_agent_signal", "unknown"]),
+  agent_at_merge: {
+    ...reportSchemaKit.en(["agent", "not_agent_signal", "unknown"]),
+    description: "agent: the PR names a coding agent under public agent attribution protocol 1.0.0, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human."
+  },
+  author_is_bot: {
+    type: "boolean",
+    description: "The PR author is a bot account. Optional: absent from reports built before HOK-3681."
+  },
+  dependency_bot: {
+    type: "boolean",
+    description: "The PR author is a dependency-update bot. Optional: absent from reports built before HOK-3681."
+  },
   targets: reportSchemaKit.arr(
     reportSchemaKit.obj({
       target,
@@ -8194,6 +8206,12 @@ var prRow = reportSchemaKit.obj({
     16
   )
 });
+var prRow = {
+  ...prRowClosed,
+  required: prRowClosed.required.filter(
+    (key) => !OPTIONAL_PR_FIELDS.includes(key)
+  )
+};
 var policy = reportSchemaKit.obj({
   ...v1Policy.properties,
   min_local_calibration_labels: reportSchemaKit.nullable(reportSchemaKit.int(1))

@@ -66,8 +66,8 @@ function buildActionArgv(env) {
 }
 
 // src/cli-core.ts
-import { existsSync as existsSync16, mkdirSync as mkdirSync11, mkdtempSync as mkdtempSync4, readFileSync as readFileSync17, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync13 } from "node:fs";
-import { dirname as dirname6, join as join22, resolve as resolve10 } from "node:path";
+import { existsSync as existsSync16, mkdirSync as mkdirSync11, mkdtempSync as mkdtempSync4, readFileSync as readFileSync18, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync13 } from "node:fs";
+import { dirname as dirname6, join as join23, resolve as resolve10 } from "node:path";
 import { tmpdir as tmpdir4 } from "node:os";
 import { parseArgs as parseArgs8 } from "node:util";
 
@@ -3466,9 +3466,21 @@ var without = (props, drop) => Object.fromEntries(
   Object.entries(props).filter(([key]) => !drop.includes(key))
 );
 var prProps = without(v1Pr.properties, ["prediction"]);
-var prRow = reportSchemaKit.obj({
+var OPTIONAL_PR_FIELDS = ["author_is_bot", "dependency_bot"];
+var prRowClosed = reportSchemaKit.obj({
   ...prProps,
-  agent_at_merge: reportSchemaKit.en(["agent", "not_agent_signal", "unknown"]),
+  agent_at_merge: {
+    ...reportSchemaKit.en(["agent", "not_agent_signal", "unknown"]),
+    description: "agent: the PR names a coding agent under public agent attribution protocol 1.0.0, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human."
+  },
+  author_is_bot: {
+    type: "boolean",
+    description: "The PR author is a bot account. Optional: absent from reports built before HOK-3681."
+  },
+  dependency_bot: {
+    type: "boolean",
+    description: "The PR author is a dependency-update bot. Optional: absent from reports built before HOK-3681."
+  },
   targets: reportSchemaKit.arr(
     reportSchemaKit.obj({
       target,
@@ -3494,6 +3506,12 @@ var prRow = reportSchemaKit.obj({
     16
   )
 });
+var prRow = {
+  ...prRowClosed,
+  required: prRowClosed.required.filter(
+    (key) => !OPTIONAL_PR_FIELDS.includes(key)
+  )
+};
 var policy = reportSchemaKit.obj({
   ...v1Policy.properties,
   min_local_calibration_labels: reportSchemaKit.nullable(reportSchemaKit.int(1))
@@ -13033,11 +13051,10 @@ function runFeatureAudit(argv, io) {
 }
 
 // src/corpus/repo-report.ts
-import { createHash as createHash6 } from "node:crypto";
-import { existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync6, writeFileSync as writeFileSync4 } from "node:fs";
-import { join as join9, resolve as resolve5 } from "node:path";
+import { createHash as createHash7 } from "node:crypto";
+import { existsSync as existsSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync7, writeFileSync as writeFileSync4 } from "node:fs";
+import { join as join10, resolve as resolve5 } from "node:path";
 import { parseArgs as parseArgs3 } from "node:util";
-import { gunzipSync as gunzipSync2 } from "node:zlib";
 
 // src/attribution/agent-markers.ts
 var BOT_SUFFIX = String.raw`(?:\[bot\])?`;
@@ -13301,6 +13318,10 @@ function detectBodyDisclosure(body) {
 }
 function hasAiCodemodSubject(messages) {
   return messages.some((message) => /^\[AI Codemod\]/i.test(message));
+}
+function isUpstreamImportTitle(title) {
+  if (!title) return false;
+  return /\bsubtree (?:update|sync)\b/i.test(title) || /^\[[^\]]+\] Source code updates from \S+/i.test(title) || /\bsync upstream\b/i.test(title);
 }
 
 // src/attribution/metadata-block.ts
@@ -14520,6 +14541,8 @@ function composeReportV2(v12, build) {
       return {
         ...row,
         agent_at_merge: built.agent_at_merge,
+        ...built.author_is_bot === void 0 ? {} : { author_is_bot: built.author_is_bot },
+        ...built.dependency_bot === void 0 ? {} : { dependency_bot: built.dependency_bot },
         targets: built.targets,
         predictions: built.predictions
       };
@@ -15929,8 +15952,214 @@ function runCorpusFeatures(input) {
   return { exitCode: failures ? 3 : 0 };
 }
 
-// src/corpus/repo-report.ts
-var CORPUS_REPO_REPORT_VERSION = "1.0.0";
+// src/corpus/pr-measure.ts
+import { createHash as createHash6 } from "node:crypto";
+import { execFileSync as execFileSync2 } from "node:child_process";
+import { readFileSync as readFileSync6 } from "node:fs";
+import { join as join9 } from "node:path";
+import { gunzipSync as gunzipSync2 } from "node:zlib";
+
+// src/attribution/public-agents.ts
+var PUBLIC_AGENT_ATTRIBUTION_VERSION = "1.0.0";
+var PUBLIC_AGENTS = [
+  "claude-code",
+  "codex",
+  "github-copilot",
+  "devin",
+  "cursor-background-agent",
+  "jules"
+];
+var rules = [
+  {
+    id: "claude-code",
+    tool: "Claude Code",
+    account: /^(?:claude|claude-code)$/,
+    branch: /^claude(?:-code)?\//i,
+    identity: /^(?:claude|noreply)@anthropic\.com$/i,
+    session: "https://claude.ai/code/session"
+  },
+  {
+    id: "codex",
+    tool: "(?:OpenAI )?Codex",
+    account: /^(?:codex|chatgpt-codex-connector)$/,
+    branch: /^codex\//i,
+    identity: /^(?:codex@openai\.com|(?:\d+\+)?chatgpt-codex-connector\[bot\]@users\.noreply\.github\.com)$/i,
+    session: "https://chatgpt.com/codex/tasks/"
+  },
+  {
+    id: "github-copilot",
+    tool: "(?:GitHub )?Copilot (?:coding|cloud) agent",
+    account: /^(?:copilot|copilot-swe-agent)$/,
+    branch: /^copilot\//i,
+    identity: /^(?:\d+\+)?copilot-swe-agent\[bot\]@users\.noreply\.github\.com$/i
+  },
+  {
+    id: "devin",
+    tool: "Devin(?: AI)?",
+    account: /^devin-ai-integration$/,
+    branch: /^devin\//i,
+    identity: /^(?:\d+\+)?devin-ai-integration\[bot\]@users\.noreply\.github\.com$/i,
+    session: "https://app.devin.ai/sessions/"
+  },
+  {
+    id: "cursor-background-agent",
+    tool: "Cursor (?:Background |Cloud )Agent",
+    account: /^(?:cursor|cursoragent)$/,
+    session: "https://cursor.com/agents/"
+  },
+  {
+    id: "jules",
+    tool: "(?:Google (?:Labs )?)?Jules",
+    account: /^google-labs-jules$/,
+    branch: /^jules-[0-9]{8,}(?:-|$)/i,
+    identity: /^(?:\d+\+)?google-labs-jules\[bot\]@users\.noreply\.github\.com$/i
+  }
+];
+var account = (login) => (login ?? "").toLowerCase().replace(/\[bot\]$/, "");
+var isBot = (login) => /\[bot\]$/i.test(login ?? "");
+var modelId2 = (value) => typeof value === "string" && /^(?:(?:claude|gpt|gemini)-[a-z0-9]+(?:[.-][a-z0-9]+)*|o[134](?:-[a-z0-9]+)*)$/i.test(
+  value
+) ? value.toLowerCase() : null;
+function modelFromCoAuthor(agent2, name) {
+  if (agent2 === "codex" && /^GPT[ -]\d/i.test(name))
+    return name.replace(/ /g, "-");
+  if (agent2 === "claude-code" && /^Claude (?:Opus|Sonnet|Haiku|Fable) \d/i.test(name)) {
+    return name.replace(/ \([^)]*\)$/, "").replace(/[ .]+/g, "-");
+  }
+  return null;
+}
+function visibleLines(text) {
+  let fence;
+  return text.replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/).filter((line) => {
+    if (/^\s*>/.test(line)) return false;
+    const run = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (run) {
+      const marker = run[1][0];
+      const width = run[1].length;
+      if (!fence) fence = { marker, width };
+      else if (fence.marker === marker && width >= fence.width && !run[2].trim())
+        fence = void 0;
+      return false;
+    }
+    return !fence;
+  });
+}
+function trailingEvidence(message) {
+  const lines = visibleLines(message).join("\n").trimEnd().split("\n");
+  let breakAt = lines.length - 1;
+  while (breakAt >= 0 && lines[breakAt].trim()) breakAt--;
+  const tail2 = lines.slice(breakAt + 1);
+  return breakAt >= 0 && tail2.every((line) => /^\s*[\w-]+\s*:\s*\S/.test(line)) ? tail2 : [];
+}
+var agentFooters = rules.map((rule) => ({
+  rule,
+  footer: new RegExp(
+    String.raw`^\s*(?:[-*] )?(?:🤖[ \t]*)?(?:Generated|Created|Authored|Written|Built) (?:by|with|using) (?:\[${rule.tool}\]\(https:\/\/[^\s)]+\)|${rule.tool})(?: \(([\w.-]+)\))?[.!]?\s*$`,
+    "i"
+  ),
+  trailer: new RegExp(
+    String.raw`^(?:Assisted|Generated|Co-developed)-by:\s*(?:${rule.tool})(?: \(([\w.-]+)\))?[.!]?$`,
+    "i"
+  )
+}));
+function attributePublicAgent(input) {
+  const matches2 = /* @__PURE__ */ new Map();
+  const models = /* @__PURE__ */ new Map();
+  function rememberModel(value, signal) {
+    const explicit = modelId2(value);
+    if (!explicit) return;
+    const sources = models.get(explicit) ?? /* @__PURE__ */ new Set();
+    sources.add(signal);
+    models.set(explicit, sources);
+  }
+  function remember(agent3, signal, confidence, model2) {
+    const signals2 = matches2.get(agent3) ?? /* @__PURE__ */ new Map();
+    signals2.set(signal, confidence);
+    matches2.set(agent3, signals2);
+    rememberModel(model2, signal);
+  }
+  for (const rule of rules) {
+    if ((isBot(input.authorLogin) || input.authorType?.toLowerCase() === "bot") && rule.account.test(account(input.authorLogin))) {
+      remember(rule.id, "bot_account", "high");
+    }
+    if (input.headRef && rule.branch?.test(input.headRef))
+      remember(rule.id, "branch_prefix", "medium");
+  }
+  for (const label2 of input.labels) {
+    const mapped = input.ownerLabels?.[label2];
+    if (mapped && PUBLIC_AGENTS.includes(mapped))
+      remember(mapped, "owner_label", "medium");
+  }
+  const bodyLines = visibleLines(input.body ?? "");
+  for (const { rule, footer } of agentFooters) {
+    for (const line of bodyLines) {
+      const match = footer.exec(line);
+      const link = /^\s*(?:[-*] )?\[[^\]]+\]\((https:\/\/[^\s)]+)\)[.!]?\s*$/.exec(
+        line
+      )?.[1];
+      if (match || rule.session && link?.startsWith(rule.session)) {
+        remember(rule.id, "pr_body_footer", "medium", match?.[1]);
+      }
+    }
+  }
+  function readCommit(commit, landing = false) {
+    if (!landing) {
+      for (const rule of rules) {
+        if (rule.identity?.test(commit.authorEmail ?? "") || isBot(commit.authorLogin) && rule.account.test(account(commit.authorLogin))) {
+          remember(rule.id, "commit_author", "high");
+        }
+      }
+    }
+    for (const line of trailingEvidence(commit.message)) {
+      const coAuthor = /^\s*Co-authored-by:\s*([^<]+)<([^>]+)>\s*$/i.exec(line);
+      for (const { rule, trailer } of agentFooters) {
+        if (coAuthor && rule.identity?.test(coAuthor[2].trim())) {
+          remember(
+            rule.id,
+            landing ? "landing_trailer" : "co_author_trailer",
+            "high",
+            modelFromCoAuthor(rule.id, coAuthor[1].trim())
+          );
+        }
+        const match = trailer.exec(line.trim());
+        if (match)
+          remember(
+            rule.id,
+            landing ? "landing_trailer" : "commit_trailer",
+            "medium",
+            match[1]
+          );
+      }
+      const model2 = /^\s*Model:\s*(\S+)\s*$/i.exec(line);
+      rememberModel(model2?.[1], "model_trailer");
+    }
+  }
+  for (const commit of input.commits) readCommit(commit);
+  if (input.landingMessage) readCommit({ message: input.landingMessage }, true);
+  const route = extractMetadataBlock(input.body);
+  const harness = typeof route?.harness === "string" ? route.harness.toLowerCase() : null;
+  if (input.headSha && /^[a-f0-9]{40}$/i.test(input.headSha) && typeof route?.headsha === "string" && route.headsha.toLowerCase() === input.headSha.toLowerCase() && typeof route.executedroute === "string" && route.executedroute.toLowerCase() === "coder") {
+    const named = PUBLIC_AGENTS.find((agent3) => agent3 === harness);
+    const model2 = modelId2(route.model);
+    if (named) remember(named, "coder_route", "high", model2);
+  }
+  const inherited = isUpstreamImportTitle(input.title);
+  const agent2 = !inherited && matches2.size === 1 ? [...matches2.keys()][0] : null;
+  const signals = agent2 ? matches2.get(agent2) : /* @__PURE__ */ new Map();
+  const model = agent2 && models.size === 1 ? [...models.keys()][0] : null;
+  return {
+    version: PUBLIC_AGENT_ATTRIBUTION_VERSION,
+    agent: agent2,
+    model,
+    signals: [...signals.keys()].sort(),
+    modelSignals: model ? [...models.get(model)].sort() : [],
+    confidence: agent2 ? [...signals.values()].includes("high") ? "high" : "medium" : null,
+    unknownReason: agent2 ? null : inherited ? "inherited_upstream" : matches2.size > 1 ? "conflicting_agents" : "no_named_signal"
+  };
+}
+
+// src/corpus/pr-measure.ts
+var CORPUS_LABEL_DEFINITION = "cr-0.2.0";
 var DAY_MS3 = 864e5;
 function* readGzipJsonl(path4) {
   const raw = gunzipSync2(readFileSync6(path4));
@@ -15941,17 +16170,124 @@ function* readGzipJsonl(path4) {
     start = stop + 1;
   }
 }
-function agentAtMerge(record, evidence3, markerPresent) {
-  if (markerPresent === true) return "agent";
-  const identityKnown = evidence3 !== null && record.author_login !== null && record.author_type !== null && evidence3.head_ref !== null;
-  return markerPresent === false && identityKnown ? "not_agent_signal" : "unknown";
+var sha2563 = (text) => createHash6("sha256").update(text).digest("hex");
+var prNumberOf = (prUrl) => Number(prUrl.split("/").at(-1));
+function landingMessages(repoDir, records) {
+  const shas = [...new Set(records.filter((r) => !r.batched).map((r) => r.merge_sha))];
+  if (shas.some((s) => !/^[0-9a-f]{40}$/.test(s))) throw new Error("Invalid SHA");
+  if (!shas.length) return /* @__PURE__ */ new Map();
+  const parts = execFileSync2("git", ["-C", join9(repoDir, "repo.git"), "log", "--no-walk=unsorted", "--stdin", "--format=%H%x00%B", "-z"], {
+    input: shas.join("\n") + "\n",
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024
+  }).split("\0");
+  const map = /* @__PURE__ */ new Map();
+  for (let i = 0; i < parts.length - 1; i += 2) map.set(parts[i], parts[i + 1]);
+  if (shas.some((s) => !map.has(s))) throw new Error("Missing landing history");
+  return map;
+}
+function measureCorpusRepo(input) {
+  const { repoDir, horizons } = input;
+  const definition = input.definition ?? CORPUS_LABEL_DEFINITION;
+  const asOfMs = Date.parse(input.asOf);
+  if (!Number.isFinite(asOfMs)) throw new Error("invalid asOf");
+  const records = readRecords(repoDir);
+  const index = new Map(records.map((r) => [r.pr_number, r]));
+  const featureRows = [...readGzipJsonl(join9(repoDir, "features.jsonl.gz"))];
+  const features = new Map(featureRows.map((r) => [r.pr_number, r]));
+  const corrections = [...readGzipJsonl(join9(repoDir, `corrective.${definition}.jsonl.gz`))];
+  if (corrections.some((r) => r.envelope.definition_version !== definition || Date.parse(r.envelope.as_of) !== asOfMs))
+    throw new Error("Label provenance mismatch");
+  const labels = new Map(corrections.map((r) => [`${prNumberOf(r.prUrl)}:${r.horizon_days}`, r]));
+  if (labels.size !== corrections.length || labels.size !== records.length * horizons.length || index.size !== records.length || features.size !== featureRows.length)
+    throw new Error("Incomplete or duplicate cohort identity");
+  let baseCount = 0;
+  const checkedBaseLabels = /* @__PURE__ */ new Set();
+  for (const row of readGzipJsonl(join9(repoDir, "s2.jsonl.gz"))) {
+    const key = `${prNumberOf(row.prUrl)}:${row.horizon_days}`;
+    if (checkedBaseLabels.has(key) || labels.get(key)?.base_label_hash !== canonicalHash(row))
+      throw new Error("Corrective row does not match its S2 label");
+    checkedBaseLabels.add(key);
+    baseCount++;
+  }
+  if (baseCount !== labels.size) throw new Error("Incomplete S2 label census");
+  const landing = landingMessages(repoDir, records);
+  const out = [];
+  for (const chunk of chunkNumbers([...index.keys()])) {
+    const { evidence: evidence3 } = loadEvidenceChunk(repoDir, chunk);
+    for (const n of chunk) {
+      const r = index.get(n);
+      const e = evidence3.get(n) ?? null;
+      const f = features.get(n);
+      const mergedAt = r.merged_at;
+      if (!f || f.merge_sha !== r.merge_sha || Date.parse(f.as_of) !== Date.parse(mergedAt))
+        throw new Error("Feature identity mismatch");
+      if (e?.merged_at && Date.parse(e.merged_at) !== Date.parse(mergedAt)) throw new Error("Evidence identity mismatch");
+      const title = e && !e.renames.some((event17) => !event17.from || !event17.to) ? titleAt(e, mergedAt) : null;
+      const body = e ? bodyAt(e, mergedAt) : null;
+      const safeTitle = typeof title === "string" && f.features["feature.content.title_sha256"] === sha2563(title) ? title : null;
+      const safeBody = typeof body === "string" && f.features["feature.content.body_sha256"] === sha2563(body) ? body : null;
+      const attribution = attributePublicAgent({
+        authorLogin: r.author_login,
+        authorType: r.author_type,
+        headRef: e?.head_ref ?? null,
+        headSha: r.head_sha,
+        title: safeTitle,
+        body: safeBody,
+        labels: e ? labelsAt(e, mergedAt) ?? [] : [],
+        commits: e?.commits.map((c) => ({ message: c.message, authorEmail: c.author_email, authorLogin: c.author_login })) ?? [],
+        landingMessage: r.batched ? null : landing.get(r.merge_sha) ?? null
+      });
+      const dependencyBot = f.features["segment.author.dependency_bot"] === true;
+      const bot = f.features["feature.author.is_bot"] === true;
+      const outcomes = {};
+      for (const h of horizons) {
+        const canResolve = (asOfMs - Date.parse(mergedAt)) / DAY_MS3 >= h;
+        const label2 = labels.get(`${n}:${h}`);
+        if (!canResolve && label2?.corrective != null) throw new Error("Immature label resolved");
+        const corrective = canResolve ? label2?.corrective ?? null : null;
+        outcomes[h] = { corrective, status: !canResolve ? "immature" : corrective === null ? "unresolved" : "resolved" };
+      }
+      out.push({
+        pr_number: n,
+        merge_sha: r.merge_sha,
+        base_sha: r.base_sha,
+        merged_at: mergedAt,
+        author_login: r.author_login,
+        author_type: r.author_type,
+        primary: !dependencyBot && !bot,
+        dependency_bot: dependencyBot,
+        bot,
+        captured: e !== null,
+        has_text: { title: safeTitle !== null, body: safeBody !== null, diff: typeof f.features["feature.content.diff_sha256"] === "string" },
+        attribution,
+        leaderboard_agent: dependencyBot ? null : attribution.agent,
+        outcomes
+      });
+    }
+  }
+  return out;
+}
+function agentAtMergeOf(measure) {
+  if (measure.leaderboard_agent) return "agent";
+  const noSignal = measure.attribution.agent === null && measure.attribution.unknownReason === "no_named_signal";
+  return noSignal && measure.author_login !== null && measure.author_type !== null ? "not_agent_signal" : "unknown";
+}
+
+// src/corpus/repo-report.ts
+var CORPUS_REPO_REPORT_VERSION = "2.0.0";
+var DAY_MS4 = 864e5;
+function targetOf(horizon3, outcome2) {
+  const base = { target: CORPUS_LABEL_DEFINITION, horizon_days: horizon3 };
+  if (outcome2?.status === "resolved") return { ...base, status: "mature", positive: outcome2.corrective };
+  return { ...base, status: outcome2?.status === "immature" ? "immature" : "missing", positive: null };
 }
 function buildCorpusRepoReport(input) {
   const [owner, name] = input.repo.split("/");
   if (!owner || !name) throw new Error(`repo must be owner/name, got ${input.repo}`);
   const { repoDir } = input;
-  for (const file of ["enumeration.json", "prs.jsonl", "s2.jsonl.gz", "features.jsonl.gz", "repo.git"]) {
-    if (!existsSync6(join9(repoDir, file))) throw new Error(`${input.repo}: missing ${file}; the corpus run is incomplete`);
+  for (const file of ["enumeration.json", "prs.jsonl", "s2.jsonl.gz", "features.jsonl.gz", `corrective.${CORPUS_LABEL_DEFINITION}.jsonl.gz`, "repo.git"]) {
+    if (!existsSync6(join10(repoDir, file))) throw new Error(`${input.repo}: missing ${file}; the corpus run is incomplete`);
   }
   const horizons = [...input.horizons ?? HORIZONS].sort((a, b) => a - b);
   const policy2 = input.policy ?? DEFAULT_REPORT_POLICY;
@@ -15961,26 +16297,20 @@ function buildCorpusRepoReport(input) {
   for (const [label2, date2] of [["mergedFrom", from], ["mergedUntil", until], ["asOf", asOf]]) {
     if (!Number.isFinite(date2.getTime())) throw new Error(`invalid ${label2}`);
   }
-  const { branch } = JSON.parse(readFileSync6(join9(repoDir, "enumeration.json"), "utf8"));
-  const gitDir = join9(repoDir, "repo.git");
-  const seen = /* @__PURE__ */ new Set();
+  const { branch } = JSON.parse(readFileSync7(join10(repoDir, "enumeration.json"), "utf8"));
+  const gitDir = join10(repoDir, "repo.git");
+  const measures = new Map(measureCorpusRepo({ repoDir, asOf: asOf.toISOString(), horizons }).map((m) => [m.pr_number, m]));
   const records = readRecords(repoDir).filter((record) => {
     const at3 = Date.parse(record.merged_at);
-    if (!(at3 >= from.getTime() && at3 < until.getTime()) || seen.has(record.pr_number)) return false;
-    seen.add(record.pr_number);
-    return true;
+    return at3 >= from.getTime() && at3 < until.getTime();
   });
   const inWindow = new Set(records.map((record) => record.pr_url));
   const labelsByPr = /* @__PURE__ */ new Map();
-  for (const row of readGzipJsonl(join9(repoDir, "s2.jsonl.gz"))) {
+  for (const row of readGzipJsonl(join10(repoDir, "s2.jsonl.gz"))) {
     if (!inWindow.has(row.prUrl)) continue;
     const byHorizon = labelsByPr.get(row.prUrl) ?? /* @__PURE__ */ new Map();
     byHorizon.set(row.horizon_days, projectSurvivalLabel(row));
     labelsByPr.set(row.prUrl, byHorizon);
-  }
-  const markerByPr = /* @__PURE__ */ new Map();
-  for (const row of readGzipJsonl(join9(repoDir, "features.jsonl.gz"))) {
-    markerByPr.set(row.pr_number, row.features["feature.agent.marker_present"] ?? null);
   }
   const config = resolveAttributionConfig({});
   const rows = [];
@@ -16033,7 +16363,7 @@ ${body ?? ""}` }
         });
         rows.push({ pr_number: number, merged_at: record.merged_at, attribution, features, labels, cost: null, prediction: null });
         cohort.push({ pr_number: number, merge_sha: record.merge_sha, merged_at: record.merged_at });
-        evidenceRows.push({ pr_number: number, merge_sha: record.merge_sha, agent_at_merge: agentAtMerge(record, ev, markerByPr.get(number) ?? null) });
+        evidenceRows.push({ pr_number: number, merge_sha: record.merge_sha, agent_at_merge: agentAtMergeOf(measures.get(number)) });
       }
     }
   }
@@ -16045,7 +16375,7 @@ ${body ?? ""}` }
     scannerVersion: input.scannerVersion,
     scannedAt: asOf.toISOString(),
     asOf: asOf.toISOString(),
-    lookbackDays: Math.round((until.getTime() - from.getTime()) / DAY_MS3),
+    lookbackDays: Math.round((until.getTime() - from.getTime()) / DAY_MS4),
     mergedFrom: dates[0] ?? from.toISOString(),
     mergedTo: until.toISOString(),
     horizons,
@@ -16060,6 +16390,15 @@ ${body ?? ""}` }
     policy: policy2,
     dataOrigin: "scan",
     horizons
+  });
+  build.prs = build.prs.map((pr2) => {
+    const measure = measures.get(pr2.pr_number);
+    return {
+      ...pr2,
+      author_is_bot: measure.bot,
+      dependency_bot: measure.dependency_bot,
+      targets: horizons.map((horizon3) => targetOf(horizon3, measure.outcomes[horizon3]))
+    };
   });
   const json = emitReportV2(draft, { build, dataOrigin: "scan" }, policy2);
   return { json, prs: rows.length, without_evidence: withoutEvidence, without_diff: withoutDiff, missing_labels: missingLabels };
@@ -16090,10 +16429,10 @@ function runCorpusRepoReportCli(argv, io, scannerVersion) {
     const slug = repo.replace("/", "__");
     try {
       const started = Date.now();
-      const result2 = buildCorpusRepoReport({ repo, repoDir: join9(resolve5(io.cwd, cacheDir), slug), mergedFrom, mergedUntil, asOf, scannerVersion });
-      writeFileSync4(join9(outDir, `${slug}.json`), result2.json);
+      const result2 = buildCorpusRepoReport({ repo, repoDir: join10(resolve5(io.cwd, cacheDir), slug), mergedFrom, mergedUntil, asOf, scannerVersion });
+      writeFileSync4(join10(outDir, `${slug}.json`), result2.json);
       const { json, ...counts } = result2;
-      writeFileSync4(join9(outDir, `${slug}.summary.json`), `${JSON.stringify({ repo, report_version: CORPUS_REPO_REPORT_VERSION, sha256: createHash6("sha256").update(json).digest("hex"), seconds: (Date.now() - started) / 1e3, ...counts }, null, 2)}
+      writeFileSync4(join10(outDir, `${slug}.summary.json`), `${JSON.stringify({ repo, report_version: CORPUS_REPO_REPORT_VERSION, sha256: createHash7("sha256").update(json).digest("hex"), seconds: (Date.now() - started) / 1e3, ...counts }, null, 2)}
 `);
       io.writeStdout(`info: ${repo}: ${counts.prs} PRs
 `);
@@ -16110,14 +16449,14 @@ function runCorpusRepoReportCli(argv, io, scannerVersion) {
 var SCAN_VERSION = "0.9.0";
 
 // src/corpus/feature-replay.ts
-import { createHash as createHash7, randomBytes } from "node:crypto";
-import { existsSync as existsSync7, mkdirSync as mkdirSync5, readdirSync, readFileSync as readFileSync7, writeFileSync as writeFileSync5 } from "node:fs";
-import { dirname as dirname2, join as join10 } from "node:path";
+import { createHash as createHash8, randomBytes } from "node:crypto";
+import { existsSync as existsSync7, mkdirSync as mkdirSync5, readdirSync, readFileSync as readFileSync8, writeFileSync as writeFileSync5 } from "node:fs";
+import { dirname as dirname2, join as join11 } from "node:path";
 var REPLAY_VERSION = "rr-feature-replay/1.0.0";
 var SECOND = 1e3;
 function insideGitWorkTree(path4) {
   for (let dir = path4; ; dir = dirname2(dir)) {
-    if (existsSync7(join10(dir, ".git"))) return true;
+    if (existsSync7(join11(dir, ".git"))) return true;
     if (dirname2(dir) === dir) return false;
   }
 }
@@ -16191,7 +16530,7 @@ function differingColumns(a, b) {
 function rng(seed, label2) {
   let counter = 0;
   return () => {
-    const digest2 = createHash7("sha256").update(`${seed}:${label2}:${counter++}`).digest();
+    const digest2 = createHash8("sha256").update(`${seed}:${label2}:${counter++}`).digest();
     return digest2.readUInt32BE(0) / 2 ** 32;
   };
 }
@@ -16209,10 +16548,10 @@ function add(into, from) {
 }
 function replayRepo(input) {
   const { repo, repoDir, seed, log, label: label2 } = input;
-  const { branch } = JSON.parse(readFileSync7(join10(repoDir, "enumeration.json"), "utf8"));
+  const { branch } = JSON.parse(readFileSync8(join11(repoDir, "enumeration.json"), "utf8"));
   const records = readRecords(repoDir);
-  const gitDir = join10(repoDir, "repo.git");
-  const scratch = join10(repoDir, ".feature-index-replay");
+  const gitDir = join11(repoDir, "repo.git");
+  const scratch = join11(repoDir, ".feature-index-replay");
   const merges = new Set(records.map((record) => record.merge_sha));
   log(`info: ${label2}: indexing full history`);
   const full = buildHistoryIndex(gitDir, `refs/heads/${branch}`, scratch, merges);
@@ -16288,8 +16627,8 @@ function runFeatureReplay(input) {
   let sliceRepos;
   let sliceSha;
   try {
-    const bytes = readFileSync7(input.slicePath);
-    sliceSha = createHash7("sha256").update(bytes).digest("hex");
+    const bytes = readFileSync8(input.slicePath);
+    sliceSha = createHash8("sha256").update(bytes).digest("hex");
     const slice = JSON.parse(bytes.toString("utf8"));
     if (!Array.isArray(slice.repos) || !slice.repos.length || !slice.repos.every((r) => typeof r === "string")) throw new Error("--exclude-slice has no repos list");
     sliceRepos = new Set(slice.repos);
@@ -16309,8 +16648,8 @@ function runFeatureReplay(input) {
   development.forEach((entry2, position) => {
     const label2 = `development repo ${position + 1}/${development.length}`;
     try {
-      const result2 = replayRepo({ repo: entry2.repo, repoDir: join10(input.cacheRoot, entry2.repo.replace("/", "__")), seed, cuts: input.cuts, perCut: input.perCut, log, label: label2 });
-      writeFileSync5(join10(input.outDir, `replay-${position + 1}.json`), `${JSON.stringify(result2, null, 2)}
+      const result2 = replayRepo({ repo: entry2.repo, repoDir: join11(input.cacheRoot, entry2.repo.replace("/", "__")), seed, cuts: input.cuts, perCut: input.perCut, log, label: label2 });
+      writeFileSync5(join11(input.outDir, `replay-${position + 1}.json`), `${JSON.stringify(result2, null, 2)}
 `);
       add(totals, result2.totals);
       for (const [type, tally2] of Object.entries(result2.by_landed_by)) add(byLandedBy[type] ??= emptyTally(), tally2);
@@ -16328,7 +16667,7 @@ function runFeatureReplay(input) {
     totals,
     by_landed_by: Object.fromEntries(Object.entries(byLandedBy).sort(([a], [b]) => a.localeCompare(b)))
   };
-  writeFileSync5(join10(input.outDir, "summary.json"), `${JSON.stringify(summary, null, 2)}
+  writeFileSync5(join11(input.outDir, "summary.json"), `${JSON.stringify(summary, null, 2)}
 `);
   io.writeStdout(`${JSON.stringify(summary)}
 `);
@@ -16337,14 +16676,14 @@ function runFeatureReplay(input) {
 }
 
 // src/corpus/cli.ts
-import { createHash as createHash12, randomBytes as randomBytes3 } from "node:crypto";
-import { chmodSync, closeSync as closeSync4, existsSync as existsSync10, mkdirSync as mkdirSync6, openSync as openSync4, readdirSync as readdirSync2, readFileSync as readFileSync10, realpathSync, rmSync as rmSync3, writeFileSync as writeFileSync7, writeSync as writeSync2 } from "node:fs";
-import { join as join13, resolve as resolve6 } from "node:path";
+import { createHash as createHash13, randomBytes as randomBytes3 } from "node:crypto";
+import { chmodSync, closeSync as closeSync4, existsSync as existsSync10, mkdirSync as mkdirSync6, openSync as openSync4, readdirSync as readdirSync2, readFileSync as readFileSync11, realpathSync, rmSync as rmSync3, writeFileSync as writeFileSync7, writeSync as writeSync2 } from "node:fs";
+import { join as join14, resolve as resolve6 } from "node:path";
 import { parseArgs as parseArgs4 } from "node:util";
 import { gzipSync as gzipSync2, inflateRawSync } from "node:zlib";
 
 // src/corpus/calibration.ts
-import { createHash as createHash8 } from "node:crypto";
+import { createHash as createHash9 } from "node:crypto";
 var CALIBRATION_SAMPLER_VERSION = "1.0.0";
 var CALIBRATION_STRATA = ["revert", "repair_reference", "regression_issue", "szz_strong", "szz_weak", "rejected", "negative"];
 function parseCalibrationPlan(raw) {
@@ -16398,7 +16737,7 @@ function auditShare(plan, stratum) {
 }
 function auditedUrls(picked, plan, stratum, seed) {
   return new Set(
-    seededOrder(picked, (u) => sha2563(seed, "audit", u.pr_url)).slice(0, Math.ceil(picked.length * auditShare(plan, stratum))).map((u) => u.pr_url)
+    seededOrder(picked, (u) => sha2564(seed, "audit", u.pr_url)).slice(0, Math.ceil(picked.length * auditShare(plan, stratum))).map((u) => u.pr_url)
   );
 }
 function extendAudit(items, plan, seed) {
@@ -16414,7 +16753,7 @@ function parseLabellers(raw) {
   if (l.a === l.b) throw new Error("plan.labellers.a and .b must be different models");
   return { a: l.a, b: l.b };
 }
-var sha2563 = (...parts) => createHash8("sha256").update(parts.join("\0")).digest("hex");
+var sha2564 = (...parts) => createHash9("sha256").update(parts.join("\0")).digest("hex");
 function seededOrder(list, key) {
   return list.map((item) => [key(item), item]).sort((a, b) => a[0].localeCompare(b[0])).map(([, item]) => item);
 }
@@ -16502,10 +16841,10 @@ function drawCalibrationSample(units, plan, seed) {
       else byRepo.set(u.repo, [u]);
     }
     for (const [repo, list] of byRepo) {
-      byRepo.set(repo, seededOrder(list, (u) => sha2563(seed, stratum, u.pr_url)));
+      byRepo.set(repo, seededOrder(list, (u) => sha2564(seed, stratum, u.pr_url)));
       cells.set(`${repo}\0${stratum}`, { repo, stratum, population: list.length, sampled: 0 });
     }
-    const repos = seededOrder([...byRepo.keys()], (repo) => sha2563(seed, "repo", stratum, repo));
+    const repos = seededOrder([...byRepo.keys()], (repo) => sha2564(seed, "repo", stratum, repo));
     const want = plan.allocation[stratum];
     const picked = [];
     if (plan.repo_allocation) {
@@ -16528,13 +16867,13 @@ function drawCalibrationSample(units, plan, seed) {
     }
     if (picked.length < want) shortfalls.push({ stratum, allocated: want, drawn: picked.length });
     const doubles = new Set(
-      seededOrder(picked, (u) => sha2563(seed, "double", u.pr_url)).slice(0, Math.ceil(picked.length * plan.double_label_share)).map((u) => u.pr_url)
+      seededOrder(picked, (u) => sha2564(seed, "double", u.pr_url)).slice(0, Math.ceil(picked.length * plan.double_label_share)).map((u) => u.pr_url)
     );
     const audited = auditedUrls(picked, plan, stratum, seed);
-    for (const unit of picked) items.push({ ...unit, item_id: sha2563(seed, "item", unit.pr_url).slice(0, 12), double: doubles.has(unit.pr_url), audit: audited.has(unit.pr_url) });
+    for (const unit of picked) items.push({ ...unit, item_id: sha2564(seed, "item", unit.pr_url).slice(0, 12), double: doubles.has(unit.pr_url), audit: audited.has(unit.pr_url) });
   }
   return {
-    items: seededOrder(items, (i) => sha2563(seed, "order", i.item_id)),
+    items: seededOrder(items, (i) => sha2564(seed, "order", i.item_id)),
     cells: [...cells.values()].sort((x, y) => x.repo.localeCompare(y.repo) || CALIBRATION_STRATA.indexOf(x.stratum) - CALIBRATION_STRATA.indexOf(y.stratum)),
     shortfalls
   };
@@ -16715,7 +17054,7 @@ var recallOf = (positive) => (rows) => {
   return den ? num2 / den : null;
 };
 function prng(seed) {
-  let a = parseInt(sha2563(seed, "bootstrap").slice(0, 8), 16) >>> 0;
+  let a = parseInt(sha2564(seed, "bootstrap").slice(0, 8), 16) >>> 0;
   return () => {
     a = a + 1831565813 >>> 0;
     let t = a;
@@ -16805,7 +17144,7 @@ function scoreCalibration(input) {
     if (d.precision.estimate === null || d.precision.estimate < plan.definition_precision_floor) continue;
     if (!chosen || (d.recall.estimate ?? 0) > (chosen.recall.estimate ?? 0)) chosen = d;
   }
-  const repoNames = seededOrder([...new Set(items.map((i) => i.repo))], (repo) => sha2563(seed, "pseudonym", repo));
+  const repoNames = seededOrder([...new Set(items.map((i) => i.repo))], (repo) => sha2564(seed, "pseudonym", repo));
   const anyProxy = (item) => item.proxies.length > 0;
   const repos = repoNames.map((repo, i) => {
     const subset = rows.filter((r) => r.item.repo === repo);
@@ -17022,7 +17361,7 @@ function buildItemEvidence(item, context, runGit3) {
 }
 
 // src/corpus/calibration-gold.ts
-import { createHash as createHash9 } from "node:crypto";
+import { createHash as createHash10 } from "node:crypto";
 var GOLD_PROCEDURE = "hok-3269-gold";
 var GOLD_KINDS = ["revert_defect", "repair_ref", "missed_fix", "revert_non_defect", "planned_followup", "linkage_trap", "negative"];
 var GOLD_PASS_SHARE = { screening: 0.75, hidden: 0.8 };
@@ -17070,7 +17409,7 @@ function insertGoldRows(sheet, hidden, seed) {
     if (urls.has(g.pr_url)) throw new Error(`${g.item_id}: its PR is a sample item`);
   }
   for (const g of hidden) {
-    const at3 = Number.parseInt(createHash9("sha256").update(`${seed}\0gold\0${g.item_id}`).digest("hex").slice(0, 8), 16) % (rows.length + 1);
+    const at3 = Number.parseInt(createHash10("sha256").update(`${seed}\0gold\0${g.item_id}`).digest("hex").slice(0, 8), 16) % (rows.length + 1);
     rows.splice(at3, 0, blankRow(g));
   }
   return renderRows(rows);
@@ -17146,7 +17485,7 @@ var SEARCH_QUERY = `query($q:String!,$after:String){
 }`;
 var COUNT_QUERY = `query($q:String!){ search(type:ISSUE, query:$q, first:1){ issueCount } }`;
 var SEARCH_CAP = 1e3;
-var DAY_MS4 = 864e5;
+var DAY_MS5 = 864e5;
 var SECOND_MS = 1e3;
 var EMPTY_TREE_SHA3 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 var isoDay = (ms2) => new Date(ms2).toISOString().slice(0, 10);
@@ -17301,8 +17640,8 @@ function readFirstParent(target2, runGit3) {
   const seen = /* @__PURE__ */ new Set();
   const start = target2.from.getTime();
   const end = target2.until.getTime();
-  for (let lo = start; lo < end; lo += 30 * DAY_MS4) {
-    const hi = Math.min(lo + 30 * DAY_MS4, end);
+  for (let lo = start; lo < end; lo += 30 * DAY_MS5) {
+    const hi = Math.min(lo + 30 * DAY_MS5, end);
     const result2 = runGit3([
       "log",
       "--first-parent",
@@ -17331,7 +17670,7 @@ function readRollupMembers(target2, runGit3, commits) {
   const result2 = runGit3([
     "log",
     "--grep=^Rollup merge of #",
-    `--since=${new Date(target2.from.getTime() - 30 * DAY_MS4).toISOString()}`,
+    `--since=${new Date(target2.from.getTime() - 30 * DAY_MS5).toISOString()}`,
     `--until=${target2.until.toISOString()}`,
     "--pretty=format:%H%x1f%P%x1f%s%x1e",
     target2.branch
@@ -17353,12 +17692,12 @@ function readRollupMembers(target2, runGit3, commits) {
 }
 function fetchMergedPrs(target2, deps) {
   const out = /* @__PURE__ */ new Map();
-  const firstDay = Math.floor(target2.from.getTime() / DAY_MS4) * DAY_MS4;
-  const lastDay = Math.floor((target2.until.getTime() - 1) / DAY_MS4) * DAY_MS4;
-  const pending = [{ lo: firstDay, hi: lastDay, step: DAY_MS4 }];
+  const firstDay = Math.floor(target2.from.getTime() / DAY_MS5) * DAY_MS5;
+  const lastDay = Math.floor((target2.until.getTime() - 1) / DAY_MS5) * DAY_MS5;
+  const pending = [{ lo: firstDay, hi: lastDay, step: DAY_MS5 }];
   while (pending.length) {
     const { lo, hi, step } = pending.shift();
-    const format = step === DAY_MS4 ? isoDay : isoSecond;
+    const format = step === DAY_MS5 ? isoDay : isoSecond;
     const range = `${format(lo)}..${format(hi)}`;
     const q = `repo:${target2.repo} is:pr is:merged merged:${range}`;
     const cacheKey = `merged:${range}`;
@@ -17371,7 +17710,7 @@ function fetchMergedPrs(target2, deps) {
     if (count > SEARCH_CAP) {
       if (hi <= lo && step === SECOND_MS) throw new Error(`corpus: more than ${SEARCH_CAP} PRs merged at ${isoSecond(lo)}; cannot slice further`);
       const nextStep = hi <= lo ? SECOND_MS : step;
-      const last = hi <= lo ? hi + DAY_MS4 - SECOND_MS : hi;
+      const last = hi <= lo ? hi + DAY_MS5 - SECOND_MS : hi;
       const mid = lo + Math.floor((last - lo) / nextStep / 2) * nextStep;
       pending.unshift({ lo, hi: mid, step: nextStep }, { lo: mid + nextStep, hi: last, step: nextStep });
       continue;
@@ -17497,18 +17836,18 @@ function labelCorpusRepo(input, deps) {
 }
 
 // src/corpus/label-archive.ts
-import { createHash as createHash10 } from "node:crypto";
+import { createHash as createHash11 } from "node:crypto";
 import {
   closeSync as closeSync3,
   existsSync as existsSync8,
   openSync as openSync3,
-  readFileSync as readFileSync8,
+  readFileSync as readFileSync9,
   readSync as readSync2
 } from "node:fs";
-import { join as join11 } from "node:path";
-var sha2564 = (input) => createHash10("sha256").update(input).digest("hex");
+import { join as join12 } from "node:path";
+var sha2565 = (input) => createHash11("sha256").update(input).digest("hex");
 function archiveFileHash(path4) {
-  const hash2 = createHash10("sha256");
+  const hash2 = createHash11("sha256");
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const fd = openSync3(path4, "r");
   try {
@@ -17606,21 +17945,21 @@ function validReferences(items) {
   });
 }
 function readLabelArchive(dir, repo, branch, current, readLabels) {
-  const enumPath = join11(dir, "enumeration.json");
-  const prsPath = join11(dir, "prs.jsonl");
-  const labelPath = join11(dir, "s2.jsonl.gz");
-  const summaryPath = join11(dir, "s2.summary.json");
+  const enumPath = join12(dir, "enumeration.json");
+  const prsPath = join12(dir, "prs.jsonl");
+  const labelPath = join12(dir, "s2.jsonl.gz");
+  const summaryPath = join12(dir, "s2.summary.json");
   if (![enumPath, prsPath, labelPath, summaryPath].every(existsSync8))
     return void 0;
-  const enumeration = JSON.parse(readFileSync8(enumPath, "utf8"));
-  const summary = JSON.parse(readFileSync8(summaryPath, "utf8"));
+  const enumeration = JSON.parse(readFileSync9(enumPath, "utf8"));
+  const summary = JSON.parse(readFileSync9(summaryPath, "utf8"));
   if (enumeration.repo !== repo || enumeration.branch !== branch || summary.repo !== repo || summary.prs !== enumeration.prs || !Number.isSafeInteger(summary.rows) || summary.rows < 0 || summary.rows > summary.prs * HORIZONS.length) {
     throw new Error(
       "Archive does not describe a complete S2 run on this branch"
     );
   }
-  const bytes = readFileSync8(prsPath);
-  const prsSha = sha2564(bytes);
+  const bytes = readFileSync9(prsPath);
+  const prsSha = sha2565(bytes);
   const labelSha = archiveFileHash(labelPath);
   if (summary.prs_sha256 !== void 0 && prsSha !== summary.prs_sha256 || summary.s2_sha256 !== void 0 && labelSha !== summary.s2_sha256)
     throw new Error("Archive file checksum changed");
@@ -17629,14 +17968,14 @@ function readLabelArchive(dir, repo, branch, current, readLabels) {
     throw new Error("Archive PR enumeration changed");
   const wanted = new Set(current.map((r) => r.pr_number));
   const refs = /* @__PURE__ */ new Map();
-  const refsHash = createHash10("sha256");
+  const refsHash = createHash11("sha256");
   for (let i = 0; i < records.length; i += CROSS_REFERENCE_BATCH) {
     const batch = records.slice(i, i + CROSS_REFERENCE_BATCH).map((r) => r.pr_number);
     if (!batch.some((number) => wanted.has(number))) continue;
     const cacheKey = crossReferenceCacheKey(batch);
-    const path4 = join11(dir, "graphql", sha2564(cacheKey).slice(0, 32) + ".json");
+    const path4 = join12(dir, "graphql", sha2565(cacheKey).slice(0, 32) + ".json");
     if (!existsSync8(path4)) continue;
-    const raw = readFileSync8(path4);
+    const raw = readFileSync9(path4);
     const rows = JSON.parse(raw.toString("utf8"));
     if (!Array.isArray(rows) || rows.length !== batch.length || rows.some(
       (entry2, k) => !Array.isArray(entry2) || entry2[0] !== batch[k] || !validReferences(entry2[1])
@@ -17665,14 +18004,14 @@ function readLabelArchive(dir, repo, branch, current, readLabels) {
 }
 
 // src/corpus/fix-archive.ts
-import { createHash as createHash11, randomBytes as randomBytes2 } from "node:crypto";
-import { existsSync as existsSync9, readFileSync as readFileSync9, renameSync as renameSync4, writeFileSync as writeFileSync6 } from "node:fs";
-import { join as join12 } from "node:path";
+import { createHash as createHash12, randomBytes as randomBytes2 } from "node:crypto";
+import { existsSync as existsSync9, readFileSync as readFileSync10, renameSync as renameSync4, writeFileSync as writeFileSync6 } from "node:fs";
+import { join as join13 } from "node:path";
 var VERSION = "corpus-fix-evidence/1.0.0";
-var digest = (bytes) => createHash11("sha256").update(bytes).digest("hex");
+var digest = (bytes) => createHash12("sha256").update(bytes).digest("hex");
 var boundary = (index, time) => lookupHorizonTerminal(index, Math.ceil(time / 1e3) - 1);
 function readJSON(path4) {
-  return JSON.parse(readFileSync9(path4, "utf8"));
+  return JSON.parse(readFileSync10(path4, "utf8"));
 }
 function atomicWrite(path4, data) {
   const pending = `${path4}.${randomBytes2(6).toString("hex")}.partial`;
@@ -17680,10 +18019,10 @@ function atomicWrite(path4, data) {
   renameSync4(pending, path4);
 }
 function readCovered(input, current, source, legacyAllowed) {
-  const file = join12(source.dir, "fix-prs.jsonl");
-  const receiptPath = join12(source.dir, "fix-prs.manifest.json");
+  const file = join13(source.dir, "fix-prs.jsonl");
+  const receiptPath = join13(source.dir, "fix-prs.manifest.json");
   if (!existsSync9(file)) return "missing_archive";
-  const bytes = readFileSync9(file);
+  const bytes = readFileSync10(file);
   const hash2 = digest(bytes);
   const names = [...new Set(input.defaultBranchNames)].sort();
   let from;
@@ -17705,8 +18044,8 @@ function readCovered(input, current, source, legacyAllowed) {
       return "incompatible_history";
   } else {
     if (!legacyAllowed) return "missing_archive";
-    const enumeration = readJSON(join12(source.dir, "enumeration.json"));
-    const summary = readJSON(join12(source.dir, "corrective.summary.json"));
+    const enumeration = readJSON(join13(source.dir, "enumeration.json"));
+    const summary = readJSON(join13(source.dir, "corrective.summary.json"));
     if (enumeration.repo !== input.repo || summary.repo !== input.repo || summary.originals !== enumeration.prs || summary.failed_pairs !== 0 || summary.szz?.failed !== 0)
       return "invalid_archive";
     if (enumeration.branch !== input.branch || names.length !== 1)
@@ -17819,9 +18158,9 @@ function resolveFixEvidence(input) {
     records: records.length,
     sha256: digest(bytes)
   };
-  atomicWrite(join12(input.destination, "fix-prs.jsonl"), bytes);
+  atomicWrite(join13(input.destination, "fix-prs.jsonl"), bytes);
   atomicWrite(
-    join12(input.destination, "fix-prs.manifest.json"),
+    join13(input.destination, "fix-prs.manifest.json"),
     JSON.stringify(receipt, null, 2) + "\n"
   );
   const source = covered && {
@@ -18237,16 +18576,16 @@ function writeJsonl(path4, rows, options = {}) {
 }
 function fileCache(dir) {
   mkdirSync6(dir, { recursive: true });
-  const path4 = (key) => join13(dir, `${createHash12("sha256").update(key).digest("hex").slice(0, 32)}.json`);
+  const path4 = (key) => join14(dir, `${createHash13("sha256").update(key).digest("hex").slice(0, 32)}.json`);
   return {
-    get: (key) => existsSync10(path4(key)) ? JSON.parse(readFileSync10(path4(key), "utf8")) : void 0,
+    get: (key) => existsSync10(path4(key)) ? JSON.parse(readFileSync11(path4(key), "utf8")) : void 0,
     set: (key, value) => writeFileSync7(path4(key), JSON.stringify(value))
   };
 }
 function syncClone(repo, dir, defaultBranch) {
   const runGit3 = (args) => execArgvCommand("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
   const url = `https://github.com/${repo}.git`;
-  for (let attempt2 = 1; !existsSync10(join13(dir, "HEAD")); attempt2++) {
+  for (let attempt2 = 1; !existsSync10(join14(dir, "HEAD")); attempt2++) {
     const cloned = execArgvCommand("git", ["clone", "--bare", "--filter=blob:none", "--no-tags", url, dir], { encoding: "utf8" });
     if (cloned.exitCode === 0) break;
     rmSync3(dir, { recursive: true, force: true });
@@ -18309,7 +18648,7 @@ function runCorpusCli(command, argv, io) {
   }
   try {
     if (!values.manifest || !values["cache-dir"]) throw new Error("--manifest and --cache-dir are required");
-    manifestBytes = readFileSync10(resolve6(io.cwd, values.manifest));
+    manifestBytes = readFileSync11(resolve6(io.cwd, values.manifest));
     const manifest = parseCohortManifest(JSON.parse(manifestBytes.toString("utf8")));
     entries = runnableRepos(manifest, values.repo);
     window = { from: /* @__PURE__ */ new Date(`${manifest.window.merged_from}T00:00:00Z`), until: /* @__PURE__ */ new Date(`${manifest.window.merged_until}T00:00:00Z`) };
@@ -18361,7 +18700,7 @@ function runCorpusCli(command, argv, io) {
     let notes = { notes: [], convention_findings: [] };
     try {
       if (values.notes) {
-        const parsed = JSON.parse(readFileSync10(resolve6(io.cwd, values.notes), "utf8"));
+        const parsed = JSON.parse(readFileSync11(resolve6(io.cwd, values.notes), "utf8"));
         notes = { notes: parsed.notes ?? [], convention_findings: parsed.convention_findings ?? [] };
       }
     } catch (error) {
@@ -18416,7 +18755,7 @@ function runCorpusCli(command, argv, io) {
       cacheRoot,
       // Records sort as ISO strings, so the bound is normalized to the same form.
       ...ciCaptureFrom !== void 0 ? { ciCaptureFrom: new Date(ciCaptureFrom).toISOString().replace(".000Z", "Z") } : {},
-      cohortSha256: createHash12("sha256").update(manifestBytes).digest("hex"),
+      cohortSha256: createHash13("sha256").update(manifestBytes).digest("hex"),
       ...values.out ? { out: resolve6(io.cwd, values.out) } : {},
       graphql: step === "ci" ? createGhGraphql(io.sleep ?? blockingSleep, log, performance.now() + CI_CAPTURE_BUDGET_MS) : graphql,
       writeRows: (path4, rows) => {
@@ -18430,7 +18769,7 @@ function runCorpusCli(command, argv, io) {
     let failures2 = 0;
     for (const entry2 of entries) {
       try {
-        const gitDir = join13(cacheRoot, entry2.repo.replace("/", "__"), "repo.git");
+        const gitDir = join14(cacheRoot, entry2.repo.replace("/", "__"), "repo.git");
         if (!existsSync10(gitDir)) throw new Error("not enumerated yet; run corpus-enumerate first");
         backfillBlobs(entry2.repo, (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER }), log);
         io.writeStdout(`${JSON.stringify({ repo: entry2.repo, backfilled: true })}
@@ -18461,7 +18800,7 @@ function runCorpusCli(command, argv, io) {
     }
     const receipt = {
       root: archiveRoot,
-      cohortSha: createHash12("sha256").update(manifestBytes).digest("hex"),
+      cohortSha: createHash13("sha256").update(manifestBytes).digest("hex"),
       entries: []
     };
     const result2 = command === "corpus-corrective" ? runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, receipt) : runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt);
@@ -18480,20 +18819,20 @@ function runCorpusCli(command, argv, io) {
   let failures = 0;
   for (const entry2 of entries) {
     const [owner, name] = entry2.repo.split("/");
-    const repoDir = join13(cacheRoot, `${owner}__${name}`);
+    const repoDir = join14(cacheRoot, `${owner}__${name}`);
     try {
       mkdirSync6(repoDir, { recursive: true });
       const meta = graphql("query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ defaultBranchRef{ name } } }", { owner, name });
       const branch = meta.repository.defaultBranchRef?.name;
       if (!branch) throw new Error("repository has no default branch");
       log(`info: ${entry2.repo}: syncing clone of ${branch}`);
-      const runGit3 = syncClone(entry2.repo, join13(repoDir, "repo.git"), branch);
+      const runGit3 = syncClone(entry2.repo, join14(repoDir, "repo.git"), branch);
       const { records, stats } = enumerateCorpusRepo(
         { repo: entry2.repo, branch, defaultBranchNames: [branch, ...entry2.default_branch_aliases ?? []], ...window },
-        { runGit: runGit3, graphql, cache: fileCache(join13(repoDir, "graphql")), onDiagnostic: log, pullsForCommit: createGhPullsForCommit(entry2.repo, io.sleep ?? blockingSleep, log) }
+        { runGit: runGit3, graphql, cache: fileCache(join14(repoDir, "graphql")), onDiagnostic: log, pullsForCommit: createGhPullsForCommit(entry2.repo, io.sleep ?? blockingSleep, log) }
       );
-      writeJsonl(join13(repoDir, "prs.jsonl"), records);
-      writeFileSync7(join13(repoDir, "enumeration.json"), `${JSON.stringify(stats, null, 2)}
+      writeJsonl(join14(repoDir, "prs.jsonl"), records);
+      writeFileSync7(join14(repoDir, "enumeration.json"), `${JSON.stringify(stats, null, 2)}
 `);
       io.writeStdout(`${JSON.stringify(stats)}
 `);
@@ -18514,7 +18853,7 @@ function backfillBlobs(repo, runGit3, log) {
 }
 function archiveRepoDir(archiveRoot, repoDir, slug) {
   if (!archiveRoot) return void 0;
-  const dir = join13(archiveRoot, slug);
+  const dir = join14(archiveRoot, slug);
   if (!existsSync10(dir)) return void 0;
   if (realpathSync(dir) === realpathSync(repoDir)) throw new Error("Archive repository aliases the current corpus directory");
   return dir;
@@ -18523,17 +18862,17 @@ function runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt) {
   let failures = 0;
   for (const entry2 of entries) {
     const [owner, name] = entry2.repo.split("/");
-    const repoDir = join13(cacheRoot, `${owner}__${name}`);
+    const repoDir = join14(cacheRoot, `${owner}__${name}`);
     const started = Date.now();
     try {
-      const statsPath = join13(repoDir, "enumeration.json");
+      const statsPath = join14(repoDir, "enumeration.json");
       if (!existsSync10(statsPath)) throw new Error("not enumerated yet; run corpus-enumerate first");
-      const { branch } = JSON.parse(readFileSync10(statsPath, "utf8"));
-      const records = readFileSync10(join13(repoDir, "prs.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-      const gitDir = join13(repoDir, "repo.git");
+      const { branch } = JSON.parse(readFileSync11(statsPath, "utf8"));
+      const records = readFileSync11(join14(repoDir, "prs.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const gitDir = join14(repoDir, "repo.git");
       const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
       log(`info: ${entry2.repo}: prefetching cross-references for ${records.length} PRs`);
-      const crossReferences = prefetchCrossReferences(entry2.repo, records.map((r) => r.pr_number), graphql, fileCache(join13(repoDir, "graphql")));
+      const crossReferences = prefetchCrossReferences(entry2.repo, records.map((r) => r.pr_number), graphql, fileCache(join14(repoDir, "graphql")));
       const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
       let source;
       let unavailable3 = "archive_missing";
@@ -18558,12 +18897,12 @@ function runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt) {
           reuseLabel: reuse.select
         }
       );
-      const written = writeJsonl(join13(repoDir, "s2.jsonl.gz"), rows, { gzip: true });
+      const written = writeJsonl(join14(repoDir, "s2.jsonl.gz"), rows, { gzip: true });
       const summary = {
         labeller_version: SURVIVAL_LABELLER_VERSION,
         normalization_version: SURVIVAL_NORMALIZATION_VERSION,
-        prs_sha256: archiveFileHash(join13(repoDir, "prs.jsonl")),
-        s2_sha256: archiveFileHash(join13(repoDir, "s2.jsonl.gz")),
+        prs_sha256: archiveFileHash(join14(repoDir, "prs.jsonl")),
+        s2_sha256: archiveFileHash(join14(repoDir, "s2.jsonl.gz")),
         reuse: { ...reuse.stats, recomputed: rows.length - reuse.stats.reused, source: source?.source ?? null },
         repo: entry2.repo,
         as_of: asOf.toISOString(),
@@ -18577,7 +18916,7 @@ function runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt) {
         wall_clock_seconds: Math.round((Date.now() - started) / 1e3),
         base_rates: summarizeLabels(entry2.repo, rows)
       };
-      writeFileSync7(join13(repoDir, "s2.summary.json"), `${JSON.stringify(summary, null, 2)}
+      writeFileSync7(join14(repoDir, "s2.summary.json"), `${JSON.stringify(summary, null, 2)}
 `);
       receipt.entries.push(summary);
       io.writeStdout(`${JSON.stringify(summary)}
@@ -18594,10 +18933,10 @@ function runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt) {
   return { exitCode: failures ? 3 : 0 };
 }
 function readJsonl2(path4) {
-  return readFileSync10(path4, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return readFileSync11(path4, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 function* readGzipJsonlMembers(path4) {
-  const raw = readFileSync10(path4);
+  const raw = readFileSync11(path4);
   for (let offset = 0; offset < raw.length; ) {
     if (raw[offset] !== 31 || raw[offset + 1] !== 139 || raw[offset + 3] !== 0) throw new Error(`${path4}: unexpected gzip member header at byte ${offset}`);
     const { buffer, engine } = inflateRawSync(raw.subarray(offset + 10), { info: true });
@@ -18609,22 +18948,22 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
   let failures = 0;
   for (const entry2 of entries) {
     const [owner, name] = entry2.repo.split("/");
-    const repoDir = join13(cacheRoot, `${owner}__${name}`);
+    const repoDir = join14(cacheRoot, `${owner}__${name}`);
     const started = Date.now();
     try {
-      const s2Path = join13(repoDir, "s2.jsonl.gz");
+      const s2Path = join14(repoDir, "s2.jsonl.gz");
       if (!existsSync10(s2Path)) throw new Error("not labelled yet; run corpus-label first");
       if (receipt.root) {
-        const summary2 = JSON.parse(readFileSync10(join13(repoDir, "s2.summary.json"), "utf8"));
+        const summary2 = JSON.parse(readFileSync11(join14(repoDir, "s2.summary.json"), "utf8"));
         if (Date.parse(summary2.as_of) !== asOf.getTime()) {
           throw new Error("S2 cutoff differs from --as-of; rerun corpus-label with the same cutoff");
         }
       }
-      const { branch } = JSON.parse(readFileSync10(join13(repoDir, "enumeration.json"), "utf8"));
-      const originals = readJsonl2(join13(repoDir, "prs.jsonl"));
-      const gitDir = join13(repoDir, "repo.git");
+      const { branch } = JSON.parse(readFileSync11(join14(repoDir, "enumeration.json"), "utf8"));
+      const originals = readJsonl2(join14(repoDir, "prs.jsonl"));
+      const gitDir = join14(repoDir, "repo.git");
       const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
-      const cache = fileCache(join13(repoDir, "graphql"));
+      const cache = fileCache(join14(repoDir, "graphql"));
       const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
       const defaultBranchNames = [branch, ...entry2.default_branch_aliases ?? []];
       const { records: laterPrs, reuse: fixReuse } = resolveFixEvidence({
@@ -18635,7 +18974,7 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
         until: asOf,
         destination: repoDir,
         runGit: runGit3,
-        ...archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand("git", ["-C", join13(archiveDir, "repo.git"), ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER }) } } : {},
+        ...archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand("git", ["-C", join14(archiveDir, "repo.git"), ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER }) } } : {},
         enumerate: (from, until) => {
           log(`info: ${entry2.repo}: enumerating fix sources ${from.toISOString()}..${until.toISOString()}`);
           return enumerateCorpusRepo({ repo: entry2.repo, branch, defaultBranchNames, from, until }, { runGit: runGit3, graphql, cache, onDiagnostic: log }).records;
@@ -18651,9 +18990,9 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
         { repo: entry2.repo, branch, originals, laterPrs, from: window.from, asOf, crossReferences, issues, szz: true, s2Rows },
         { runGit: runGit3, now: () => /* @__PURE__ */ new Date(), onDiagnostic: log }
       );
-      writeJsonl(join13(repoDir, "candidates.jsonl.gz"), result2.candidates, { gzip: true });
-      writeJsonl(join13(repoDir, "repair_pairs.jsonl.gz"), result2.repairPairs, { gzip: true });
-      writeJsonl(join13(repoDir, "corrective.jsonl.gz"), result2.corrective, { gzip: true });
+      writeJsonl(join14(repoDir, "candidates.jsonl.gz"), result2.candidates, { gzip: true });
+      writeJsonl(join14(repoDir, "repair_pairs.jsonl.gz"), result2.repairPairs, { gzip: true });
+      writeJsonl(join14(repoDir, "corrective.jsonl.gz"), result2.corrective, { gzip: true });
       const summary = {
         repo: entry2.repo,
         as_of: asOf.toISOString(),
@@ -18662,7 +19001,7 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
         ...summarizeCorrective(result2, originals.length),
         wall_clock_seconds: Math.round((Date.now() - started) / 1e3)
       };
-      writeFileSync7(join13(repoDir, "corrective.summary.json"), `${JSON.stringify(summary, null, 2)}
+      writeFileSync7(join14(repoDir, "corrective.summary.json"), `${JSON.stringify(summary, null, 2)}
 `);
       receipt.entries.push(summary);
       io.writeStdout(`${JSON.stringify(summary)}
@@ -18682,18 +19021,18 @@ function runCorrectiveDerive(entries, cacheRoot, definition, io, log) {
   let failures = 0;
   for (const entry2 of entries) {
     const [owner, name] = entry2.repo.split("/");
-    const repoDir = join13(cacheRoot, `${owner}__${name}`);
+    const repoDir = join14(cacheRoot, `${owner}__${name}`);
     try {
       for (const file of ["s2.jsonl.gz", "repair_pairs.jsonl.gz", "corrective.jsonl.gz"]) {
-        if (!existsSync10(join13(repoDir, file))) throw new Error(`missing ${file}; run corpus-label and corpus-corrective first`);
+        if (!existsSync10(join14(repoDir, file))) throw new Error(`missing ${file}; run corpus-label and corpus-corrective first`);
       }
-      const first = readGzipJsonlMembers(join13(repoDir, "corrective.jsonl.gz")).next();
+      const first = readGzipJsonlMembers(join14(repoDir, "corrective.jsonl.gz")).next();
       if (first.done) throw new Error("corrective.jsonl.gz is empty");
       const { labeller_version, integration_branch, as_of } = first.value.envelope;
       const envelope = { definition_version: definition, labeller_version, integration_branch, as_of, computed_at: (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z") };
-      const pairs = [...readGzipJsonlMembers(join13(repoDir, "repair_pairs.jsonl.gz"))];
-      const rows = deriveCorrectiveRows(readGzipJsonlMembers(join13(repoDir, "s2.jsonl.gz")), pairs, envelope);
-      const written = writeJsonl(join13(repoDir, `corrective.${definition}.jsonl.gz`), rows, { gzip: true });
+      const pairs = [...readGzipJsonlMembers(join14(repoDir, "repair_pairs.jsonl.gz"))];
+      const rows = deriveCorrectiveRows(readGzipJsonlMembers(join14(repoDir, "s2.jsonl.gz")), pairs, envelope);
+      const written = writeJsonl(join14(repoDir, `corrective.${definition}.jsonl.gz`), rows, { gzip: true });
       const byHorizon = {};
       for (const row of rows) {
         const h = byHorizon[String(row.horizon_days)] ??= { rows: 0, true: 0, false: 0, null: 0, true_share: null };
@@ -18709,10 +19048,10 @@ function runCorrectiveDerive(entries, cacheRoot, definition, io, log) {
         repair_pairs: pairs.length,
         corrective_by_horizon: byHorizon,
         file: `corrective.${definition}.jsonl.gz`,
-        sha256: createHash12("sha256").update(readFileSync10(join13(repoDir, `corrective.${definition}.jsonl.gz`))).digest("hex"),
+        sha256: createHash13("sha256").update(readFileSync11(join14(repoDir, `corrective.${definition}.jsonl.gz`))).digest("hex"),
         bytes: written.writtenBytes
       };
-      writeFileSync7(join13(repoDir, `corrective.${definition}.summary.json`), `${JSON.stringify(summary, null, 2)}
+      writeFileSync7(join14(repoDir, `corrective.${definition}.summary.json`), `${JSON.stringify(summary, null, 2)}
 `);
       io.writeStdout(`${JSON.stringify(summary)}
 `);
@@ -18727,7 +19066,7 @@ function runCorrectiveDerive(entries, cacheRoot, definition, io, log) {
 }
 var REPORT_INPUTS = ["s2.jsonl.gz", "candidates.jsonl.gz", "repair_pairs.jsonl.gz", "corrective.jsonl.gz"];
 function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, log) {
-  const sha2566 = (bytes) => createHash12("sha256").update(bytes).digest("hex");
+  const sha2567 = (bytes) => createHash13("sha256").update(bytes).digest("hex");
   const repos = [];
   const inputs = [];
   const versions = { s2: /* @__PURE__ */ new Set(), corrective: /* @__PURE__ */ new Set() };
@@ -18735,13 +19074,13 @@ function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, l
   let failures = 0;
   for (const entry2 of entries) {
     const [owner, name] = entry2.repo.split("/");
-    const repoDir = join13(cacheRoot, `${owner}__${name}`);
+    const repoDir = join14(cacheRoot, `${owner}__${name}`);
     try {
-      for (const file of REPORT_INPUTS) if (!existsSync10(join13(repoDir, file))) throw new Error(`missing ${file}; run corpus-label and corpus-corrective first`);
+      for (const file of REPORT_INPUTS) if (!existsSync10(join14(repoDir, file))) throw new Error(`missing ${file}; run corpus-label and corpus-corrective first`);
       const counted2 = (file, onRow) => {
-        const path4 = join13(repoDir, file);
-        const bytes = readFileSync10(path4);
-        const record = { repo: entry2.repo, file, sha256: sha2566(bytes), bytes: bytes.length, rows: 0 };
+        const path4 = join14(repoDir, file);
+        const bytes = readFileSync11(path4);
+        const record = { repo: entry2.repo, file, sha256: sha2567(bytes), bytes: bytes.length, rows: 0 };
         inputs.push(record);
         return (function* () {
           for (const row of readGzipJsonlMembers(path4)) {
@@ -18778,24 +19117,24 @@ function runReport(entries, cacheRoot, asOf, manifestBytes, notes, outDir, io, l
   const manifest = {
     report_version: CORPUS_REPORT_VERSION,
     as_of: asOf.toISOString(),
-    cohort_manifest_sha256: sha2566(manifestBytes),
+    cohort_manifest_sha256: sha2567(manifestBytes),
     label_versions: { s2: [...versions.s2].sort(), corrective: [...versions.corrective].sort() },
     inputs
   };
-  const run_id = sha2566(Buffer.from(JSON.stringify(manifest))).slice(0, 16);
+  const run_id = sha2567(Buffer.from(JSON.stringify(manifest))).slice(0, 16);
   mkdirSync6(outDir, { recursive: true });
-  writeFileSync7(join13(outDir, "run-manifest.json"), `${JSON.stringify({ run_id, ...manifest, flags: flags.map(({ code, repos: r, merge_convention, resolution }) => ({ code, repos: r, merge_convention, resolution })), convention_findings: findings }, null, 2)}
+  writeFileSync7(join14(outDir, "run-manifest.json"), `${JSON.stringify({ run_id, ...manifest, flags: flags.map(({ code, repos: r, merge_convention, resolution }) => ({ code, repos: r, merge_convention, resolution })), convention_findings: findings }, null, 2)}
 `);
-  writeFileSync7(join13(outDir, "corpus-report.json"), `${JSON.stringify({ run_id, as_of: manifest.as_of, report_version: CORPUS_REPORT_VERSION, repos, flags, convention_spread: spread, convention_findings: findings }, null, 2)}
+  writeFileSync7(join14(outDir, "corpus-report.json"), `${JSON.stringify({ run_id, as_of: manifest.as_of, report_version: CORPUS_REPORT_VERSION, repos, flags, convention_spread: spread, convention_findings: findings }, null, 2)}
 `);
-  writeFileSync7(join13(outDir, "corpus-report.md"), renderCorpusReportMarkdown({ run_id, as_of: day, repos, flags, spread, conventionFindings: findings }));
+  writeFileSync7(join14(outDir, "corpus-report.md"), renderCorpusReportMarkdown({ run_id, as_of: day, repos, flags, spread, conventionFindings: findings }));
   const unresolved = flags.filter((f) => !f.resolution).length;
   io.writeStdout(`${JSON.stringify({ run_id, repos: repos.length, flags: flags.length, unresolved })}
 `);
   return { exitCode: unresolved ? 1 : 0 };
 }
 function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slicePath, outDir, seedArg, io, log, excludeSamplePaths = []) {
-  const sha2566 = (bytes2) => createHash12("sha256").update(bytes2).digest("hex");
+  const sha2567 = (bytes2) => createHash13("sha256").update(bytes2).digest("hex");
   const excludedUrls = /* @__PURE__ */ new Set();
   const excludedSamples = [];
   let plan;
@@ -18803,20 +19142,20 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
   let sliceBytes;
   let sliceRepos;
   try {
-    planBytes = readFileSync10(planPath);
+    planBytes = readFileSync11(planPath);
     plan = parseCalibrationPlan(JSON.parse(planBytes.toString("utf8")));
-    sliceBytes = readFileSync10(slicePath);
+    sliceBytes = readFileSync11(slicePath);
     const slice = JSON.parse(sliceBytes.toString("utf8"));
     if (!Array.isArray(slice.repos) || !slice.repos.length || !slice.repos.every((r) => typeof r === "string")) throw new Error("--exclude-slice has no repos list");
     sliceRepos = new Set(slice.repos);
     if (insideGitWorkTree(outDir)) throw new Error("--out must be outside any git work tree; the sample and its labels stay private");
     if (existsSync10(outDir) && readdirSync2(outDir).length) throw new Error(`${outDir} is not empty; refusing to overwrite a drawn sample`);
     for (const path4 of excludeSamplePaths) {
-      const bytes2 = readFileSync10(path4);
+      const bytes2 = readFileSync11(path4);
       const prior = JSON.parse(bytes2.toString("utf8"));
       if (!Array.isArray(prior.items) || !prior.items.length) throw new Error(`--exclude-sample ${path4} has no items`);
       for (const item of prior.items) excludedUrls.add(item.pr_url);
-      excludedSamples.push({ sample_sha256: sha2566(bytes2), items: prior.items.length });
+      excludedSamples.push({ sample_sha256: sha2567(bytes2), items: prior.items.length });
     }
   } catch (error) {
     io.writeStderr(`error: ${error.message}
@@ -18830,21 +19169,21 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
   let failures = 0;
   for (const entry2 of development) {
     const [owner, name] = entry2.repo.split("/");
-    const repoDir = join13(cacheRoot, `${owner}__${name}`);
+    const repoDir = join14(cacheRoot, `${owner}__${name}`);
     try {
       const files = ["candidates.jsonl.gz", "corrective.jsonl.gz"];
       for (const file2 of files) {
-        const path4 = join13(repoDir, file2);
+        const path4 = join14(repoDir, file2);
         if (!existsSync10(path4)) throw new Error(`missing ${file2}; run corpus-corrective first`);
-        inputs.push({ repo: entry2.repo, file: file2, sha256: sha2566(readFileSync10(path4)) });
+        inputs.push({ repo: entry2.repo, file: file2, sha256: sha2567(readFileSync11(path4)) });
       }
       units.push(
         ...classifyCalibrationRepo({
           repo: entry2.repo,
           horizonDays: plan.horizon_days,
           szzStrongMinLines: plan.szz_strong_min_lines,
-          candidates: readGzipJsonlMembers(join13(repoDir, files[0])),
-          correctiveRows: readGzipJsonlMembers(join13(repoDir, files[1]))
+          candidates: readGzipJsonlMembers(join14(repoDir, files[0])),
+          correctiveRows: readGzipJsonlMembers(join14(repoDir, files[1]))
         })
       );
     } catch (error) {
@@ -18864,9 +19203,9 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
     procedure: "hok-3269-calibration-sample",
     sampler_version: CALIBRATION_SAMPLER_VERSION,
     plan,
-    plan_sha256: sha2566(planBytes),
-    cohort_manifest_sha256: sha2566(manifestBytes),
-    excluded_slice_sha256: sha2566(sliceBytes),
+    plan_sha256: sha2567(planBytes),
+    cohort_manifest_sha256: sha2567(manifestBytes),
+    excluded_slice_sha256: sha2567(sliceBytes),
     seed,
     inputs,
     cells: sample.cells,
@@ -18877,10 +19216,10 @@ function runCalibrationSample(entries, manifestBytes, cacheRoot, planPath, slice
   mkdirSync6(outDir, { recursive: true, mode: 448 });
   const bytes = Buffer.from(`${JSON.stringify(file, null, 2)}
 `, "utf8");
-  writeFileSync7(join13(outDir, "sample.json"), bytes, { mode: 384, flag: "wx" });
+  writeFileSync7(join14(outDir, "sample.json"), bytes, { mode: 384, flag: "wx" });
   const strata = Object.fromEntries(CALIBRATION_STRATA.map((s) => [s, sample.items.filter((i) => i.stratum === s).length]));
   io.writeStdout(
-    `${JSON.stringify({ sample_sha256: sha2566(bytes), items: sample.items.length, double: sample.items.filter((i) => i.double).length, audit: sample.items.filter((i) => i.audit).length, repos, strata, shortfalls: sample.shortfalls })}
+    `${JSON.stringify({ sample_sha256: sha2567(bytes), items: sample.items.length, double: sample.items.filter((i) => i.double).length, audit: sample.items.filter((i) => i.audit).length, repos, strata, shortfalls: sample.shortfalls })}
 `
   );
   return { exitCode: 0 };
@@ -18890,27 +19229,27 @@ function runCalibrationScore(sampleDir, io) {
   let sheets;
   let topupBack = false;
   try {
-    sample = JSON.parse(readFileSync10(join13(sampleDir, "sample.json"), "utf8"));
+    sample = JSON.parse(readFileSync11(join14(sampleDir, "sample.json"), "utf8"));
     if (sample.procedure !== "hok-3269-calibration-sample") throw new Error(`${sampleDir}/sample.json is not a calibration sample`);
     sheets = {
-      a: readFileSync10(join13(sampleDir, "sheet-a.csv"), "utf8"),
-      b: readFileSync10(join13(sampleDir, "sheet-b.csv"), "utf8"),
-      h: readFileSync10(join13(sampleDir, "sheet-h.csv"), "utf8")
+      a: readFileSync11(join14(sampleDir, "sheet-a.csv"), "utf8"),
+      b: readFileSync11(join14(sampleDir, "sheet-b.csv"), "utf8"),
+      h: readFileSync11(join14(sampleDir, "sheet-h.csv"), "utf8")
     };
-    const topup = join13(sampleDir, TOPUP_SHEET);
+    const topup = join14(sampleDir, TOPUP_SHEET);
     topupBack = existsSync10(topup);
-    if (topupBack) sheets.h = appendSheetRows(sheets.h, readFileSync10(topup, "utf8"));
+    if (topupBack) sheets.h = appendSheetRows(sheets.h, readFileSync11(topup, "utf8"));
   } catch (error) {
     io.writeStderr(`error: ${error.message}
 `);
     return { exitCode: 2 };
   }
   let auditCheck;
-  const goldPath = join13(sampleDir, "gold.json");
+  const goldPath = join14(sampleDir, "gold.json");
   if (existsSync10(goldPath)) {
     try {
       const pending = new Set(topupBack ? [] : (sample.audit_topups ?? []).flatMap((t) => t.gold_item_ids));
-      const hidden = parseGoldSet(JSON.parse(readFileSync10(goldPath, "utf8"))).items.filter((g) => g.use === "hidden" && !pending.has(g.item_id));
+      const hidden = parseGoldSet(JSON.parse(readFileSync11(goldPath, "utf8"))).items.filter((g) => g.use === "hidden" && !pending.has(g.item_id));
       const split = splitGoldRows(sheets.h, new Set(hidden.map((g) => g.item_id)));
       auditCheck = scoreGold(split.gold, hidden, GOLD_PASS_SHARE.hidden);
       sheets.h = split.rest;
@@ -18931,30 +19270,30 @@ function runCalibrationScore(sampleDir, io) {
     return { exitCode: 2 };
   }
   const run = scoreCalibrationRun({ plan: sample.plan, items: sample.items, cells: sample.cells, sheets: { a: a.labels, b: b.labels, h: h.labels }, seed: sample.seed });
-  writeFileSync7(join13(sampleDir, "calibration-results.json"), `${JSON.stringify({ sample_plan_sha256: sample.plan_sha256, ...run, ...auditCheck && { audit_check: auditCheck } }, null, 2)}
+  writeFileSync7(join14(sampleDir, "calibration-results.json"), `${JSON.stringify({ sample_plan_sha256: sample.plan_sha256, ...run, ...auditCheck && { audit_check: auditCheck } }, null, 2)}
 `, { mode: 384 });
-  writeFileSync7(join13(sampleDir, "calibration-table.md"), renderCalibrationMarkdown(run, auditCheck), { mode: 384 });
+  writeFileSync7(join14(sampleDir, "calibration-table.md"), renderCalibrationMarkdown(run, auditCheck), { mode: 384 });
   io.writeStdout(
-    `${JSON.stringify({ items: run.model.items, model_unlabelled: run.model.unlabelled, audit_unlabelled: run.human.unlabelled, models_stand_in: run.models_stand_in, chosen_definition: run.chosen_definition, ...auditCheck && { audit_check: { correct: auditCheck.correct, items: auditCheck.items, passed: auditCheck.passed } }, table: join13(sampleDir, "calibration-table.md") })}
+    `${JSON.stringify({ items: run.model.items, model_unlabelled: run.model.unlabelled, audit_unlabelled: run.human.unlabelled, models_stand_in: run.models_stand_in, chosen_definition: run.chosen_definition, ...auditCheck && { audit_check: { correct: auditCheck.correct, items: auditCheck.items, passed: auditCheck.passed } }, table: join14(sampleDir, "calibration-table.md") })}
 `
   );
   return { exitCode: 0 };
 }
 function runCalibrationGold(sampleDir, goldPath, io) {
   try {
-    const sample = JSON.parse(readFileSync10(join13(sampleDir, "sample.json"), "utf8"));
+    const sample = JSON.parse(readFileSync11(join14(sampleDir, "sample.json"), "utf8"));
     if (sample.procedure !== "hok-3269-calibration-sample") throw new Error(`${sampleDir}/sample.json is not a calibration sample`);
-    const goldBytes = readFileSync10(goldPath);
+    const goldBytes = readFileSync11(goldPath);
     const hidden = parseGoldSet(JSON.parse(goldBytes.toString("utf8"))).items.filter((g) => g.use === "hidden");
     if (!hidden.length) throw new Error("the gold set has no hidden items");
     const sampleIds = new Set(sample.items.map((i) => i.item_id));
     const clash = hidden.find((g) => sampleIds.has(g.item_id));
     if (clash) throw new Error(`${clash.item_id}: collides with a sample item ID`);
-    const sheetPath = join13(sampleDir, "sheet-h.csv");
-    const sheet = insertGoldRows(readFileSync10(sheetPath, "utf8"), hidden, sample.seed);
-    writeFileSync7(join13(sampleDir, "gold.json"), goldBytes, { mode: 384, flag: "wx" });
+    const sheetPath = join14(sampleDir, "sheet-h.csv");
+    const sheet = insertGoldRows(readFileSync11(sheetPath, "utf8"), hidden, sample.seed);
+    writeFileSync7(join14(sampleDir, "gold.json"), goldBytes, { mode: 384, flag: "wx" });
     writeFileSync7(sheetPath, sheet, { mode: 384 });
-    io.writeStdout(`${JSON.stringify({ hidden: hidden.length, sheet_rows: parseCsv(sheet).length - 1, gold_sha256: createHash12("sha256").update(goldBytes).digest("hex") })}
+    io.writeStdout(`${JSON.stringify({ hidden: hidden.length, sheet_rows: parseCsv(sheet).length - 1, gold_sha256: createHash13("sha256").update(goldBytes).digest("hex") })}
 `);
     return { exitCode: 0 };
   } catch (error) {
@@ -18974,11 +19313,11 @@ function appendSheetRows(sheet, extra) {
 var TOPUP_PLAN_FIELDS = /* @__PURE__ */ new Set(["plan_version", "human_audit_share_by_stratum", "pick_needs_human_precision"]);
 function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
   try {
-    const sha2566 = (bytes2) => createHash12("sha256").update(bytes2).digest("hex");
-    const samplePath = join13(sampleDir, "sample.json");
-    const sample = JSON.parse(readFileSync10(samplePath, "utf8"));
+    const sha2567 = (bytes2) => createHash13("sha256").update(bytes2).digest("hex");
+    const samplePath = join14(sampleDir, "sample.json");
+    const sample = JSON.parse(readFileSync11(samplePath, "utf8"));
     if (sample.procedure !== "hok-3269-calibration-sample") throw new Error(`${sampleDir}/sample.json is not a calibration sample`);
-    const planBytes = readFileSync10(planPath);
+    const planBytes = readFileSync11(planPath);
     const plan = parseCalibrationPlan(JSON.parse(planBytes.toString("utf8")));
     if (plan.plan_version === sample.plan.plan_version) throw new Error(`the sample is already on plan ${plan.plan_version}`);
     const fields = /* @__PURE__ */ new Set([...Object.keys(plan), ...Object.keys(sample.plan)]);
@@ -18991,10 +19330,10 @@ function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
     const items = extendAudit(sample.items, plan, sample.seed);
     const added = items.filter((i, n) => i.audit && !sample.items[n].audit);
     if (!added.length) throw new Error("the new plan audits no item that was not already audited");
-    const goldBytes = readFileSync10(goldPath);
+    const goldBytes = readFileSync11(goldPath);
     const gold = parseGoldSet(JSON.parse(goldBytes.toString("utf8")));
-    const priorGoldPath = join13(sampleDir, "gold.json");
-    const prior = existsSync10(priorGoldPath) ? parseGoldSet(JSON.parse(readFileSync10(priorGoldPath, "utf8"))) : void 0;
+    const priorGoldPath = join14(sampleDir, "gold.json");
+    const prior = existsSync10(priorGoldPath) ? parseGoldSet(JSON.parse(readFileSync11(priorGoldPath, "utf8"))) : void 0;
     const priorIds = new Set(prior?.items.map((g) => g.item_id) ?? []);
     for (const g of prior?.items ?? []) {
       const same = gold.items.find((x) => x.item_id === g.item_id);
@@ -19007,18 +19346,18 @@ function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
     const sampleUrls = new Set(sample.items.map((i) => i.pr_url));
     const clash = hidden.find((g) => sampleIds.has(g.item_id) || sampleUrls.has(g.pr_url));
     if (clash) throw new Error(`${clash.item_id}: collides with a sample item`);
-    const evidence3 = readJsonl2(join13(sampleDir, "evidence.jsonl"));
+    const evidence3 = readJsonl2(join14(sampleDir, "evidence.jsonl"));
     const related = new Map([...evidence3].map((e) => [e.item_id, e.related.map((r) => r.url)]));
     const sheet = insertGoldRows(renderLabelSheet(added, related), hidden, sample.seed);
     const tag = (v) => v.replace(/[^0-9A-Za-z.]/g, "_");
-    const blankPath = join13(sampleDir, "sheet-h-topup.blank.csv");
+    const blankPath = join14(sampleDir, "sheet-h-topup.blank.csv");
     writeFileSync7(blankPath, sheet, { mode: 384, flag: "wx" });
-    writeFileSync7(join13(sampleDir, `sample.plan-${tag(sample.plan.plan_version)}.json`), readFileSync10(samplePath), { mode: 384, flag: "wx" });
-    if (prior) writeFileSync7(join13(sampleDir, `gold.${tag(prior.gold_version)}.json`), readFileSync10(priorGoldPath), { mode: 384, flag: "wx" });
+    writeFileSync7(join14(sampleDir, `sample.plan-${tag(sample.plan.plan_version)}.json`), readFileSync11(samplePath), { mode: 384, flag: "wx" });
+    if (prior) writeFileSync7(join14(sampleDir, `gold.${tag(prior.gold_version)}.json`), readFileSync11(priorGoldPath), { mode: 384, flag: "wx" });
     const next = {
       ...sample,
       plan,
-      plan_sha256: sha2566(planBytes),
+      plan_sha256: sha2567(planBytes),
       items,
       audit_topups: [...sample.audit_topups ?? [], { plan_version: plan.plan_version, from_plan_version: sample.plan.plan_version, added: added.length, gold_item_ids: hidden.map((g) => g.item_id), at: (/* @__PURE__ */ new Date()).toISOString() }]
     };
@@ -19028,7 +19367,7 @@ function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
     writeFileSync7(priorGoldPath, goldBytes, { mode: 384 });
     const strata = Object.fromEntries(CALIBRATION_STRATA.map((s) => [s, added.filter((i) => i.stratum === s).length]).filter(([, n]) => n > 0));
     io.writeStdout(
-      `${JSON.stringify({ added: added.length, added_by_stratum: strata, hidden: hidden.length, sheet_rows: added.length + hidden.length, sheet: blankPath, sample_sha256: sha2566(bytes), gold_sha256: sha2566(goldBytes) })}
+      `${JSON.stringify({ added: added.length, added_by_stratum: strata, hidden: hidden.length, sheet_rows: added.length + hidden.length, sheet: blankPath, sample_sha256: sha2567(bytes), gold_sha256: sha2567(goldBytes) })}
 `
     );
     return { exitCode: 0 };
@@ -19040,14 +19379,14 @@ function runCalibrationTopup(sampleDir, planPath, goldPath, io) {
 }
 function runCalibrationScreen(goldPath, out, sheetPath, io) {
   try {
-    const screening = parseGoldSet(JSON.parse(readFileSync10(goldPath, "utf8"))).items.filter((g) => g.use === "screening");
+    const screening = parseGoldSet(JSON.parse(readFileSync11(goldPath, "utf8"))).items.filter((g) => g.use === "screening");
     if (!screening.length) throw new Error("the gold set has no screening items");
     if (out) {
       writeFileSync7(out, renderGoldSheet(screening), { flag: "wx" });
       io.writeStdout(`${JSON.stringify({ screening: screening.length, sheet: out })}
 `);
     } else {
-      io.writeStdout(`${JSON.stringify(scoreGold(readFileSync10(sheetPath, "utf8"), screening, GOLD_PASS_SHARE.screening), null, 2)}
+      io.writeStdout(`${JSON.stringify(scoreGold(readFileSync11(sheetPath, "utf8"), screening, GOLD_PASS_SHARE.screening), null, 2)}
 `);
     }
     return { exitCode: 0 };
@@ -19060,9 +19399,9 @@ function runCalibrationScreen(goldPath, out, sheetPath, io) {
 function runCalibrationEvidence(cacheRoot, sampleDir, io, log) {
   let sample;
   try {
-    sample = JSON.parse(readFileSync10(join13(sampleDir, "sample.json"), "utf8"));
+    sample = JSON.parse(readFileSync11(join14(sampleDir, "sample.json"), "utf8"));
     if (sample.procedure !== "hok-3269-calibration-sample") throw new Error(`${sampleDir}/sample.json is not a calibration sample`);
-    for (const file of ["evidence.jsonl", "sheet-h.csv"]) if (existsSync10(join13(sampleDir, file))) throw new Error(`${file} exists; refusing to overwrite`);
+    for (const file of ["evidence.jsonl", "sheet-h.csv"]) if (existsSync10(join14(sampleDir, file))) throw new Error(`${file} exists; refusing to overwrite`);
   } catch (error) {
     io.writeStderr(`error: ${error.message}
 `);
@@ -19071,14 +19410,14 @@ function runCalibrationEvidence(cacheRoot, sampleDir, io, log) {
   const evidence3 = [];
   let failures = 0;
   for (const repo of [...new Set(sample.items.map((i) => i.repo))].sort()) {
-    const repoDir = join13(cacheRoot, repo.replace("/", "__"));
+    const repoDir = join14(cacheRoot, repo.replace("/", "__"));
     try {
-      const { branch } = JSON.parse(readFileSync10(join13(repoDir, "enumeration.json"), "utf8"));
-      const records = [...readJsonl2(join13(repoDir, "prs.jsonl")), ...existsSync10(join13(repoDir, "fix-prs.jsonl")) ? readJsonl2(join13(repoDir, "fix-prs.jsonl")) : []];
+      const { branch } = JSON.parse(readFileSync11(join14(repoDir, "enumeration.json"), "utf8"));
+      const records = [...readJsonl2(join14(repoDir, "prs.jsonl")), ...existsSync10(join14(repoDir, "fix-prs.jsonl")) ? readJsonl2(join14(repoDir, "fix-prs.jsonl")) : []];
       const prs = new Map(records.map((r) => [r.pr_url, r]));
       const bySha = /* @__PURE__ */ new Map();
       for (const r of records) for (const sha2 of [r.merge_sha, r.landed_sha, ...r.relanded_merge_shas ?? []]) if (!bySha.has(sha2)) bySha.set(sha2, r);
-      const gitDir = join13(repoDir, "repo.git");
+      const gitDir = join14(repoDir, "repo.git");
       const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
       for (const item of sample.items.filter((i) => i.repo === repo)) evidence3.push(buildItemEvidence(item, { branch, horizonDays: sample.plan.horizon_days, prs, bySha }, runGit3));
     } catch (error) {
@@ -19089,10 +19428,10 @@ function runCalibrationEvidence(cacheRoot, sampleDir, io, log) {
   if (failures) return { exitCode: 3 };
   const order = new Map(sample.items.map((i, n) => [i.item_id, n]));
   evidence3.sort((x, y) => order.get(x.item_id) - order.get(y.item_id));
-  writeJsonl(join13(sampleDir, "evidence.jsonl"), evidence3);
-  chmodSync(join13(sampleDir, "evidence.jsonl"), 384);
+  writeJsonl(join14(sampleDir, "evidence.jsonl"), evidence3);
+  chmodSync(join14(sampleDir, "evidence.jsonl"), 384);
   const related = new Map(evidence3.map((e) => [e.item_id, e.related.map((r) => r.url)]));
-  writeFileSync7(join13(sampleDir, "sheet-h.csv"), renderLabelSheet(sample.items.filter((i) => i.audit), related), { mode: 384, flag: "wx" });
+  writeFileSync7(join14(sampleDir, "sheet-h.csv"), renderLabelSheet(sample.items.filter((i) => i.audit), related), { mode: 384, flag: "wx" });
   const truncated = evidence3.reduce((n, e) => n + Number(e.original.diff_truncated) + e.fixes.filter((f) => f.diff_truncated).length, 0);
   io.writeStdout(`${JSON.stringify({ items: evidence3.length, audit: sample.items.filter((i) => i.audit).length, diffs_truncated: truncated, with_related: evidence3.filter((e) => e.related.length).length })}
 `);
@@ -19100,42 +19439,42 @@ function runCalibrationEvidence(cacheRoot, sampleDir, io, log) {
 }
 
 // src/example-reports/cli.ts
-import { execFileSync as execFileSync3, spawnSync as spawnSync3 } from "node:child_process";
-import { createHash as createHash15 } from "node:crypto";
-import { existsSync as existsSync14, readFileSync as readFileSync14, writeFileSync as writeFileSync10 } from "node:fs";
-import { dirname as dirname4, join as join17, resolve as resolve8 } from "node:path";
+import { execFileSync as execFileSync4, spawnSync as spawnSync3 } from "node:child_process";
+import { createHash as createHash16 } from "node:crypto";
+import { existsSync as existsSync14, readFileSync as readFileSync15, writeFileSync as writeFileSync10 } from "node:fs";
+import { dirname as dirname4, join as join18, resolve as resolve8 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { parseArgs as parseArgs6 } from "node:util";
 
 // src/example-reports/batch.ts
-import { existsSync as existsSync12, mkdirSync as mkdirSync8, readFileSync as readFileSync12, writeFileSync as writeFileSync9 } from "node:fs";
-import { join as join15 } from "node:path";
+import { existsSync as existsSync12, mkdirSync as mkdirSync8, readFileSync as readFileSync13, writeFileSync as writeFileSync9 } from "node:fs";
+import { join as join16 } from "node:path";
 
 // src/example-reports/review.ts
 import { isDeepStrictEqual } from "node:util";
 
 // src/scored-report/run.ts
-import { createHash as createHash14 } from "node:crypto";
+import { createHash as createHash15 } from "node:crypto";
 import {
   existsSync as existsSync11,
   readdirSync as readdirSync3,
   mkdirSync as mkdirSync7,
-  readFileSync as readFileSync11,
+  readFileSync as readFileSync12,
   writeFileSync as writeFileSync8
 } from "node:fs";
-import { join as join14 } from "node:path";
+import { join as join15 } from "node:path";
 
 // src/repo-identity.ts
-import { createHash as createHash13 } from "node:crypto";
+import { createHash as createHash14 } from "node:crypto";
 var repoKey = (repo) => repo.trim().toLowerCase();
 function hashRepo(salt, repo) {
-  return createHash13("sha256").update(salt).update("\0").update(repoKey(repo)).digest("hex");
+  return createHash14("sha256").update(salt).update("\0").update(repoKey(repo)).digest("hex");
 }
 var isRepoDatabaseId = (id2) => typeof id2 === "number" && Number.isSafeInteger(id2) && id2 > 0;
 function hashRepoId(salt, databaseId) {
   if (!isRepoDatabaseId(databaseId))
     throw new TypeError("hashRepoId: not a repository ID");
-  return createHash13("sha256").update(salt).update("\0").update(`github-repo-id:${databaseId}`).digest("hex");
+  return createHash14("sha256").update(salt).update("\0").update(`github-repo-id:${databaseId}`).digest("hex");
 }
 
 // src/scored-report/run.ts
@@ -19159,7 +19498,7 @@ var SCORED_REPORT_DEFAULTS = Object.freeze({
   /** What `hokusai-scan report-scored` uses: the window ends one horizon before the clock. */
   minAgeDays: SCORED_REPORT_HORIZON_DAYS
 });
-var DAY_MS5 = 864e5;
+var DAY_MS6 = 864e5;
 var REPO2 = /^[A-Za-z0-9-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
 var ScoredReportRefusal = class extends Error {
   constructor(code, message) {
@@ -19170,17 +19509,17 @@ var ScoredReportRefusal = class extends Error {
   code;
 };
 var scoredReportPaths = (outDir, repo) => {
-  const corpus = join14(outDir, "corpus");
+  const corpus = join15(outDir, "corpus");
   return {
-    state: join14(outDir, "scored-report-state.json"),
-    manifest: join14(outDir, "manifest.json"),
+    state: join15(outDir, "scored-report-state.json"),
+    manifest: join15(outDir, "manifest.json"),
     corpus,
-    repoDir: join14(corpus, repo.replace("/", "__")),
-    scoreCache: join14(outDir, "score-cache"),
-    scores: join14(outDir, "scores.json"),
-    report: join14(outDir, "report.json"),
+    repoDir: join15(corpus, repo.replace("/", "__")),
+    scoreCache: join15(outDir, "score-cache"),
+    scores: join15(outDir, "scores.json"),
+    report: join15(outDir, "report.json"),
     /** One file per step, `<step>.log`: the step's whole stderr, every run appended. */
-    logs: join14(outDir, "logs")
+    logs: join15(outDir, "logs")
   };
 };
 function scoredReportWindow(asOf, plan) {
@@ -19269,7 +19608,7 @@ function scoredReportScanArgs(input) {
     "--wait-on-rate-limit"
   ];
 }
-var sha256File = (path4) => createHash14("sha256").update(readFileSync11(path4)).digest("hex");
+var sha256File = (path4) => createHash15("sha256").update(readFileSync12(path4)).digest("hex");
 function runScoredReport(opts, deps) {
   const repo = opts.repo;
   if (!REPO2.test(repo))
@@ -19321,7 +19660,7 @@ function runScoredReport(opts, deps) {
     target: SCORED_REPORT_TARGET,
     horizon_days: SCORED_REPORT_HORIZON_DAYS
   };
-  const state2 = existsSync11(paths.state) ? JSON.parse(readFileSync11(paths.state, "utf8")) : {
+  const state2 = existsSync11(paths.state) ? JSON.parse(readFileSync12(paths.state, "utf8")) : {
     version: SCORED_REPORT_VERSION,
     repo,
     as_of: asOf,
@@ -19364,7 +19703,7 @@ function runScoredReport(opts, deps) {
         );
       let bytes;
       try {
-        bytes = readFileSync11(opts.consent, "utf8");
+        bytes = readFileSync12(opts.consent, "utf8");
       } catch {
         throw new ScoredReportRefusal(
           "consent_invalid",
@@ -19373,11 +19712,11 @@ function runScoredReport(opts, deps) {
       }
       checkConsentRecord(repo, bytes);
     }
-    const until = new Date(asOfMs - minAgeDays * DAY_MS5);
+    const until = new Date(asOfMs - minAgeDays * DAY_MS6);
     const chosen = state2.plan ? { days: state2.plan.lookback_days, prs: state2.plan.merged_prs_in_window } : chooseLookback(
       lookbackDays,
       maxPrs,
-      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS5), until),
+      (days) => deps.countMergedPrs(repo, new Date(asOfMs - days * DAY_MS6), until),
       minAgeDays + 1
     );
     if (chosen.days < lookbackDays)
@@ -19385,7 +19724,7 @@ function runScoredReport(opts, deps) {
         `window shortened to start ${chosen.days} days back: from ${lookbackDays} days back it holds more than ${maxPrs} merged PRs`
       );
     const manifest = oneRepoManifest(repo, {
-      from: new Date(asOfMs - chosen.days * DAY_MS5),
+      from: new Date(asOfMs - chosen.days * DAY_MS6),
       until
     });
     writeFileSync8(paths.manifest, `${JSON.stringify(manifest, null, 2)}
@@ -19432,22 +19771,22 @@ function runScoredReport(opts, deps) {
     [
       "enumerate",
       ["corpus-enumerate", ...corpusArgs],
-      join14(paths.repoDir, "enumeration.json")
+      join15(paths.repoDir, "enumeration.json")
     ],
     [
       "backfill",
       ["corpus-backfill", ...corpusArgs],
-      join14(paths.repoDir, "repo.git")
+      join15(paths.repoDir, "repo.git")
     ],
     ["ci", features("ci"), paths.repoDir],
-    ["evidence", features("evidence"), join14(paths.repoDir, "feature-evidence")],
-    ["timeline", features("timeline"), join14(paths.repoDir, "feature-evidence")],
-    ["extract", features("extract"), join14(paths.repoDir, "features.jsonl.gz")]
+    ["evidence", features("evidence"), join15(paths.repoDir, "feature-evidence")],
+    ["timeline", features("timeline"), join15(paths.repoDir, "feature-evidence")],
+    ["extract", features("extract"), join15(paths.repoDir, "features.jsonl.gz")]
   ];
   const run = (step, output, exec, partialOn = null) => {
     deps.log(`${step} ${repo}`);
     const started = deps.now();
-    const result2 = exec(join14(paths.logs, `${step}.log`));
+    const result2 = exec(join15(paths.logs, `${step}.log`));
     const status = result2.exitCode === 0 && existsSync11(output) ? "done" : result2.exitCode === partialOn ? "partial" : "failed";
     state2.steps[step] = {
       status,
@@ -19472,7 +19811,7 @@ function runScoredReport(opts, deps) {
   if (!finished("score", paths.scores)) {
     const readHeader = () => {
       if (!existsSync11(paths.scores)) return null;
-      const file = JSON.parse(readFileSync11(paths.scores, "utf8"));
+      const file = JSON.parse(readFileSync12(paths.scores, "utf8"));
       return { header: file.header, rows: file.rows.length };
     };
     const hasCache = existsSync11(paths.scoreCache) && readdirSync3(paths.scoreCache).length > 0;
@@ -19551,7 +19890,7 @@ function runScoredReport(opts, deps) {
       exclusionArgs: opts.exclusionArgs,
       out: paths.report,
       // A scan of 2,000 PRs takes minutes of GitHub calls: a failed one resumes.
-      stateDir: join14(opts.outDir, "scan-state")
+      stateDir: join15(opts.outDir, "scan-state")
     });
     if (run("report", paths.report, (log) => deps.runCli(args, log)) !== "done")
       return { exitCode: 1, state: state2 };
@@ -19596,9 +19935,9 @@ var HARD_COPY_RULES = [
 var SOFT_COPY_RULES = [
   { rule: "judgement_word", pattern: /\b(?:judg\w*|grad(?:e|es|ed|ing)|evaluat\w*|verdict)\b/gi }
 ];
-function findAll(text, rules) {
+function findAll(text, rules2) {
   const out = [];
-  for (const { rule, pattern } of rules) for (const m of text.matchAll(pattern)) out.push({ rule, match: m[0] });
+  for (const { rule, pattern } of rules2) for (const m of text.matchAll(pattern)) out.push({ rule, match: m[0] });
   return out;
 }
 function checkCopy(text) {
@@ -19855,9 +20194,9 @@ var EXAMPLE_BATCH_VERSION = "0.2.0";
 var repoSlug = (repo) => repo.replace("/", "__");
 function runExampleBatch(opts, deps) {
   mkdirSync8(opts.outDir, { recursive: true });
-  const statePath = join15(opts.outDir, "batch-state.json");
-  const runPath = join15(opts.outDir, "run.json");
-  const state2 = existsSync12(statePath) ? JSON.parse(readFileSync12(statePath, "utf8")) : { batch_version: EXAMPLE_BATCH_VERSION, batch: opts.batch, as_of: opts.asOf, repos: {} };
+  const statePath = join16(opts.outDir, "batch-state.json");
+  const runPath = join16(opts.outDir, "run.json");
+  const state2 = existsSync12(statePath) ? JSON.parse(readFileSync13(statePath, "utf8")) : { batch_version: EXAMPLE_BATCH_VERSION, batch: opts.batch, as_of: opts.asOf, repos: {} };
   if (state2.batch !== opts.batch || state2.as_of !== opts.asOf) {
     throw new Error(`${statePath} belongs to batch ${state2.batch} as of ${state2.as_of}; use a new --out for ${opts.batch} as of ${opts.asOf}`);
   }
@@ -19878,14 +20217,14 @@ function runExampleBatch(opts, deps) {
       save();
       continue;
     }
-    const dir = join15(opts.outDir, repoSlug(repo));
+    const dir = join16(opts.outDir, repoSlug(repo));
     mkdirSync8(dir, { recursive: true });
-    const paths = { scan: join15(dir, "report.json"), rescan: join15(dir, "rescan.json"), review: join15(dir, "review.json") };
+    const paths = { scan: join16(dir, "report.json"), rescan: join16(dir, "rescan.json"), review: join16(dir, "review.json") };
     let scored;
     if (deps.runScore) {
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`score ${repo}`);
-      const outcome2 = deps.runScore(repo, opts.asOf, join15(dir, "scored"), opts.force === true);
+      const outcome2 = deps.runScore(repo, opts.asOf, join16(dir, "scored"), opts.force === true);
       const previous = rs.steps.score?.scores_sha256;
       const sha2 = outcome2.scored?.scoresSha256;
       rs.steps.score = { status: outcome2.status, wall_ms: outcome2.wallMs, cost_usd: outcome2.costUsd, ...sha2 ? { scores_sha256: sha2 } : {}, at: stamp(), ...outcome2.detail ? { detail: outcome2.detail.slice(-400) } : {} };
@@ -19909,18 +20248,18 @@ function runExampleBatch(opts, deps) {
       waitForRateLimit(deps, opts.minRateRemaining ?? 500);
       deps.log(`${step} ${repo}`);
       const started = deps.now();
-      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored, { stateDir: join15(dir, `${step}-state`), logPath: join15(dir, "logs", `${step}.log`) });
+      const result2 = deps.runScan(repo, opts.asOf, paths[step], scored, { stateDir: join16(dir, `${step}-state`), logPath: join16(dir, "logs", `${step}.log`) });
       const ok = result2.exitCode === 0 && existsSync12(paths[step]);
       rs.steps[step] = { status: ok ? "done" : "failed", wall_ms: deps.now() - started, exit_code: result2.exitCode, at: stamp(), ...ok ? {} : { detail: result2.stderrTail.slice(-400) } };
       save();
       if (!ok) break;
     }
-    const pagePath = join15(dir, "report.html");
-    const pageText = existsSync12(pagePath) ? htmlToText(readFileSync12(pagePath, "utf8")) : void 0;
+    const pagePath = join16(dir, "report.html");
+    const pageText = existsSync12(pagePath) ? htmlToText(readFileSync13(pagePath, "utf8")) : void 0;
     rs.steps.render = pageText === void 0 ? { status: "unavailable", detail: "no staged report.html saved", at: stamp() } : { status: "done", at: stamp() };
     if (rs.steps.scan?.status === "done") {
       const started = deps.now();
-      const read = (p) => existsSync12(p) ? JSON.parse(readFileSync12(p, "utf8")) : void 0;
+      const read = (p) => existsSync12(p) ? JSON.parse(readFileSync13(p, "utf8")) : void 0;
       const review = reviewExampleReport({
         report: read(paths.scan),
         rescan: read(paths.rescan),
@@ -19953,9 +20292,9 @@ function waitForRateLimit(deps, minRemaining) {
 }
 
 // src/scored-report/cli.ts
-import { execFileSync as execFileSync2, spawnSync as spawnSync2 } from "node:child_process";
-import { appendFileSync, existsSync as existsSync13, mkdirSync as mkdirSync9, readFileSync as readFileSync13 } from "node:fs";
-import { dirname as dirname3, join as join16, resolve as resolve7 } from "node:path";
+import { execFileSync as execFileSync3, spawnSync as spawnSync2 } from "node:child_process";
+import { appendFileSync, existsSync as existsSync13, mkdirSync as mkdirSync9, readFileSync as readFileSync14 } from "node:fs";
+import { dirname as dirname3, join as join17, resolve as resolve7 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs as parseArgs5 } from "node:util";
 
@@ -20063,13 +20402,13 @@ function loadExclusionLists(manifests, hashes) {
   const args = [];
   for (const path4 of manifests) {
     exclusion.addCorpusManifest(
-      JSON.parse(readFileSync13(path4, "utf8"))
+      JSON.parse(readFileSync14(path4, "utf8"))
     );
     args.push("--exclude-corpus-manifest", path4);
   }
   if (hashes) {
     exclusion.addHashedList(
-      JSON.parse(readFileSync13(hashes, "utf8"))
+      JSON.parse(readFileSync14(hashes, "utf8"))
     );
     args.push("--exclude-hashes", hashes);
   }
@@ -20081,13 +20420,13 @@ function defaultScoredReportDeps(input) {
   const env = { ...input.env };
   if (!env.GITHUB_TOKEN) {
     try {
-      env.GITHUB_TOKEN = execFileSync2("gh", ["auth", "token"], {
+      env.GITHUB_TOKEN = execFileSync3("gh", ["auth", "token"], {
         encoding: "utf8"
       }).trim();
     } catch {
     }
   }
-  const venv = join16(input.pipelineDir, "venv", "bin", "python");
+  const venv = join17(input.pipelineDir, "venv", "bin", "python");
   const python = input.python ?? (existsSync13(venv) ? venv : "python3");
   const spawn = (command, args, cwd, timeout = STEP_TIMEOUT_MS, logPath) => {
     const r = spawnSync2(command, [...args], {
@@ -20102,7 +20441,7 @@ function defaultScoredReportDeps(input) {
       return { exitCode: 1, stderrTail: `did not finish: ${r.error.message}` };
     return { exitCode: r.status ?? 1, stderrTail: tail(r.stderr) };
   };
-  const gh = (args) => execFileSync2("gh", args, {
+  const gh = (args) => execFileSync3("gh", args, {
     encoding: "utf8",
     env,
     stdio: ["ignore", "pipe", "pipe"]
@@ -20128,7 +20467,7 @@ function defaultScoredReportDeps(input) {
     runScorer: (args, logPath) => spawn(
       python,
       [
-        join16(input.pipelineDir, "scripts", "arbiter", "rework_risk.py"),
+        join17(input.pipelineDir, "scripts", "arbiter", "rework_risk.py"),
         "score",
         ...args
       ],
@@ -20174,7 +20513,7 @@ function runScoredReportCli(command, argv, io) {
     );
   if (!existsSync13(model))
     return fail2("--model must point to the fitted model file");
-  if (!existsSync13(join16(pipelineDir, "scripts", "arbiter", "rework_risk.py")))
+  if (!existsSync13(join17(pipelineDir, "scripts", "arbiter", "rework_risk.py")))
     return fail2(
       "--pipeline-dir must be a hokusai-data-pipeline checkout with scripts/arbiter/rework_risk.py"
     );
@@ -20226,7 +20565,7 @@ function runScoredReportCli(command, argv, io) {
       io.writeStderr(
         `error: step ${failed[0]} failed${failed[1].detail ? `:
 ${failed[1].detail}` : ""}
-full output: ${join16(scoredReportPaths(outDir, repo).logs, `${failed[0]}.log`)}
+full output: ${join17(scoredReportPaths(outDir, repo).logs, `${failed[0]}.log`)}
 `
       );
     io.writeStdout(
@@ -20267,8 +20606,8 @@ var OPTIONS3 = {
   "max-prs": { type: "string" },
   "cap-usd-for": { type: "string", multiple: true }
 };
-var sha256File2 = (p) => createHash15("sha256").update(readFileSync14(p)).digest("hex");
-var readJson = (p) => JSON.parse(readFileSync14(p, "utf8"));
+var sha256File2 = (p) => createHash16("sha256").update(readFileSync15(p)).digest("hex");
+var readJson = (p) => JSON.parse(readFileSync15(p, "utf8"));
 function loadExclusion(manifest, manifestPath) {
   const ex = new TrainingExclusion();
   let root = dirname4(manifestPath);
@@ -20314,11 +20653,11 @@ function runExampleCli(command, argv, io) {
     const result2 = reviewExampleReport({
       report,
       ...repoVisibility ? { repoVisibility } : {},
-      ...consentPath ? { consentRecord: readFileSync14(consentPath, "utf8") } : {},
+      ...consentPath ? { consentRecord: readFileSync15(consentPath, "utf8") } : {},
       expectedRepo: values.repo,
       exclusion,
       ...rescanPath ? { rescan: readJson(rescanPath) } : {},
-      ...pagePath ? { pageText: htmlToText(readFileSync14(pagePath, "utf8")) } : {},
+      ...pagePath ? { pageText: htmlToText(readFileSync15(pagePath, "utf8")) } : {},
       expectedVersions: { scanner: SCAN_VERSION }
     });
     const out = `${JSON.stringify(result2, null, 2)}
@@ -20360,7 +20699,7 @@ function runExampleCli(command, argv, io) {
     capFor.set(match[1].toLowerCase(), Number(match[2]));
   }
   const capOf = (repo) => capFor.get(repo.toLowerCase()) ?? scoring.capUsd;
-  if (scoring && (!existsSync14(scoring.model) || !existsSync14(join17(scoring.pipelineDir, "scripts", "arbiter", "rework_risk.py")) || !Number.isFinite(scoring.capUsd) || scoring.capUsd < 0)) {
+  if (scoring && (!existsSync14(scoring.model) || !existsSync14(join18(scoring.pipelineDir, "scripts", "arbiter", "rework_risk.py")) || !Number.isFinite(scoring.capUsd) || scoring.capUsd < 0)) {
     io.writeStderr("error: --model must be the fitted model file, --pipeline-dir a hokusai-data-pipeline checkout, and --cap-usd a number of dollars\n");
     return { exitCode: 2 };
   }
@@ -20377,7 +20716,7 @@ function runExampleCli(command, argv, io) {
   const env = { ...io.env };
   if (!env.GITHUB_TOKEN) {
     try {
-      env.GITHUB_TOKEN = execFileSync3("gh", ["auth", "token"], { encoding: "utf8" }).trim();
+      env.GITHUB_TOKEN = execFileSync4("gh", ["auth", "token"], { encoding: "utf8" }).trim();
     } catch {
     }
   }
@@ -20436,7 +20775,7 @@ function runExampleCli(command, argv, io) {
       } : {},
       rateLimit: () => {
         try {
-          const raw = execFileSync3("gh", ["api", "rate_limit"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+          const raw = execFileSync4("gh", ["api", "rate_limit"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
           const r = JSON.parse(raw).resources;
           const tight = [r.core, r.graphql].sort((a, b) => a.remaining - b.remaining)[0];
           return { remaining: tight.remaining, resetAt: tight.reset * 1e3 };
@@ -20461,7 +20800,7 @@ function runExampleCli(command, argv, io) {
 function githubRepoVisibility(repo, env) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === ".."))
     throw new Error("expected a GitHub owner/name");
-  const visibility = execFileSync3("gh", ["api", `repos/${repo}`, "--jq", ".visibility"], {
+  const visibility = execFileSync4("gh", ["api", `repos/${repo}`, "--jq", ".visibility"], {
     env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
@@ -20473,13 +20812,13 @@ function githubRepoVisibility(repo, env) {
 }
 
 // src/example-reports/publish.ts
-import { createHash as createHash16 } from "node:crypto";
-import { readFileSync as readFileSync15, writeFileSync as writeFileSync11 } from "node:fs";
-import { join as join18, resolve as resolve9 } from "node:path";
+import { createHash as createHash17 } from "node:crypto";
+import { readFileSync as readFileSync16, writeFileSync as writeFileSync11 } from "node:fs";
+import { join as join19, resolve as resolve9 } from "node:path";
 import { isDeepStrictEqual as isDeepStrictEqual2, parseArgs as parseArgs7 } from "node:util";
-var DAY_MS6 = 24 * 60 * 60 * 1e3;
+var DAY_MS7 = 24 * 60 * 60 * 1e3;
 var SHA2562 = /^[a-f0-9]{64}$/;
-var hash = (bytes) => createHash16("sha256").update(bytes).digest("hex");
+var hash = (bytes) => createHash17("sha256").update(bytes).digest("hex");
 var repoPattern = /^[\w.-]+\/[\w.-]+$/;
 var validRepo = (repo) => repoPattern.test(repo) && repo.split("/").every((part) => part !== "." && part !== "..");
 function parseOptOuts(value) {
@@ -20511,7 +20850,7 @@ function parseApprovals(value) {
 }
 function refreshDue(asOf, clock, horizonDays) {
   const scanTime = Date.parse(asOf);
-  return Number.isFinite(scanTime) && clock - scanTime >= horizonDays * DAY_MS6;
+  return Number.isFinite(scanTime) && clock - scanTime >= horizonDays * DAY_MS7;
 }
 async function publishExamples(options, site) {
   const optedOut = new Set(options.optOuts.map(repoKey));
@@ -20543,8 +20882,8 @@ async function publishExamples(options, site) {
         throw new Error("invalid repository in batch state");
       if (options.exclusion.has(repo))
         throw new Error("example repository is in the training or held-out inventory");
-      const dir = join18(options.batchDir, repoSlug(repo));
-      const read = (file) => readFileSync15(join18(dir, file), "utf8");
+      const dir = join19(options.batchDir, repoSlug(repo));
+      const read = (file) => readFileSync16(join19(dir, file), "utf8");
       const reportBytes = read("report.json");
       const report = JSON.parse(reportBytes);
       const valid = validateArbiterReportV2(report);
@@ -20561,7 +20900,7 @@ async function publishExamples(options, site) {
         if (!isDeepStrictEqual2(report, staged2.report))
           throw new Error("hosted payload differs from the batch report");
         page = staged2.page;
-        writeFileSync11(join18(dir, "report.html"), page, { mode: 384 });
+        writeFileSync11(join19(dir, "report.html"), page, { mode: 384 });
       } else page = read("report.html");
       const digest2 = {
         report_sha256: hash(reportBytes),
@@ -20682,7 +21021,7 @@ async function runExamplePublishCli(argv, io) {
         "capture-previews": { type: "boolean" }
       }
     });
-    const read = (path4) => JSON.parse(readFileSync15(resolve9(io.cwd, path4), "utf8"));
+    const read = (path4) => JSON.parse(readFileSync16(resolve9(io.cwd, path4), "utf8"));
     if (!values.manifest || !values["opt-outs"] || !values.out && !values["withdraw-only"])
       throw new Error(
         "example-publish needs --manifest and --opt-outs, plus --out or --withdraw-only"
@@ -20701,7 +21040,7 @@ async function runExamplePublishCli(argv, io) {
     const allowed = new Set(
       manifest.candidates.map(({ repo }) => repoKey(repo))
     );
-    const batch = values["withdraw-only"] ? null : read(join18(batchDir, "batch-state.json"));
+    const batch = values["withdraw-only"] ? null : read(join19(batchDir, "batch-state.json"));
     const repos = batch ? Object.keys(batch.repos) : [];
     if (repos.some((repo) => !validRepo(repo) || !allowed.has(repoKey(repo))))
       throw new Error(
@@ -20721,7 +21060,7 @@ async function runExamplePublishCli(argv, io) {
       const due = repos.filter((repo) => {
         if (excluded.has(repoKey(repo))) return false;
         const report = validateArbiterReportV2(
-          read(join18(batchDir, repoSlug(repo), "report.json"))
+          read(join19(batchDir, repoSlug(repo), "report.json"))
         );
         if (!report.ok) throw new Error(`invalid refresh baseline for ${repo}`);
         return refreshDue(report.value.scan.as_of, asOf, manifest.horizon_days);
@@ -20884,9 +21223,9 @@ function enumerateWindow(options) {
 // src/orchestrate/state.ts
 import * as fs2 from "node:fs";
 import * as path2 from "node:path";
-import { createHash as createHash17 } from "node:crypto";
+import { createHash as createHash18 } from "node:crypto";
 function scanConfigHash(config) {
-  return createHash17("sha256").update(stableJson(config)).digest("hex");
+  return createHash18("sha256").update(stableJson(config)).digest("hex");
 }
 function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
@@ -21046,12 +21385,12 @@ function toScanPull(raw, number) {
   if (typeof raw.headRefName !== "string" || !raw.headRefName || typeof raw.headRefOid !== "string" || !raw.headRefOid || raw.mergedAt !== null && typeof raw.mergedAt !== "string") return null;
   if (!raw.author || typeof raw.author.login !== "string" || typeof raw.author.__typename !== "string") return null;
   if (!raw.labels || raw.labels.pageInfo?.hasNextPage !== false || !Array.isArray(raw.labels.nodes)) return null;
-  const isBot = raw.author.__typename === "Bot";
+  const isBot2 = raw.author.__typename === "Bot";
   const pull = {
     number,
     title: raw.title,
     body: raw.body || null,
-    authorLogin: isBot && !/\[bot\]$/i.test(raw.author.login) ? `${raw.author.login}[bot]` : raw.author.login,
+    authorLogin: isBot2 && !/\[bot\]$/i.test(raw.author.login) ? `${raw.author.login}[bot]` : raw.author.login,
     authorType: raw.author.__typename,
     headRef: raw.headRefName,
     headSha: raw.headRefOid,
@@ -21124,11 +21463,11 @@ function batchedEvidenceCapture(repo, numbers, graphql) {
 // src/orchestrate/merge-evidence.ts
 import { mkdtempSync as mkdtempSync2, rmSync as rmSync5 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import { join as join20 } from "node:path";
+import { join as join21 } from "node:path";
 import { spawnSync as spawnSync4 } from "node:child_process";
 var TEXT_DESCRIPTOR_FIELDS = 3;
-var DAY_MS7 = 864e5;
-var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS7) * DAY_MS7 + DAY_MS7);
+var DAY_MS8 = 864e5;
+var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS8) * DAY_MS8 + DAY_MS8);
 function unavailableMergeEvidence(prs) {
   return {
     rows: prs.map((pr2) => ({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) })),
@@ -21185,9 +21524,9 @@ function collectMergeEvidence(input) {
   const repo = `${target2.owner}/${target2.repo}`;
   const prNumbers = new Set(input.prs.map((pr2) => pr2.pr_number));
   const records = enumerateCorpusRepo({ repo, branch: sha2, defaultBranchNames: [target2.integrationBranch], from: input.from, until: corpusUntil(input.to) }, { runGit: runGit3, graphql }).records.filter((record) => prNumbers.has(record.pr_number));
-  const temp = mkdtempSync2(join20(tmpdir2(), "hokusai-evidence-"));
+  const temp = mkdtempSync2(join21(tmpdir2(), "hokusai-evidence-"));
   try {
-    const index = buildHistoryIndex(target2.repoDir, sha2, join20(temp, "index"), new Set(records.map((record) => record.merge_sha)));
+    const index = buildHistoryIndex(target2.repoDir, sha2, join21(temp, "index"), new Set(records.map((record) => record.merge_sha)));
     const missing = { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: 0 };
     const rows = records.map((record) => {
       const evidence3 = input.capture ? input.capture(record.pr_number) : capturePrEvidence(repo, record.pr_number, graphql);
@@ -21333,7 +21672,7 @@ function collectCorrectiveLabels(input) {
 }
 
 // src/retrospective/scorer.ts
-import { createHash as createHash18 } from "node:crypto";
+import { createHash as createHash19 } from "node:crypto";
 var HEAD_ARTIFACT_SCHEMA = "hokusai-head-artifact/fixture-1";
 var SPLIT_MANIFEST_SCHEMA = "hokusai-split-manifest/fixture-1";
 var [CONTRACT_ID, CONTRACT_VERSION] = REWORK_RISK_FEATURE_MANIFEST_VERSION.split("/");
@@ -21408,7 +21747,7 @@ var SPLITS = ["leave_repo_out", "time_split"];
 var MAX_INPUTS = 64;
 var matches = (pattern, value) => typeof value === "string" && pattern.test(value);
 var isTimestamp = (value) => matches(TIMESTAMP, value) && Number.isFinite(Date.parse(value));
-var sha2565 = (bytes) => createHash18("sha256").update(bytes).digest("hex");
+var sha2566 = (bytes) => createHash19("sha256").update(bytes).digest("hex");
 var later = (a, b) => Date.parse(a) >= Date.parse(b) ? a : b;
 function parseJson(bytes) {
   try {
@@ -21467,8 +21806,8 @@ function parseEnvelope(value) {
     model: value.model
   };
 }
-var DAY_MS8 = 864e5;
-var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS8 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
+var DAY_MS9 = 864e5;
+var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS9 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
 function parseTraining(value, trainedAt, horizonDays) {
   if (!hasExactly(value, [
     "corpus_id",
@@ -21577,7 +21916,7 @@ function deepFreeze(value) {
 }
 function loadRetrospectiveScorer(input) {
   if (input.artifact === null) return unavailable2(["artifact_missing"]);
-  if (!matches(SHA2563, input.expected.artifact_sha256) || sha2565(input.artifact) !== input.expected.artifact_sha256)
+  if (!matches(SHA2563, input.expected.artifact_sha256) || sha2566(input.artifact) !== input.expected.artifact_sha256)
     return unavailable2(["digest_mismatch"]);
   const env = parseEnvelope(parseJson(input.artifact));
   if (!env) return unavailable2(["artifact_malformed"]);
@@ -21613,7 +21952,7 @@ function loadRetrospectiveScorer(input) {
   if (!isRepoDatabaseId(repoId)) failed.push("repo_identity_missing");
   if (input.splitManifest === null) failed.push("split_manifest_missing");
   else if (training) {
-    if (sha2565(input.splitManifest) !== training.split_manifest_sha256)
+    if (sha2566(input.splitManifest) !== training.split_manifest_sha256)
       failed.push("split_manifest_digest_mismatch");
     else {
       const manifest = readSplitManifest(input.splitManifest, training);
@@ -21768,12 +22107,12 @@ function loadRetrospectiveScorer(input) {
 }
 
 // src/retrospective/precomputed.ts
-import { createHash as createHash19 } from "node:crypto";
+import { createHash as createHash20 } from "node:crypto";
 var PRECOMPUTED_SCORES_SCHEMA = "rework_risk_scores/1.1.0";
 var PRECOMPUTED_ARTIFACT_FORMAT = "rework-risk-model-joblib";
 var CORPUS_ID = "rework-risk-development";
 var HEAD_REF2 = "head-1";
-var DAY_MS9 = 864e5;
+var DAY_MS10 = 864e5;
 var ScoreAfterMergeError = class extends Error {
   constructor(prNumber) {
     super(`The score for PR #${prNumber} was built for a time after it merged`);
@@ -21832,7 +22171,7 @@ function loadPrecomputedScores(input) {
     failed.add("artifact_missing");
     return unavailable3();
   }
-  if (createHash19("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
+  if (createHash20("sha256").update(input.scores).digest("hex") !== input.expected.scores_sha256) {
     failed.add("digest_mismatch");
     return unavailable3();
   }
@@ -21877,7 +22216,7 @@ function loadPrecomputedScores(input) {
   const labelsObservedBy = timestamp2(target2.label_as_of);
   const trainedAt = timestamp2(model.training_dataset_created_at);
   const repoCount = header.training_repository_count;
-  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2564.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS9 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
+  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2564.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS10 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
     failed.add("training_provenance_invalid");
   if (header.split !== "leave-repo-out") failed.add("split_unsupported");
   if (!input.membership || input.membership.size === 0)
@@ -21968,7 +22307,7 @@ function loadPrecomputedScores(input) {
       flagged: isFlaggedAtThreshold(row.probability, fixed)
     };
   };
-  const account = (prs, window) => {
+  const account2 = (prs, window) => {
     const reportedKeys = new Set(
       prs.map((pr2) => `${pr2.pr_number}:${pr2.merge_sha}`)
     );
@@ -22022,7 +22361,7 @@ function loadPrecomputedScores(input) {
     score(prs, _evidence, window) {
       const seen = /* @__PURE__ */ new Set();
       return {
-        scored_not_reported: account(prs, window),
+        scored_not_reported: account2(prs, window),
         status: "ok",
         data_origin: "scan",
         head: head2,
@@ -22714,7 +23053,7 @@ function parseRetrospectivePin(values, reportV2) {
   if (![14, 30, 60].includes(horizon3)) throw new ScanInputError("--retrospective-horizon must be 14, 30 or 60");
   const read = (name, path4 = values[name]) => {
     try {
-      return new Uint8Array(readFileSync17(resolve10(path4)));
+      return new Uint8Array(readFileSync18(resolve10(path4)));
     } catch {
       throw new ScanInputError(`--${name} must point to a readable file`);
     }
@@ -22777,7 +23116,7 @@ async function runReportCli(argv, io) {
     let repoDir;
     if (values.repo) repoDir = resolveRepoDir(values.repo);
     else if (!offline && targetFromPositional?.url) {
-      temporaryRepo = mkdtempSync4(join22(tmpdir4(), "hokusai-report-"));
+      temporaryRepo = mkdtempSync4(join23(tmpdir4(), "hokusai-report-"));
       const result2 = execArgvCommand("git", ["clone", "--no-tags", targetFromPositional.url, temporaryRepo], { env: context.token ? { ...process.env, GH_TOKEN: context.token } : process.env });
       if (result2.exitCode !== 0) throw new ScanUpstreamError("Unable to clone the public repository");
       repoDir = temporaryRepo;
@@ -22838,7 +23177,7 @@ async function runReportCli(argv, io) {
     const configPath = values["attribution-config"];
     if (configPath) {
       try {
-        attributionConfig = JSON.parse(readFileSync17(resolve10(configPath), "utf8"));
+        attributionConfig = JSON.parse(readFileSync18(resolve10(configPath), "utf8"));
       } catch {
         throw new ScanInputError("--attribution-config must point to valid JSON");
       }
@@ -22849,7 +23188,7 @@ async function runReportCli(argv, io) {
       if (error instanceof AttributionConfigError) throw new ScanInputError(error.message);
       throw error;
     }
-    const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join22(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
+    const stateDir = values["state-dir"] ?? (values["no-state"] === true ? void 0 : join23(repoDir, ".git", "hokusai-scan", `${resolvedGithub.owner}__${resolvedGithub.repo}`));
     const reportV2 = values["report-v2"] === true;
     const pin = parseRetrospectivePin(values, reportV2);
     if (reportV2 && values.contribute === true) throw new ScanInputError("--contribute sends arbiter_report/v1 and cannot be combined with --report-v2");
