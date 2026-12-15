@@ -10,6 +10,11 @@
  * clone is read with lazy fetching disabled, so a missing object leaves that
  * PR's diff features unknown instead of reaching the network.
  *
+ * Agent attribution (`agent_at_merge`), the bot flags and the cr-0.2.0
+ * targets come from {@link measureCorpusRepo}, the same measurement the open
+ * dataset export uses (HOK-3681). Targets are the stored corrective labels,
+ * never recomputed.
+ *
  * Raw text (titles, bodies, commit messages) is read from the local evidence
  * only to derive attribution and bucketed features, as a scan does. None of it
  * reaches the report: the closed v2 schema has no field that could hold it.
@@ -18,13 +23,14 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { gunzipSync } from 'node:zlib';
 import {
   HORIZONS,
   projectSurvivalLabel,
   type ArbiterReportV1,
   type ArbiterSurvivalLabelV1,
   type HorizonDays,
+  type PrRowV2,
+  type PrTargetV2,
   type ReportPolicy,
   type SurvivalLabelProjectionV1,
 } from '@hokusai/core';
@@ -35,12 +41,12 @@ import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
 import { buildRetrospective } from '../retrospective/results.js';
 import { NULL_STATIC_FEATURES } from '../shadow/scorer.js';
 import { CORRECTIVE_LABELLER_VERSION } from './corrective.js';
-import type { CorpusPrRecord } from './enumerate.js';
 import { chunkNumbers } from './feature-capture.js';
 import { readRecords, loadEvidenceChunk } from './feature-run.js';
-import { bodyAt, titleAt, type PrEvidence } from './features.js';
+import { bodyAt, titleAt } from './features.js';
+import { CORPUS_LABEL_DEFINITION, agentAtMergeOf, measureCorpusRepo, readGzipJsonl, type CorpusPrMeasure } from './pr-measure.js';
 
-export const CORPUS_REPO_REPORT_VERSION = '1.0.0';
+export const CORPUS_REPO_REPORT_VERSION = '2.0.0';
 const DAY_MS = 86_400_000;
 
 export interface CorpusRepoReportInput {
@@ -70,35 +76,18 @@ export interface CorpusRepoReportResult {
   missing_labels: number;
 }
 
-type FeatureRowLite = { pr_number: number; merge_sha: string; features: Record<string, unknown> };
-
-/**
- * Each row of a gzipped JSONL file (every member of a multi-member file).
- * Lines are decoded one at a time: a large repo's S2 file decompresses past
- * the longest string Node can hold.
- */
-function* readGzipJsonl<T>(path: string): Generator<T> {
-  const raw = gunzipSync(readFileSync(path));
-  for (let start = 0; start < raw.length; ) {
-    const end = raw.indexOf(0x0a, start);
-    const stop = end === -1 ? raw.length : end;
-    if (stop > start) yield JSON.parse(raw.toString('utf8', start, stop)) as T;
-    start = stop + 1;
-  }
-}
-
-/** The live scanner's rule (merge-evidence.ts): a missing identity never reads as "no agent". */
-export function agentAtMerge(record: Pick<CorpusPrRecord, 'author_login' | 'author_type'>, evidence: Pick<PrEvidence, 'head_ref'> | null, markerPresent: unknown): 'agent' | 'not_agent_signal' | 'unknown' {
-  if (markerPresent === true) return 'agent';
-  const identityKnown = evidence !== null && record.author_login !== null && record.author_type !== null && evidence.head_ref !== null;
-  return markerPresent === false && identityKnown ? 'not_agent_signal' : 'unknown';
+/** The report target for one stored outcome: resolved is mature, unresolved is missing. */
+export function targetOf(horizon: HorizonDays, outcome: CorpusPrMeasure['outcomes'][number] | undefined): PrTargetV2 {
+  const base = { target: CORPUS_LABEL_DEFINITION, horizon_days: horizon } as const;
+  if (outcome?.status === 'resolved') return { ...base, status: 'mature', positive: outcome.corrective };
+  return { ...base, status: outcome?.status === 'immature' ? 'immature' : 'missing', positive: null };
 }
 
 export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoReportResult {
   const [owner, name] = input.repo.split('/') as [string, string];
   if (!owner || !name) throw new Error(`repo must be owner/name, got ${input.repo}`);
   const { repoDir } = input;
-  for (const file of ['enumeration.json', 'prs.jsonl', 's2.jsonl.gz', 'features.jsonl.gz', 'repo.git']) {
+  for (const file of ['enumeration.json', 'prs.jsonl', 's2.jsonl.gz', 'features.jsonl.gz', `corrective.${CORPUS_LABEL_DEFINITION}.jsonl.gz`, 'repo.git']) {
     if (!existsSync(join(repoDir, file))) throw new Error(`${input.repo}: missing ${file}; the corpus run is incomplete`);
   }
   const horizons = [...(input.horizons ?? HORIZONS)].sort((a, b) => a - b);
@@ -112,13 +101,12 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
   const { branch } = JSON.parse(readFileSync(join(repoDir, 'enumeration.json'), 'utf8')) as { branch: string };
   const gitDir = join(repoDir, 'repo.git');
 
-  // One row per PR, in the window. A PR listed twice keeps its first record.
-  const seen = new Set<number>();
+  // Every PR in the directory is measured (a PR listed twice is refused), then
+  // the report keeps one row per PR in the window.
+  const measures = new Map(measureCorpusRepo({ repoDir, asOf: asOf.toISOString(), horizons }).map((m) => [m.pr_number, m]));
   const records = readRecords(repoDir).filter((record) => {
     const at = Date.parse(record.merged_at);
-    if (!(at >= from.getTime() && at < until.getTime()) || seen.has(record.pr_number)) return false;
-    seen.add(record.pr_number);
-    return true;
+    return at >= from.getTime() && at < until.getTime();
   });
 
   // Projected as they are read: the projection hashes the full label, and only it is kept.
@@ -130,15 +118,11 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
     byHorizon.set(row.horizon_days, projectSurvivalLabel(row));
     labelsByPr.set(row.prUrl, byHorizon);
   }
-  const markerByPr = new Map<number, unknown>();
-  for (const row of readGzipJsonl<FeatureRowLite>(join(repoDir, 'features.jsonl.gz'))) {
-    markerByPr.set(row.pr_number, row.features['feature.agent.marker_present'] ?? null);
-  }
 
   const config = resolveAttributionConfig({});
   const rows: ArbiterReportV1['prs'] = [];
   const cohort: { pr_number: number; merge_sha: string; merged_at: string }[] = [];
-  const evidenceRows: { pr_number: number; merge_sha: string; agent_at_merge: 'agent' | 'not_agent_signal' | 'unknown' }[] = [];
+  const evidenceRows: { pr_number: number; merge_sha: string; agent_at_merge: PrRowV2['agent_at_merge'] }[] = [];
   let withoutEvidence = 0;
   let withoutDiff = 0;
   let missingLabels = 0;
@@ -184,7 +168,7 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
         });
         rows.push({ pr_number: number, merged_at: record.merged_at, attribution, features, labels, cost: null, prediction: null });
         cohort.push({ pr_number: number, merge_sha: record.merge_sha, merged_at: record.merged_at });
-        evidenceRows.push({ pr_number: number, merge_sha: record.merge_sha, agent_at_merge: agentAtMerge(record, ev, markerByPr.get(number) ?? null) });
+        evidenceRows.push({ pr_number: number, merge_sha: record.merge_sha, agent_at_merge: agentAtMergeOf(measures.get(number)!) });
       }
     }
   }
@@ -203,6 +187,17 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
     evidence: evidenceRows,
     labels: { s2Labels: [], repairPairs: [], envelope: { labeller_version: CORRECTIVE_LABELLER_VERSION, integration_branch: branch, as_of: asOf.toISOString(), computed_at: asOf.toISOString() } },
     policy, dataOrigin: 'scan', horizons,
+  });
+  // The retrospective stays unavailable, but each PR carries its stored
+  // corrective outcome and the dataset's bot flags.
+  build.prs = build.prs.map((pr) => {
+    const measure = measures.get(pr.pr_number)!;
+    return {
+      ...pr,
+      author_is_bot: measure.bot,
+      dependency_bot: measure.dependency_bot,
+      targets: horizons.map((horizon) => targetOf(horizon, measure.outcomes[horizon])),
+    };
   });
   const json = emitReportV2(draft, { build, dataOrigin: 'scan' }, policy);
   return { json, prs: rows.length, without_evidence: withoutEvidence, without_diff: withoutDiff, missing_labels: missingLabels };

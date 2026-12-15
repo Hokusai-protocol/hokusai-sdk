@@ -112,7 +112,13 @@ export interface BuildRetrospectiveInput {
 
 export type RetrospectivePrRow = Pick<
   PrRowV2,
-  'pr_number' | 'merged_at' | 'agent_at_merge' | 'targets' | 'predictions'
+  | 'pr_number'
+  | 'merged_at'
+  | 'agent_at_merge'
+  | 'targets'
+  | 'predictions'
+  | 'author_is_bot'
+  | 'dependency_bot'
 > & { merge_sha: string };
 
 export interface RetrospectiveBuild {
@@ -505,6 +511,12 @@ export function composeReportV2(
       return {
         ...row,
         agent_at_merge: built.agent_at_merge,
+        ...(built.author_is_bot === undefined
+          ? {}
+          : { author_is_bot: built.author_is_bot }),
+        ...(built.dependency_bot === undefined
+          ? {}
+          : { dependency_bot: built.dependency_bot }),
         targets: built.targets,
         predictions: built.predictions,
       };
