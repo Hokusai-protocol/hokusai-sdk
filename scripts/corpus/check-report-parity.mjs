@@ -5,8 +5,9 @@
 // For each repo it reconstructs the dataset's eligible_30 population from the
 // report alone: not a dependency bot, a mature cr-0.2.0 30-day target, and not
 // a bot that names no agent. Over that population it compares agent share and
-// the 30-day rework rate, and lists every PR whose eligibility, agent flag or
-// outcome differs.
+// the 30-day rework rate, and lists every PR whose eligibility, agent flag,
+// agent name or outcome differs. Any difference in names fails the repo, as
+// does a name on a PR that is not an agent PR (HOK-3686).
 //
 // Usage: node check-report-parity.mjs <reports-dir> <prs.csv.gz> [--tolerance <points>] [--out <file.json>]
 // Exits 1 when any repo differs by more than the tolerance (default 0.5 points)
@@ -55,6 +56,7 @@ export function datasetPrs(rows) {
     prs.set(Number(r.pr_number), {
       eligible: r.eligible_30 === 'true',
       agent: r.agent !== '',
+      name: r.agent || null,
       rework: r.rework_30 === 'true',
     });
     byRepo.set(r.repo.toLowerCase(), prs);
@@ -75,7 +77,12 @@ export function reportPrs(report) {
       typeof pr.author_is_bot === 'boolean' &&
       t?.status === 'mature' &&
       !(!agent && pr.author_is_bot);
-    prs.set(pr.pr_number, { eligible, agent, rework: t?.positive === true });
+    prs.set(pr.pr_number, {
+      eligible,
+      agent,
+      name: pr.attribution?.harness?.id ?? null,
+      rework: t?.positive === true,
+    });
   }
   return prs;
 }
@@ -98,11 +105,14 @@ export function compareRepo(repo, report, dataset, tolerance) {
   const mismatches = {
     eligibility: [],
     agent: [],
+    name: [],
+    name_without_agent: [],
     rework: [],
     only_in_report: [],
     only_in_dataset: [],
   };
   for (const [n, p] of report) {
+    if (p.name && !p.agent) mismatches.name_without_agent.push(n);
     const d = dataset.get(n);
     if (!d) {
       mismatches.only_in_report.push(n);
@@ -111,6 +121,7 @@ export function compareRepo(repo, report, dataset, tolerance) {
     if (p.eligible !== d.eligible) mismatches.eligibility.push(n);
     else if (p.eligible && p.agent !== d.agent) mismatches.agent.push(n);
     else if (p.eligible && p.rework !== d.rework) mismatches.rework.push(n);
+    if (p.eligible && d.eligible && p.name !== d.name) mismatches.name.push(n);
   }
   for (const n of dataset.keys())
     if (!report.has(n)) mismatches.only_in_dataset.push(n);
@@ -124,7 +135,11 @@ export function compareRepo(repo, report, dataset, tolerance) {
     reworkGap = gap(got.rework_rate, want.rework_rate);
   return {
     repo,
-    ok: agentGap <= tolerance && reworkGap <= tolerance,
+    ok:
+      agentGap <= tolerance &&
+      reworkGap <= tolerance &&
+      !mismatches.name.length &&
+      !mismatches.name_without_agent.length,
     report: got,
     dataset: want,
     agent_gap: agentGap,
@@ -183,7 +198,7 @@ if (
     console.log(
       r.error
         ? `FAIL ${r.repo}: ${r.error}`
-        : `FAIL ${r.repo}: agent ${fmt(r.report.agent_share)} vs ${fmt(r.dataset.agent_share)}, rework ${fmt(r.report.rework_rate)} vs ${fmt(r.dataset.rework_rate)}, eligible ${r.report.eligible_30} vs ${r.dataset.eligible_30}`,
+        : `FAIL ${r.repo}: agent ${fmt(r.report.agent_share)} vs ${fmt(r.dataset.agent_share)}, rework ${fmt(r.report.rework_rate)} vs ${fmt(r.dataset.rework_rate)}, eligible ${r.report.eligible_30} vs ${r.dataset.eligible_30}, names differ on ${r.mismatches.name.count} PRs, named without an agent ${r.mismatches.name_without_agent.count}`,
     );
   console.log(
     `${results.length - failed.length}/${results.length} repos within ${tolerance} points`,

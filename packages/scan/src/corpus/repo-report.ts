@@ -10,7 +10,8 @@
  * clone is read with lazy fetching disabled, so a missing object leaves that
  * PR's diff features unknown instead of reaching the network.
  *
- * Agent attribution (`agent_at_merge`), the bot flags and the cr-0.2.0
+ * Agent attribution (`agent_at_merge` and the agent's name in
+ * `attribution.harness`, HOK-3686), the bot flags and the cr-0.2.0
  * targets come from {@link measureCorpusRepo}, the same measurement the open
  * dataset export uses (HOK-3681). Targets are the stored corrective labels,
  * never recomputed.
@@ -35,6 +36,7 @@ import {
   type SurvivalLabelProjectionV1,
 } from '@hokusai/core';
 import { attributePullRequest, resolveAttributionConfig, toReportAttribution } from '../attribution/engine.js';
+import type { PublicAgentAttribution } from '../attribution/public-agents.js';
 import { extractCandidateFeatures } from '../candidate-features.js';
 import { emitReportV2, buildReportDraft } from '../report/build.js';
 import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
@@ -46,7 +48,7 @@ import { readRecords, loadEvidenceChunk } from './feature-run.js';
 import { bodyAt, titleAt } from './features.js';
 import { CORPUS_LABEL_DEFINITION, agentAtMergeOf, measureCorpusRepo, readGzipJsonl, type CorpusPrMeasure } from './pr-measure.js';
 
-export const CORPUS_REPO_REPORT_VERSION = '2.0.0';
+export const CORPUS_REPO_REPORT_VERSION = '2.1.0';
 const DAY_MS = 86_400_000;
 
 export interface CorpusRepoReportInput {
@@ -74,6 +76,42 @@ export interface CorpusRepoReportResult {
   without_diff: number;
   /** PR × horizon labels missing from the S2 file. */
   missing_labels: number;
+}
+
+type ReportAttribution = ArbiterReportV1['prs'][number]['attribution'];
+type AttributionMethod = ReportAttribution['agent']['methods'][number];
+
+/** The report's closed method list has one name for a tool signature in commits or the body. */
+const METHOD_OF_SIGNAL: Record<PublicAgentAttribution['signals'][number], AttributionMethod> = {
+  bot_account: 'bot_author',
+  branch_prefix: 'branch_prefix',
+  pr_body_footer: 'commit_signature',
+  co_author_trailer: 'co_authored_by_trailer',
+  commit_author: 'commit_signature',
+  commit_trailer: 'commit_signature',
+  landing_trailer: 'commit_signature',
+  owner_label: 'pr_label',
+  coder_route: 'first_party_route_metadata',
+};
+
+/**
+ * The scanner's attribution with the agent named as the open dataset names it
+ * (HOK-3686). `harness.id` is the public attribution's agent, and null unless
+ * `agent_at_merge` is `agent`, so the two never disagree. A named PR is also an
+ * identified agent PR; otherwise the scanner's agent evidence stands, since it
+ * covers disclosures that name no tool. The model is the scanner's.
+ */
+export function withNamedAgent(scanner: ReportAttribution, measure: Pick<CorpusPrMeasure, 'leaderboard_agent' | 'attribution'>): ReportAttribution {
+  const id = measure.leaderboard_agent;
+  if (!id) return { ...scanner, harness: { id: null, confidence: null, methods: [] } };
+  const { signals } = measure.attribution;
+  const methods = [...new Set(signals.map((signal) => METHOD_OF_SIGNAL[signal]))].sort();
+  const confidence = signals.includes('coder_route') ? 1 : measure.attribution.confidence === 'high' ? 0.8 : 0.5;
+  return {
+    ...scanner,
+    agent: scanner.agent.status === 'agent' ? scanner.agent : { status: 'agent', confidence: 1, methods },
+    harness: { id, confidence, methods },
+  };
 }
 
 /** The report target for one stored outcome: resolved is mature, unresolved is missing. */
@@ -139,7 +177,7 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
         if (!ev) withoutEvidence++;
         const title = ev ? titleAt(ev, record.merged_at) : '';
         const body = ev ? bodyAt(ev, record.merged_at) : null;
-        const attribution = toReportAttribution(attributePullRequest({
+        const attribution = withNamedAgent(toReportAttribution(attributePullRequest({
           number,
           authorLogin: record.author_login,
           authorType: record.author_type,
@@ -149,7 +187,7 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
           commitMessages: ev ? ev.commits.map((commit) => commit.message) : [],
           body,
           headSha: record.head_sha ?? '',
-        }, config));
+        }, config)), measures.get(number)!);
         const features = extractCandidateFeatures({
           checkoutDir: gitDir,
           prNumber: number,
