@@ -171,6 +171,9 @@ const blockingSleep = (ms: number) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 };
 
+/** Labelling diffs whole commits: one vendored update in a large repo can pass 64 MB (HOK-3725). */
+const LABEL_GIT_MAX_BUFFER = 256 * 1024 * 1024;
+
 /** `gh api graphql` with backoff: 5xx and secondary limits retry, primary limits wait for the window. */
 export function createGhGraphql(
   sleep: (ms: number) => void,
@@ -725,14 +728,14 @@ function runCorrective(
       const { branch } = JSON.parse(readFileSync(join(repoDir, 'enumeration.json'), 'utf8')) as { branch: string };
       const originals = readJsonl<CorpusPrRecord>(join(repoDir, 'prs.jsonl'));
       const gitDir = join(repoDir, 'repo.git');
-      const runGit: GitRunner = (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER });
+      const runGit: GitRunner = (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: LABEL_GIT_MAX_BUFFER });
       const cache = fileCache(join(repoDir, 'graphql'));
       const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
       const defaultBranchNames = [branch, ...(entry.default_branch_aliases ?? [])];
       const { records: laterPrs, reuse: fixReuse } = resolveFixEvidence({
         repo: entry.repo, branch, defaultBranchNames, from: window.until, until: asOf,
         destination: repoDir, runGit,
-        ...(archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand('git', ['-C', join(archiveDir, 'repo.git'), ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER }) } } : {}),
+        ...(archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand('git', ['-C', join(archiveDir, 'repo.git'), ...args], { encoding: 'utf8', maxBuffer: LABEL_GIT_MAX_BUFFER }) } } : {}),
         enumerate: (from, until) => {
           log(`info: ${entry.repo}: enumerating fix sources ${from.toISOString()}..${until.toISOString()}`);
           return enumerateCorpusRepo({ repo: entry.repo, branch, defaultBranchNames, from, until }, { runGit, graphql, cache, onDiagnostic: log }).records;
