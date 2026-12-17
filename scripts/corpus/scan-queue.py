@@ -92,7 +92,7 @@ def github_repo(repo):
         if result.returncode == 0:
             row = json.loads(result.stdout)
             return {"id": row["id"], "repo": row["full_name"], "public": not row["private"],
-                    "fork": row["fork"], "archived": row["archived"]}
+                    "fork": row["fork"], "archived": row["archived"], "issues": row["has_issues"]}
         if re.search(r"HTTP (404|451)", result.stderr):
             return None
         time.sleep(5 * 4**attempt)
@@ -174,6 +174,7 @@ class Queue:
                 "id": found["id"], "repo": found["repo"], "names": sorted({repo, found["repo"]}),
                 "selection": selection, "added_at": stamp(), "status": QUEUED, "attempts": 0, "scans": {},
                 "role": role_for(self.state["salt"], found["id"], self.config["held_out_share"]),
+                "issues_enabled": found["issues"],
             })
             self.save()
         return None
@@ -199,6 +200,7 @@ class Queue:
                 "id": found and found["id"], "repo": found["repo"] if found else repo,
                 "names": sorted({repo, found["repo"]} if found else {repo}), "selection": "imported",
                 "added_at": stamp(), "status": DONE if corpus else REJECTED, "attempts": 0, "scans": scans, "role": role,
+                "issues_enabled": found and found["issues"],
             })
             self.save()
         return True
@@ -262,7 +264,7 @@ class Queue:
             raise ValueError("Only the training or held-out side can be exported")
         windows = {key_of(self.config["window"]): self.config["window"]}
         windows |= {key_of(w): w for w in months(self.config["window"]["merged_until"], self.config["cutoff_days"], now().date())}
-        return [{"repo": entry["repo"], "github_id": entry["id"], "corpus": scan["corpus"], **windows[key]}
+        return [{"repo": entry["repo"], "github_id": entry["id"], "issues_enabled": entry["issues_enabled"], "corpus": scan["corpus"], **windows[key]}
                 for entry in self.repos if entry["role"] == role
                 for key, scan in sorted(entry["scans"].items()) if scan["status"] == DONE]
 

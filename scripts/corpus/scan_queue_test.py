@@ -24,7 +24,7 @@ JULY = datetime(2026, 10, 1, tzinfo=timezone.utc)  # the first window is closed,
 def github(**changes):
     """Return a stand-in for GitHub: each name has an id, unless a change says otherwise."""
     def lookup(repo):
-        row = {"id": sum(map(ord, repo.lower())) * 1000 + len(repo), "repo": repo, "public": True, "fork": False, "archived": False}
+        row = {"id": sum(map(ord, repo.lower())) * 1000 + len(repo), "repo": repo, "public": True, "fork": False, "archived": False, "issues": True}
         return None if changes.get(repo, 1) is None else {**row, **changes.get(repo, {})}
     return lookup
 

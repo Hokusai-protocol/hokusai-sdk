@@ -17,6 +17,10 @@ Each repository is put on one side when it enters the queue, before it is scanne
 
 `queue.json` and the scan folders name held-out repositories. Keep them on the server. Logs, metrics and the daily report hold counts only. To assemble training data, read only the list that `export --role training` writes.
 
+## When GitHub's evidence changes
+
+Some fixes are found through links between issues and PRs. When a repository turns its issues off, GitHub drops those links, and a later scan finds fewer reworked PRs. On December 17, 2026, a fresh scan of one repository lost 2 of its 10 reworked PRs this way. The queue records `issues_enabled` when a repository enters, and `export` includes it, so training can leave these repositories out.
+
 ## Set up the queue
 
 Run these on the server as the `scan` user, with the service stopped. `scan-queue.py` is in `scripts/corpus/`.
