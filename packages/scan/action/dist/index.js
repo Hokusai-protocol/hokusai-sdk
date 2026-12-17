@@ -71,10 +71,6 @@ import { dirname as dirname6, join as join23, resolve as resolve10 } from "node:
 import { tmpdir as tmpdir4 } from "node:os";
 import { parseArgs as parseArgs8 } from "node:util";
 
-// src/candidate-features.ts
-import { statSync as statSync2 } from "node:fs";
-import { resolve as resolve2 } from "node:path";
-
 // ../core/src/outcome.ts
 var OUTCOME_REPORT_KEYS = [
   "schemaVersion",
@@ -10363,6 +10359,10 @@ var PRIVACY_CLI_EXIT_CODES = {
   OUTCOME_VALIDATION_ERROR: 7,
   PRIVACY_USAGE_ERROR: 8
 };
+
+// src/candidate-features.ts
+import { statSync as statSync2 } from "node:fs";
+import { resolve as resolve2 } from "node:path";
 
 // src/static-features.ts
 import { readFileSync, existsSync, statSync } from "node:fs";
@@ -21159,6 +21159,272 @@ function createOfflineScanGitHubClient() {
   };
 }
 
+// src/orchestrate/merge-evidence.ts
+import { mkdtempSync as mkdtempSync2, rmSync as rmSync4 } from "node:fs";
+import { tmpdir as tmpdir2 } from "node:os";
+import { join as join20 } from "node:path";
+import { spawnSync as spawnSync4 } from "node:child_process";
+var TEXT_DESCRIPTOR_FIELDS = 3;
+var DAY_MS8 = 864e5;
+var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS8) * DAY_MS8 + DAY_MS8);
+function unavailableMergeEvidence(prs) {
+  return {
+    rows: prs.map((pr2) => ({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) })),
+    missing: { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: prs.length * (REWORK_RISK_FEATURE_MANIFEST.entries.length + TEXT_DESCRIPTOR_FIELDS) }
+  };
+}
+function landingCommits(runGit3, record) {
+  const parents = runGit3(["rev-list", "--parents", "-n", "1", record.merge_sha]);
+  if (parents.exitCode !== 0) return null;
+  const parts = parents.stdout.trim().split(/\s+/);
+  const mergeCommit = parts.length === 3;
+  const head2 = mergeCommit ? parts[2] : record.merge_sha;
+  if (!head2 || !/^[0-9a-f]{40}$/.test(head2)) return null;
+  const list = runGit3(["log", ...record.landed_by === "rebase" ? ["--first-parent"] : [], "--format=%H%x00%an%x00%ae%x00%B%x00", `${record.base_sha}..${head2}`]);
+  if (list.exitCode !== 0) return null;
+  const fields = list.stdout.split("\0");
+  const commits = [];
+  for (let i = 0; i + 3 < fields.length; i += 4) {
+    const oid = fields[i].trim();
+    if (!/^[0-9a-f]{40}$/.test(oid)) return null;
+    commits.push({ oid, author_name: fields[i + 1] || null, author_email: fields[i + 2] || null, author_login: null, message: fields[i + 3] });
+  }
+  return { commits, oids: new Set(commits.map((commit) => commit.oid)), ciHead: mergeCommit ? head2 : null, mergeCommit };
+}
+function rebaseMatches(repoDir, evidence3, commits) {
+  if (!evidence3 || evidence3.commits.length === 0) return null;
+  const patchIds = (oids) => {
+    const ids = [];
+    for (const oid of oids) {
+      if (!/^[0-9a-f]{40}$/i.test(oid)) return null;
+      const diff = spawnSync4("git", ["--no-lazy-fetch", "-C", repoDir, "show", "--format=", "--no-ext-diff", "--no-renames", "--binary", oid], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+      if (diff.status !== 0) return null;
+      const patch = spawnSync4("git", ["patch-id", "--stable"], { input: diff.stdout, encoding: "utf8" });
+      const id2 = patch.stdout?.trim().split(/\s+/)[0];
+      if (patch.status !== 0 || !id2 || !/^[0-9a-f]{40}$/.test(id2)) return null;
+      ids.push(id2);
+    }
+    return ids.sort();
+  };
+  const source = patchIds(evidence3.commits.map((commit) => commit.oid));
+  const landed = patchIds(commits.map((commit) => commit.oid));
+  if (!source || !landed) return null;
+  return source.length === landed.length && source.every((id2, index) => id2 === landed[index]);
+}
+function discoverMergeAssociations(input) {
+  const { target: target2, runGit: runGit3, graphql, from, to } = input;
+  return enumerateCorpusRepo({ repo: `${target2.owner}/${target2.repo}`, branch: target2.integrationBranch, defaultBranchNames: [target2.integrationBranch], from, until: corpusUntil(to) }, { runGit: runGit3, graphql }).records.map((record) => ({ mergeSha: record.merge_sha, prNumber: record.pr_number }));
+}
+function collectMergeEvidence(input) {
+  const { target: target2, runGit: runGit3, graphql } = input;
+  const tip = runGit3(["rev-parse", "--verify", `${target2.integrationBranch}^{commit}`]);
+  const sha2 = tip.stdout.trim();
+  if (tip.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(sha2)) throw new Error("Historical evidence: integration history unavailable");
+  const repo = `${target2.owner}/${target2.repo}`;
+  const prNumbers = new Set(input.prs.map((pr2) => pr2.pr_number));
+  const records = enumerateCorpusRepo({ repo, branch: sha2, defaultBranchNames: [target2.integrationBranch], from: input.from, until: corpusUntil(input.to) }, { runGit: runGit3, graphql }).records.filter((record) => prNumbers.has(record.pr_number));
+  const temp = mkdtempSync2(join20(tmpdir2(), "hokusai-evidence-"));
+  try {
+    const index = buildHistoryIndex(target2.repoDir, sha2, join20(temp, "index"), new Set(records.map((record) => record.merge_sha)));
+    const missing = { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: 0 };
+    const rows = records.map((record) => {
+      const evidence3 = input.capture ? input.capture(record.pr_number) : capturePrEvidence(repo, record.pr_number, graphql);
+      const landed = landingCommits(runGit3, record);
+      const mismatch = record.landed_by === "rebase" && landed !== null && rebaseMatches(target2.repoDir, evidence3, landed.commits) === false;
+      const pinned = mismatch ? null : landed;
+      const useLanded = pinned && !record.batched && record.landed_by !== "squash";
+      const safeEvidence = evidence3 && useLanded ? { ...evidence3, commits: pinned.commits } : evidence3;
+      const commitOids = !pinned || !evidence3 ? void 0 : useLanded ? pinned.oids : new Set(evidence3.commits.map((commit) => commit.oid));
+      let ci2 = null;
+      const ciHead = evidence3?.commits.at(-1)?.oid ?? pinned?.ciHead;
+      if (pinned && ciHead && /^[0-9a-f]{40}$/i.test(ciHead)) {
+        try {
+          ci2 = input.captureCi ? input.captureCi(record.pr_number, ciHead) : captureCommitCi(repo, record.pr_number, ciHead, graphql);
+        } catch {
+        }
+      }
+      const authorEmails2 = evidence3 && pinned && record.author_login ? [...new Set(evidence3.commits.filter((commit) => commit.author_login === record.author_login && commit.author_email).map((commit) => commit.author_email))] : [];
+      const git2 = pinned ? gitColumns({ index, gitDir: target2.repoDir, record, authorEmails: authorEmails2.length ? authorEmails2 : null }) : {};
+      if (!authorEmails2.length) {
+        git2["feature.author.repo_commits_prior"] = null;
+        git2["feature.author.touched_file_commits_prior"] = null;
+      }
+      const extracted = extractPrFeatures({
+        record,
+        evidence: safeEvidence,
+        ci: ci2,
+        git: git2,
+        historicalOnly: true,
+        ...commitOids ? { mergedHeadCommitOids: commitOids } : {},
+        landingMessage: record.batched ? null : index.landingMessages.get(record.merge_sha) ?? null
+      });
+      const values = { ...extracted.features, "segment.agent.exact_model": null };
+      if (record.author_login === null || record.author_type === null) values["segment.agent.marked_by_account"] = null;
+      if (record.author_login === null) values["segment.author.dependency_bot"] = null;
+      if (evidence3?.head_ref == null) values["segment.agent.marked_by_branch"] = null;
+      if (!pinned) {
+        values["feature.shape.member_commits"] = null;
+        values["feature.shape.diff_uncertain"] = mismatch ? true : null;
+      }
+      const title = evidence3 ? titleAt(evidence3, record.merged_at, true) : null;
+      const body = evidence3 ? bodyAt(evidence3, record.merged_at, true) : null;
+      const text = title !== null && body !== null ? `${title}
+
+${body}` : void 0;
+      const descriptor3 = text === void 0 ? {} : deriveTaskDescriptor({ taskText: text });
+      const text_descriptor = { task_type: descriptor3.task_type ?? null, complexity: descriptor3.complexity ?? null, description_length_bucket: bucketDescription(text) };
+      missing.github_history += Object.values(text_descriptor).filter((value) => value === null).length;
+      const identityKnown = evidence3 !== null && record.author_login !== null && record.author_type !== null && evidence3.head_ref !== null;
+      if (!identityKnown && values["feature.agent.marker_present"] === false) {
+        values["feature.agent.marker_present"] = null;
+        values["feature.agent.tool_family"] = null;
+      }
+      const marker = values["feature.agent.marker_present"];
+      const agent_at_merge = marker === true ? "agent" : marker === false && identityKnown ? "not_agent_signal" : "unknown";
+      for (const entry2 of REWORK_RISK_FEATURE_MANIFEST.entries) {
+        if (values[entry2.name] !== null) continue;
+        const reason = entry2.name.startsWith("segment.ci.") ? "ci" : entry2.name.startsWith("segment.provenance.") ? "instrumentation" : entry2.name.startsWith("feature.agent.") || entry2.name.startsWith("segment.agent.") ? "agent" : mismatch && entry2.as_of_source.startsWith("git_") ? "landing_unavailable" : entry2.as_of_source.startsWith("git_") ? "git" : "github_history";
+        missing[reason]++;
+      }
+      return { pr_number: record.pr_number, merge_sha: record.merge_sha, agent_at_merge, text_descriptor, values };
+    });
+    const seen = new Set(rows.map((row) => row.pr_number));
+    for (const pr2 of input.prs) if (!seen.has(pr2.pr_number)) {
+      missing.landing_unavailable += REWORK_RISK_FEATURE_MANIFEST.entries.length + TEXT_DESCRIPTOR_FIELDS;
+      rows.push({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) });
+    }
+    rows.sort((a, b) => a.pr_number - b.pr_number);
+    return { rows, missing };
+  } finally {
+    rmSync4(temp, { recursive: true, force: true });
+  }
+}
+
+// src/orchestrate/corrective-labels.ts
+function collectCorrectiveLabels(input) {
+  const { target: target2, runGit: runGit3, graphql } = input;
+  const repo = `${target2.owner}/${target2.repo}`;
+  const {
+    schema_version: _schema,
+    definition_version: _definition,
+    ...envelope
+  } = correctiveEnvelope(input.branchName, input.to, input.to);
+  void _schema;
+  void _definition;
+  const records = enumerateCorpusRepo(
+    {
+      repo,
+      branch: target2.integrationBranch,
+      defaultBranchNames: [input.branchName],
+      from: input.from,
+      until: corpusUntil(input.to)
+    },
+    { runGit: runGit3, graphql }
+  ).records;
+  const wanted = new Set(
+    input.prs.map((pr2) => `${pr2.pr_number}:${pr2.merge_sha}`)
+  );
+  const keyOf2 = (record) => `${record.pr_number}:${record.merge_sha}`;
+  const originals = records.filter((record) => wanted.has(keyOf2(record)));
+  const laterPrs = records.filter((record) => !wanted.has(keyOf2(record)));
+  const crossReferences = prefetchCrossReferences(
+    repo,
+    originals.map((record) => record.pr_number),
+    graphql
+  );
+  const issues = prefetchIssueMeta(
+    repo,
+    records.flatMap((record) => record.closing_issues),
+    graphql
+  );
+  const result2 = correctiveCorpusRepo(
+    {
+      repo,
+      branch: target2.integrationBranch,
+      originals,
+      laterPrs,
+      from: input.from,
+      asOf: input.to,
+      crossReferences,
+      issues,
+      szz: input.szz,
+      s2Rows: []
+    },
+    // The scan's pinned clock, so a re-scan gives the same envelope.
+    {
+      runGit: runGit3,
+      now: () => input.to,
+      ...input.onDiagnostic ? { onDiagnostic: input.onDiagnostic } : {}
+    }
+  );
+  const covered = new Map(
+    originals.map((record) => [keyOf2(record), record.pr_url])
+  );
+  const failed = new Set(result2.failedPairs);
+  const unmeasured = new Set(
+    result2.candidates.filter((candidate) => failed.has(candidate.candidate_id)).map((candidate) => candidate.original.pr_url)
+  );
+  for (const [key, url] of covered)
+    if (unmeasured.has(url)) covered.delete(key);
+  if (result2.szz.failed > 0) covered.clear();
+  return { repairPairs: result2.repairPairs, covered, envelope };
+}
+
+// src/orchestrate/outcomes.ts
+var DAY_MS9 = 864e5;
+function collectOutcomes(input) {
+  const { target: target2, runGit: runGit3, asOf } = input;
+  const landedAt = /* @__PURE__ */ new Map();
+  for (const { merge_sha } of input.prs) {
+    const shown = runGit3(["show", "-s", "--format=%ct", merge_sha]);
+    const at3 = Number(shown.stdout.trim()) * 1e3;
+    if (shown.exitCode === 0 && at3 > 0) landedAt.set(merge_sha, at3);
+  }
+  const mature = input.prs.filter((pr2) => {
+    const at3 = landedAt.get(pr2.merge_sha);
+    return at3 !== void 0 && at3 + input.horizonDays * DAY_MS9 <= asOf.getTime();
+  });
+  const labels = mature.length ? collectCorrectiveLabels({
+    target: target2,
+    branchName: target2.integrationBranch,
+    runGit: runGit3,
+    graphql: input.graphql,
+    from: new Date(Math.min(...mature.map((pr2) => landedAt.get(pr2.merge_sha))) - DAY_MS9),
+    to: asOf,
+    prs: mature,
+    szz: admittedProxiesFor(input.definition).includes("szz"),
+    ...input.onDiagnostic ? { onDiagnostic: input.onDiagnostic } : {}
+  }) : null;
+  return input.prs.map((pr2) => {
+    const answer = (status, reworked2 = null, reasons2 = []) => ({
+      repo: `${target2.owner}/${target2.repo}`,
+      branch: target2.integrationBranch,
+      pr_number: pr2.pr_number,
+      merge_sha: pr2.merge_sha,
+      status,
+      reworked: reworked2,
+      reasons: reasons2,
+      definition: input.definition,
+      horizon_days: input.horizonDays,
+      labeller_version: CORRECTIVE_LABELLER_VERSION,
+      as_of: asOf.toISOString()
+    });
+    if (landedAt.has(pr2.merge_sha) && !mature.includes(pr2)) return answer("immature");
+    const prUrl = labels?.covered.get(`${pr2.pr_number}:${pr2.merge_sha}`);
+    if (!labels || !prUrl) return answer("not_covered");
+    const row = deriveCorrectiveLabel({
+      prUrl,
+      horizon_days: input.horizonDays,
+      // Coverage stands in for the S2 label here, and only the verdict leaves this function.
+      base_label_hash: "",
+      base_label_present: true,
+      repair_pairs: labels.repairPairs,
+      envelope: { ...labels.envelope, definition_version: input.definition }
+    });
+    return answer("known", row.corrective, row.corrective ? row.reason_codes : []);
+  });
+}
+
 // src/orchestrate/integration-branch.ts
 var IntegrationBranchError = class extends Error {
   exitCode = 2;
@@ -21483,217 +21749,6 @@ function batchedEvidenceCapture(repo, numbers, graphql) {
   };
 }
 
-// src/orchestrate/merge-evidence.ts
-import { mkdtempSync as mkdtempSync2, rmSync as rmSync5 } from "node:fs";
-import { tmpdir as tmpdir2 } from "node:os";
-import { join as join21 } from "node:path";
-import { spawnSync as spawnSync4 } from "node:child_process";
-var TEXT_DESCRIPTOR_FIELDS = 3;
-var DAY_MS8 = 864e5;
-var corpusUntil = (to) => new Date(Math.floor(to.getTime() / DAY_MS8) * DAY_MS8 + DAY_MS8);
-function unavailableMergeEvidence(prs) {
-  return {
-    rows: prs.map((pr2) => ({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) })),
-    missing: { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: prs.length * (REWORK_RISK_FEATURE_MANIFEST.entries.length + TEXT_DESCRIPTOR_FIELDS) }
-  };
-}
-function landingCommits(runGit3, record) {
-  const parents = runGit3(["rev-list", "--parents", "-n", "1", record.merge_sha]);
-  if (parents.exitCode !== 0) return null;
-  const parts = parents.stdout.trim().split(/\s+/);
-  const mergeCommit = parts.length === 3;
-  const head2 = mergeCommit ? parts[2] : record.merge_sha;
-  if (!head2 || !/^[0-9a-f]{40}$/.test(head2)) return null;
-  const list = runGit3(["log", ...record.landed_by === "rebase" ? ["--first-parent"] : [], "--format=%H%x00%an%x00%ae%x00%B%x00", `${record.base_sha}..${head2}`]);
-  if (list.exitCode !== 0) return null;
-  const fields = list.stdout.split("\0");
-  const commits = [];
-  for (let i = 0; i + 3 < fields.length; i += 4) {
-    const oid = fields[i].trim();
-    if (!/^[0-9a-f]{40}$/.test(oid)) return null;
-    commits.push({ oid, author_name: fields[i + 1] || null, author_email: fields[i + 2] || null, author_login: null, message: fields[i + 3] });
-  }
-  return { commits, oids: new Set(commits.map((commit) => commit.oid)), ciHead: mergeCommit ? head2 : null, mergeCommit };
-}
-function rebaseMatches(repoDir, evidence3, commits) {
-  if (!evidence3 || evidence3.commits.length === 0) return null;
-  const patchIds = (oids) => {
-    const ids = [];
-    for (const oid of oids) {
-      if (!/^[0-9a-f]{40}$/i.test(oid)) return null;
-      const diff = spawnSync4("git", ["--no-lazy-fetch", "-C", repoDir, "show", "--format=", "--no-ext-diff", "--no-renames", "--binary", oid], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-      if (diff.status !== 0) return null;
-      const patch = spawnSync4("git", ["patch-id", "--stable"], { input: diff.stdout, encoding: "utf8" });
-      const id2 = patch.stdout?.trim().split(/\s+/)[0];
-      if (patch.status !== 0 || !id2 || !/^[0-9a-f]{40}$/.test(id2)) return null;
-      ids.push(id2);
-    }
-    return ids.sort();
-  };
-  const source = patchIds(evidence3.commits.map((commit) => commit.oid));
-  const landed = patchIds(commits.map((commit) => commit.oid));
-  if (!source || !landed) return null;
-  return source.length === landed.length && source.every((id2, index) => id2 === landed[index]);
-}
-function discoverMergeAssociations(input) {
-  const { target: target2, runGit: runGit3, graphql, from, to } = input;
-  return enumerateCorpusRepo({ repo: `${target2.owner}/${target2.repo}`, branch: target2.integrationBranch, defaultBranchNames: [target2.integrationBranch], from, until: corpusUntil(to) }, { runGit: runGit3, graphql }).records.map((record) => ({ mergeSha: record.merge_sha, prNumber: record.pr_number }));
-}
-function collectMergeEvidence(input) {
-  const { target: target2, runGit: runGit3, graphql } = input;
-  const tip = runGit3(["rev-parse", "--verify", `${target2.integrationBranch}^{commit}`]);
-  const sha2 = tip.stdout.trim();
-  if (tip.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(sha2)) throw new Error("Historical evidence: integration history unavailable");
-  const repo = `${target2.owner}/${target2.repo}`;
-  const prNumbers = new Set(input.prs.map((pr2) => pr2.pr_number));
-  const records = enumerateCorpusRepo({ repo, branch: sha2, defaultBranchNames: [target2.integrationBranch], from: input.from, until: corpusUntil(input.to) }, { runGit: runGit3, graphql }).records.filter((record) => prNumbers.has(record.pr_number));
-  const temp = mkdtempSync2(join21(tmpdir2(), "hokusai-evidence-"));
-  try {
-    const index = buildHistoryIndex(target2.repoDir, sha2, join21(temp, "index"), new Set(records.map((record) => record.merge_sha)));
-    const missing = { git: 0, github_history: 0, ci: 0, agent: 0, instrumentation: 0, landing_unavailable: 0 };
-    const rows = records.map((record) => {
-      const evidence3 = input.capture ? input.capture(record.pr_number) : capturePrEvidence(repo, record.pr_number, graphql);
-      const landed = landingCommits(runGit3, record);
-      const mismatch = record.landed_by === "rebase" && landed !== null && rebaseMatches(target2.repoDir, evidence3, landed.commits) === false;
-      const pinned = mismatch ? null : landed;
-      const useLanded = pinned && !record.batched && record.landed_by !== "squash";
-      const safeEvidence = evidence3 && useLanded ? { ...evidence3, commits: pinned.commits } : evidence3;
-      const commitOids = !pinned || !evidence3 ? void 0 : useLanded ? pinned.oids : new Set(evidence3.commits.map((commit) => commit.oid));
-      let ci2 = null;
-      const ciHead = evidence3?.commits.at(-1)?.oid ?? pinned?.ciHead;
-      if (pinned && ciHead && /^[0-9a-f]{40}$/i.test(ciHead)) {
-        try {
-          ci2 = input.captureCi ? input.captureCi(record.pr_number, ciHead) : captureCommitCi(repo, record.pr_number, ciHead, graphql);
-        } catch {
-        }
-      }
-      const authorEmails2 = evidence3 && pinned && record.author_login ? [...new Set(evidence3.commits.filter((commit) => commit.author_login === record.author_login && commit.author_email).map((commit) => commit.author_email))] : [];
-      const git2 = pinned ? gitColumns({ index, gitDir: target2.repoDir, record, authorEmails: authorEmails2.length ? authorEmails2 : null }) : {};
-      if (!authorEmails2.length) {
-        git2["feature.author.repo_commits_prior"] = null;
-        git2["feature.author.touched_file_commits_prior"] = null;
-      }
-      const extracted = extractPrFeatures({
-        record,
-        evidence: safeEvidence,
-        ci: ci2,
-        git: git2,
-        historicalOnly: true,
-        ...commitOids ? { mergedHeadCommitOids: commitOids } : {},
-        landingMessage: record.batched ? null : index.landingMessages.get(record.merge_sha) ?? null
-      });
-      const values = { ...extracted.features, "segment.agent.exact_model": null };
-      if (record.author_login === null || record.author_type === null) values["segment.agent.marked_by_account"] = null;
-      if (record.author_login === null) values["segment.author.dependency_bot"] = null;
-      if (evidence3?.head_ref == null) values["segment.agent.marked_by_branch"] = null;
-      if (!pinned) {
-        values["feature.shape.member_commits"] = null;
-        values["feature.shape.diff_uncertain"] = mismatch ? true : null;
-      }
-      const title = evidence3 ? titleAt(evidence3, record.merged_at, true) : null;
-      const body = evidence3 ? bodyAt(evidence3, record.merged_at, true) : null;
-      const text = title !== null && body !== null ? `${title}
-
-${body}` : void 0;
-      const descriptor3 = text === void 0 ? {} : deriveTaskDescriptor({ taskText: text });
-      const text_descriptor = { task_type: descriptor3.task_type ?? null, complexity: descriptor3.complexity ?? null, description_length_bucket: bucketDescription(text) };
-      missing.github_history += Object.values(text_descriptor).filter((value) => value === null).length;
-      const identityKnown = evidence3 !== null && record.author_login !== null && record.author_type !== null && evidence3.head_ref !== null;
-      if (!identityKnown && values["feature.agent.marker_present"] === false) {
-        values["feature.agent.marker_present"] = null;
-        values["feature.agent.tool_family"] = null;
-      }
-      const marker = values["feature.agent.marker_present"];
-      const agent_at_merge = marker === true ? "agent" : marker === false && identityKnown ? "not_agent_signal" : "unknown";
-      for (const entry2 of REWORK_RISK_FEATURE_MANIFEST.entries) {
-        if (values[entry2.name] !== null) continue;
-        const reason = entry2.name.startsWith("segment.ci.") ? "ci" : entry2.name.startsWith("segment.provenance.") ? "instrumentation" : entry2.name.startsWith("feature.agent.") || entry2.name.startsWith("segment.agent.") ? "agent" : mismatch && entry2.as_of_source.startsWith("git_") ? "landing_unavailable" : entry2.as_of_source.startsWith("git_") ? "git" : "github_history";
-        missing[reason]++;
-      }
-      return { pr_number: record.pr_number, merge_sha: record.merge_sha, agent_at_merge, text_descriptor, values };
-    });
-    const seen = new Set(rows.map((row) => row.pr_number));
-    for (const pr2 of input.prs) if (!seen.has(pr2.pr_number)) {
-      missing.landing_unavailable += REWORK_RISK_FEATURE_MANIFEST.entries.length + TEXT_DESCRIPTOR_FIELDS;
-      rows.push({ ...pr2, agent_at_merge: "unknown", text_descriptor: { task_type: null, complexity: null, description_length_bucket: null }, values: Object.fromEntries(REWORK_RISK_FEATURE_MANIFEST.entries.map((entry2) => [entry2.name, null])) });
-    }
-    rows.sort((a, b) => a.pr_number - b.pr_number);
-    return { rows, missing };
-  } finally {
-    rmSync5(temp, { recursive: true, force: true });
-  }
-}
-
-// src/orchestrate/corrective-labels.ts
-function collectCorrectiveLabels(input) {
-  const { target: target2, runGit: runGit3, graphql } = input;
-  const repo = `${target2.owner}/${target2.repo}`;
-  const {
-    schema_version: _schema,
-    definition_version: _definition,
-    ...envelope
-  } = correctiveEnvelope(input.branchName, input.to, input.to);
-  void _schema;
-  void _definition;
-  const records = enumerateCorpusRepo(
-    {
-      repo,
-      branch: target2.integrationBranch,
-      defaultBranchNames: [input.branchName],
-      from: input.from,
-      until: corpusUntil(input.to)
-    },
-    { runGit: runGit3, graphql }
-  ).records;
-  const wanted = new Set(
-    input.prs.map((pr2) => `${pr2.pr_number}:${pr2.merge_sha}`)
-  );
-  const keyOf2 = (record) => `${record.pr_number}:${record.merge_sha}`;
-  const originals = records.filter((record) => wanted.has(keyOf2(record)));
-  const laterPrs = records.filter((record) => !wanted.has(keyOf2(record)));
-  const crossReferences = prefetchCrossReferences(
-    repo,
-    originals.map((record) => record.pr_number),
-    graphql
-  );
-  const issues = prefetchIssueMeta(
-    repo,
-    records.flatMap((record) => record.closing_issues),
-    graphql
-  );
-  const result2 = correctiveCorpusRepo(
-    {
-      repo,
-      branch: target2.integrationBranch,
-      originals,
-      laterPrs,
-      from: input.from,
-      asOf: input.to,
-      crossReferences,
-      issues,
-      szz: input.szz,
-      s2Rows: []
-    },
-    // The scan's pinned clock, so a re-scan gives the same envelope.
-    {
-      runGit: runGit3,
-      now: () => input.to,
-      ...input.onDiagnostic ? { onDiagnostic: input.onDiagnostic } : {}
-    }
-  );
-  const covered = new Map(
-    originals.map((record) => [keyOf2(record), record.pr_url])
-  );
-  const failed = new Set(result2.failedPairs);
-  const unmeasured = new Set(
-    result2.candidates.filter((candidate) => failed.has(candidate.candidate_id)).map((candidate) => candidate.original.pr_url)
-  );
-  for (const [key, url] of covered)
-    if (unmeasured.has(url)) covered.delete(key);
-  if (result2.szz.failed > 0) covered.clear();
-  return { repairPairs: result2.repairPairs, covered, envelope };
-}
-
 // src/retrospective/scorer.ts
 import { createHash as createHash19 } from "node:crypto";
 var HEAD_ARTIFACT_SCHEMA = "hokusai-head-artifact/fixture-1";
@@ -21829,8 +21884,8 @@ function parseEnvelope(value) {
     model: value.model
   };
 }
-var DAY_MS9 = 864e5;
-var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS9 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
+var DAY_MS10 = 864e5;
+var cutoffsMature = (rows, labels, trainedAt, horizonDays) => Date.parse(rows) + horizonDays * DAY_MS10 <= Date.parse(labels) && Date.parse(labels) <= Date.parse(trainedAt);
 function parseTraining(value, trainedAt, horizonDays) {
   if (!hasExactly(value, [
     "corpus_id",
@@ -22135,7 +22190,7 @@ var PRECOMPUTED_SCORES_SCHEMA = "rework_risk_scores/1.1.0";
 var PRECOMPUTED_ARTIFACT_FORMAT = "rework-risk-model-joblib";
 var CORPUS_ID = "rework-risk-development";
 var HEAD_REF2 = "head-1";
-var DAY_MS10 = 864e5;
+var DAY_MS11 = 864e5;
 var ScoreAfterMergeError = class extends Error {
   constructor(prNumber) {
     super(`The score for PR #${prNumber} was built for a time after it merged`);
@@ -22239,7 +22294,7 @@ function loadPrecomputedScores(input) {
   const labelsObservedBy = timestamp2(target2.label_as_of);
   const trainedAt = timestamp2(model.training_dataset_created_at);
   const repoCount = header.training_repository_count;
-  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2564.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS10 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
+  if (!rowsMergedBefore || !labelsObservedBy || !trainedAt || !SHA2564.test(String(model.training_rows_sha256)) || !Number.isInteger(repoCount) || repoCount < 1 || typeof horizon3 !== "number" || Date.parse(rowsMergedBefore) + horizon3 * DAY_MS11 > Date.parse(labelsObservedBy) || Date.parse(labelsObservedBy) > Date.parse(trainedAt) || typeof reader.model !== "string" || !MODEL_ID.test(reader.model) || typeof reader.knowledge_cutoff !== "string" || !DATE.test(reader.knowledge_cutoff))
     failed.add("training_provenance_invalid");
   if (header.split !== "leave-repo-out") failed.add("split_unsupported");
   if (!input.membership || input.membership.size === 0)
@@ -22810,7 +22865,7 @@ var EXIT_OK = 0;
 var EXIT_INTERNAL = 1;
 var EXIT_INVALID_INPUT = 2;
 var EXIT_UPSTREAM = 3;
-var USAGE = `usage: hokusai-scan <label|extract|scan|report> [options]
+var USAGE = `usage: hokusai-scan <label|extract|scan|report|outcomes> [options]
 
 label    --repo <path> --integration-branch <name> [--integration-mode promotion|direct]
          [--github-repo <owner/name>]
@@ -22832,6 +22887,11 @@ report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
           The --retrospective-* options pin a head artifact and must be given together.
           See docs/arbiter/retrospective-scan.md)
+outcomes --repo <path> --github-repo <owner/name> --branch <name> --prs <json>
+         --definition <cr-x.y.z> [--horizon 14|30|60] [--as-of <iso>]
+         [--token-env <NAME>] [--wait-on-rate-limit] [--out <path|->]
+         (for merged PRs you name, was each reverted or repaired within the horizon?
+          --prs holds [{"pr_number": 1, "merge_sha": "<sha>"}]; one JSON line per PR; HOK-3720)
 
 shadow-score     --data-dir <path> --integration-branch <name> [--repo <path>]
                  [--github-repo <owner/name>] [--threshold 0.5]
@@ -22923,6 +22983,10 @@ var OPTION_SPEC = {
   "exclude-corpus-manifest": { type: "string", multiple: true },
   "exclude-hashes": { type: "string" },
   "attribution-config": { type: "string" },
+  "branch": { type: "string" },
+  "prs": { type: "string" },
+  "definition": { type: "string" },
+  "horizon": { type: "string" },
   "contribute": { type: "boolean" },
   "dry-run": { type: "boolean" },
   "api-key-env": { type: "string" },
@@ -22969,8 +23033,8 @@ function runScanCli(argv, io) {
       const result2 = runCorpusCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd() });
       return { exitCode: result2.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
-    if (command !== "label" && command !== "extract" && command !== "scan") {
-      throw new ScanInputError(`unknown subcommand ${command}; expected label, extract, or scan`);
+    if (command !== "label" && command !== "extract" && command !== "scan" && command !== "outcomes") {
+      throw new ScanInputError(`unknown subcommand ${command}; expected label, extract, scan, or outcomes`);
     }
     let values;
     try {
@@ -22991,7 +23055,9 @@ function runScanCli(argv, io) {
     const outSpec = values.out ?? "-";
     let output;
     let rowCount;
-    if (command === "label") {
+    if (command === "outcomes") {
+      ({ output, rowCount } = runOutcomes(context, values, repoDir, asOf ?? /* @__PURE__ */ new Date()));
+    } else if (command === "label") {
       ({ output, rowCount } = runLabel2(context, {
         repoDir,
         offline,
@@ -23322,6 +23388,59 @@ function requireGithubRepo(context, repoDir, explicit) {
     `github repo detected from origin remote: ${detected.owner}/${detected.repo}`
   );
   return detected;
+}
+function parseOutcomePrs(path4) {
+  if (!path4) throw new ScanInputError("outcomes requires --prs <json file>");
+  let rows;
+  try {
+    rows = JSON.parse(readFileSync18(resolve10(path4), "utf8"));
+  } catch {
+    throw new ScanInputError("--prs must point to valid JSON");
+  }
+  if (!Array.isArray(rows)) throw new ScanInputError("--prs must hold a JSON array");
+  return rows.map((row) => {
+    if (!Number.isInteger(row?.pr_number) || row.pr_number < 1 || !/^[0-9a-f]{40}$/.test(String(row.merge_sha))) {
+      throw new ScanInputError("each --prs item needs a pr_number and a 40-character merge_sha");
+    }
+    return { pr_number: row.pr_number, merge_sha: row.merge_sha };
+  });
+}
+function runOutcomes(context, values, repoDir, asOf) {
+  if (values.offline === true) throw new ScanInputError("outcomes reads later PRs from GitHub and cannot run --offline");
+  const definition = values.definition;
+  if (!definition || !Object.hasOwn(CORRECTIVE_REWORK_DEFINITIONS, definition)) {
+    throw new ScanInputError(`--definition must be one of ${Object.keys(CORRECTIVE_REWORK_DEFINITIONS).join(", ")}`);
+  }
+  const [horizonDays, ...others] = validateHorizons(values.horizon ?? "30");
+  if (!horizonDays || others.length) throw new ScanInputError("--horizon takes one of 14, 30, 60");
+  const githubRepo = validateGithubRepo(values["github-repo"]);
+  if (!githubRepo) throw new ScanInputError("outcomes requires --github-repo <owner/name>");
+  const prs = parseOutcomePrs(values.prs);
+  const diag = makeDiagnostics(context);
+  const rateLimitWait = values["wait-on-rate-limit"] === true ? { maxWaitMs: 2 * 60 * 60 * 1e3, onWait: (ms2) => diag.warn(`GitHub rate limit reached; waiting ${Math.ceil(ms2 / 1e3)}s`) } : void 0;
+  const { target: target2, deps } = buildLabellerWorld(context, {
+    repoDir,
+    offline: false,
+    asOf,
+    githubRepo,
+    integrationMode: "direct",
+    rateLimitWait,
+    integrationBranch: validateIntegrationBranch(values.branch, "direct")
+  });
+  const { graphql } = createDefaultScanGitHubClient({ ...githubRepo, repoDir, ...context.token ? { token: context.token } : {} }, { rateLimitWait });
+  if (!graphql) throw new ScanUpstreamError("GitHub GraphQL is unavailable");
+  const rows = collectOutcomes({
+    target: target2,
+    runGit: deps.runGit,
+    graphql,
+    prs,
+    definition,
+    horizonDays,
+    asOf,
+    onDiagnostic: (line) => diag.info(line.replace(/^(info|warn|error): /, ""))
+  });
+  return { output: rows.map((row) => `${JSON.stringify(row)}
+`).join(""), rowCount: rows.length };
 }
 function buildLabellerWorld(context, params) {
   const diag = makeDiagnostics(context);

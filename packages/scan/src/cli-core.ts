@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
-import type { ArbiterSurvivalLabelV1, HorizonDays, IntegrationMode } from '@hokusai/core';
+import { CORRECTIVE_REWORK_DEFINITIONS, type ArbiterSurvivalLabelV1, type HorizonDays, type IntegrationMode } from '@hokusai/core';
 import { extractCandidateFeatures } from './candidate-features.js';
 import { SCAN_CONTRACT, scanContractVersion } from './contract.js';
 import {
@@ -63,6 +63,7 @@ import { runExampleCli } from './example-reports/cli.js';
 import { runExamplePublishCli } from './example-reports/publish.js';
 import { runScoredReportCli } from './scored-report/cli.js';
 import { createOfflineScanGitHubClient } from './orchestrate/github.js';
+import { collectOutcomes, type OutcomePr } from './orchestrate/outcomes.js';
 import { IntegrationBranchError, resolveIntegrationBranch } from './orchestrate/integration-branch.js';
 import { runReportScan, RetrospectiveUnavailableError, type RetrospectivePin, type RetrospectiveScanResult, type RetrospectiveScoresPin } from './orchestrate/scan-report.js';
 import { TrainingExclusion } from './example-reports/select.js';
@@ -93,7 +94,7 @@ export interface CliRunResult {
   summaryLines: string[];
 }
 
-const USAGE = `usage: hokusai-scan <label|extract|scan|report> [options]
+const USAGE = `usage: hokusai-scan <label|extract|scan|report|outcomes> [options]
 
 label    --repo <path> --integration-branch <name> [--integration-mode promotion|direct]
          [--github-repo <owner/name>]
@@ -115,6 +116,11 @@ report   [<github-url|owner/name>] [--repo <path>] [--integration-branch <name>]
          (--report-v2 emits the proposed arbiter_report/v2 instead of v1; off by default.
           The --retrospective-* options pin a head artifact and must be given together.
           See docs/arbiter/retrospective-scan.md)
+outcomes --repo <path> --github-repo <owner/name> --branch <name> --prs <json>
+         --definition <cr-x.y.z> [--horizon 14|30|60] [--as-of <iso>]
+         [--token-env <NAME>] [--wait-on-rate-limit] [--out <path|->]
+         (for merged PRs you name, was each reverted or repaired within the horizon?
+          --prs holds [{"pr_number": 1, "merge_sha": "<sha>"}]; one JSON line per PR; HOK-3720)
 
 shadow-score     --data-dir <path> --integration-branch <name> [--repo <path>]
                  [--github-repo <owner/name>] [--threshold 0.5]
@@ -207,6 +213,10 @@ const OPTION_SPEC = {
   'exclude-corpus-manifest': { type: 'string', multiple: true },
   'exclude-hashes': { type: 'string' },
   'attribution-config': { type: 'string' },
+  'branch': { type: 'string' },
+  'prs': { type: 'string' },
+  'definition': { type: 'string' },
+  'horizon': { type: 'string' },
   'contribute': { type: 'boolean' },
   'dry-run': { type: 'boolean' },
   'api-key-env': { type: 'string' },
@@ -262,8 +272,8 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
       const result = runCorpusCli(command, rest, { writeStdout: io.writeStdout, writeStderr: io.writeStderr, cwd: process.cwd() });
       return { exitCode: result.exitCode, rowCount: 0, outputPath: null, summaryLines: [] };
     }
-    if (command !== 'label' && command !== 'extract' && command !== 'scan') {
-      throw new ScanInputError(`unknown subcommand ${command}; expected label, extract, or scan`);
+    if (command !== 'label' && command !== 'extract' && command !== 'scan' && command !== 'outcomes') {
+      throw new ScanInputError(`unknown subcommand ${command}; expected label, extract, scan, or outcomes`);
     }
 
     let values: Record<string, string | boolean | string[] | undefined>;
@@ -289,7 +299,9 @@ export function runScanCli(argv: readonly string[], io: CliIo): CliRunResult {
     let output: string;
     let rowCount: number;
 
-    if (command === 'label') {
+    if (command === 'outcomes') {
+      ({ output, rowCount } = runOutcomes(context, values, repoDir, asOf ?? new Date()));
+    } else if (command === 'label') {
       ({ output, rowCount } = runLabel(context, {
         repoDir,
         offline,
@@ -596,6 +608,52 @@ interface LabelParams {
   horizons: HorizonDays[];
   maxPrs: number;
   includeLinkedReferences: false | undefined;
+}
+
+function parseOutcomePrs(path: string | undefined): OutcomePr[] {
+  if (!path) throw new ScanInputError('outcomes requires --prs <json file>');
+  let rows: unknown;
+  try { rows = JSON.parse(readFileSync(resolve(path), 'utf8')); } catch { throw new ScanInputError('--prs must point to valid JSON'); }
+  if (!Array.isArray(rows)) throw new ScanInputError('--prs must hold a JSON array');
+  return rows.map((row: Partial<OutcomePr> | null) => {
+    if (!Number.isInteger(row?.pr_number) || row!.pr_number! < 1 || !/^[0-9a-f]{40}$/.test(String(row!.merge_sha))) {
+      throw new ScanInputError('each --prs item needs a pr_number and a 40-character merge_sha');
+    }
+    return { pr_number: row!.pr_number!, merge_sha: row!.merge_sha! };
+  });
+}
+
+function runOutcomes(
+  context: CommandContext,
+  values: Record<string, string | boolean | string[] | undefined>,
+  repoDir: string,
+  asOf: Date,
+): { output: string; rowCount: number } {
+  if (values.offline === true) throw new ScanInputError('outcomes reads later PRs from GitHub and cannot run --offline');
+  const definition = values.definition as string | undefined;
+  if (!definition || !Object.hasOwn(CORRECTIVE_REWORK_DEFINITIONS, definition)) {
+    throw new ScanInputError(`--definition must be one of ${Object.keys(CORRECTIVE_REWORK_DEFINITIONS).join(', ')}`);
+  }
+  const [horizonDays, ...others] = validateHorizons((values.horizon as string | undefined) ?? '30');
+  if (!horizonDays || others.length) throw new ScanInputError('--horizon takes one of 14, 30, 60');
+  const githubRepo = validateGithubRepo(values['github-repo'] as string | undefined);
+  if (!githubRepo) throw new ScanInputError('outcomes requires --github-repo <owner/name>');
+  const prs = parseOutcomePrs(values.prs as string | undefined);
+  const diag = makeDiagnostics(context);
+  const rateLimitWait: RateLimitWait | undefined = values['wait-on-rate-limit'] === true
+    ? { maxWaitMs: 2 * 60 * 60 * 1000, onWait: (ms) => diag.warn(`GitHub rate limit reached; waiting ${Math.ceil(ms / 1000)}s`) }
+    : undefined;
+  const { target, deps } = buildLabellerWorld(context, {
+    repoDir, offline: false, asOf, githubRepo, integrationMode: 'direct', rateLimitWait,
+    integrationBranch: validateIntegrationBranch(values.branch as string | undefined, 'direct'),
+  });
+  const { graphql } = createDefaultScanGitHubClient({ ...githubRepo, repoDir, ...(context.token ? { token: context.token } : {}) }, { rateLimitWait });
+  if (!graphql) throw new ScanUpstreamError('GitHub GraphQL is unavailable');
+  const rows = collectOutcomes({
+    target, runGit: deps.runGit, graphql, prs, definition, horizonDays, asOf,
+    onDiagnostic: (line) => diag.info(line.replace(/^(info|warn|error): /, '')),
+  });
+  return { output: rows.map((row) => `${JSON.stringify(row)}\n`).join(''), rowCount: rows.length };
 }
 
 function buildLabellerWorld(
