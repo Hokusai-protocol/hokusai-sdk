@@ -19,7 +19,11 @@ esac
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -qy --no-install-recommends ca-certificates curl git python3 python3-boto3 xz-utils
+apt-get install -qy --no-install-recommends ca-certificates curl python3 python3-boto3 software-properties-common xz-utils
+# The scan uses "git backfill", which Ubuntu 24.04's own Git is too old to have.
+add-apt-repository -y ppa:git-core/ppa
+apt-get install -qy --no-install-recommends git
+[ -x "$(git --exec-path)/git" ] && git --list-cmds=main | grep -qx backfill || { echo "Git has no backfill command" >&2; exit 1; }
 
 fetch() { # url sha256 strip-into
   local file; file="$(mktemp)"
