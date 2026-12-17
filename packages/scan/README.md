@@ -79,6 +79,15 @@ hokusai-scan scan    --repo <path> --integration-branch <name> --pr <n>
   value named by `--api-key-env`; the endpoint is experimental and pending.
   `--contribute --dry-run` writes the exact request body without posting.
 
+- `outcomes` answers, for merged PRs you name, whether each was reverted or
+  explicitly repaired within a horizon (default 30 days). It emits one JSON line
+  per PR with a `status`: `known`, `immature` (the horizon hasn't passed) or
+  `not_covered` (the PR wasn't found on `--branch`, or its history couldn't be
+  read). `reworked` is null unless the status is `known`, so a gap is never read
+  as "not reworked". Pass the branch the PRs merged into, with its history fetched
+  locally; a `--filter=blob:none` clone works. Only fixes that landed on that branch
+  count. Diagnostics name the repo and can name PRs.
+
 Conventions:
 
 - **stdout is data, stderr is diagnostics** — every stderr line is prefixed

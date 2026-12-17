@@ -207,6 +207,7 @@ export { createOfflineScanGitHubClient, type ScanGitHubClient, type ScanPullRequ
 export { readScanState, writeScanState, scanConfigHash, type ScanStateHeader, type ScanStateRow, type ScanStateSnapshot, type ScanStateVersions } from './orchestrate/state.js';
 export { enumerateCorpusRepo, type CorpusEnumerateDeps, type CorpusEnumerateTarget, type CorpusEnumerationStats, type CorpusPrRecord, type GraphqlRunner, type LandedBy } from './corpus/enumerate.js';
 export { extractCorpusPrNumbers } from './corpus/pr-refs.js';
+export { collectOutcomes, type OutcomePr, type OutcomeStatus, type PrOutcome } from './orchestrate/outcomes.js';
 export { parseCohortManifest, runnableRepos, RUNNABLE_STATUSES, type CohortManifest, type CohortRepo, type CohortStatus } from './corpus/manifest.js';
 export { hashRepo, hashRepoId, isRepoDatabaseId, repoKey } from './repo-identity.js';
 export { decideExample, parseExampleManifest, TrainingExclusion, EXAMPLE_SELECTION_VERSION, EXCLUDED_REASON, type ExampleCandidate, type ExampleDecision, type ExampleManifest, type ExampleProbeInput, type ExampleProbeMetrics, type ExampleThresholds } from './example-reports/select.js';
