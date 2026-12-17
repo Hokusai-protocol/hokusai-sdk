@@ -1,0 +1,23 @@
+[Unit]
+Description=Rework Risk repository scans (HOK-3725)
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/data
+ConditionPathExists=/data/scan/queue.json
+
+[Service]
+User=scan
+EnvironmentFile=/etc/rework-scan.env
+ExecStart=/opt/hokusai-sdk/scripts/corpus/server/with-token.sh python3 -u /opt/hokusai-sdk/scripts/corpus/scan-queue.py --root /data/scan run
+Restart=always
+RestartSec=60
+TimeoutStopSec=120
+# A scan that uses too much memory fails alone. The queue keeps running and tries it again later.
+OOMPolicy=continue
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/data
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -18482,6 +18482,7 @@ function secondsUntilReset() {
 var blockingSleep = (ms2) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms2);
 };
+var LABEL_GIT_MAX_BUFFER = 256 * 1024 * 1024;
 function createGhGraphql(sleep, log, ciDeadline, run = execArgvCommand) {
   return (query, variables) => {
     const args = ["api", "graphql", "-f", `query=${query}`];
@@ -18985,7 +18986,7 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
       const { branch } = JSON.parse(readFileSync11(join14(repoDir, "enumeration.json"), "utf8"));
       const originals = readJsonl2(join14(repoDir, "prs.jsonl"));
       const gitDir = join14(repoDir, "repo.git");
-      const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
+      const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: LABEL_GIT_MAX_BUFFER });
       const cache = fileCache(join14(repoDir, "graphql"));
       const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
       const defaultBranchNames = [branch, ...entry2.default_branch_aliases ?? []];
@@ -18997,7 +18998,7 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
         until: asOf,
         destination: repoDir,
         runGit: runGit3,
-        ...archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand("git", ["-C", join14(archiveDir, "repo.git"), ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER }) } } : {},
+        ...archiveDir ? { archive: { dir: archiveDir, runGit: (args) => execArgvCommand("git", ["-C", join14(archiveDir, "repo.git"), ...args], { encoding: "utf8", maxBuffer: LABEL_GIT_MAX_BUFFER }) } } : {},
         enumerate: (from, until) => {
           log(`info: ${entry2.repo}: enumerating fix sources ${from.toISOString()}..${until.toISOString()}`);
           return enumerateCorpusRepo({ repo: entry2.repo, branch, defaultBranchNames, from, until }, { runGit: runGit3, graphql, cache, onDiagnostic: log }).records;

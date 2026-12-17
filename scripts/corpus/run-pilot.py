@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -44,7 +45,9 @@ def clone_copy(src, dest):
     if pending.exists():
         pending = dest.with_name(dest.name + f".partial-{time.monotonic_ns()}")
     try:
-        subprocess.run(["cp", "-cR", str(src), str(pending)], check=True, stderr=subprocess.DEVNULL)
+        # Copy-on-write on both systems, so a later window does not double the disk.
+        flags = ["-cR"] if sys.platform == "darwin" else ["-R", "--reflink=auto"]
+        subprocess.run(["cp", *flags, str(src), str(pending)], check=True, stderr=subprocess.DEVNULL)
     except subprocess.CalledProcessError:
         shutil.copytree(src, pending, dirs_exist_ok=True)
     pending.replace(dest)
@@ -192,7 +195,7 @@ def run_repo(entry, plan, args, cache, jobs, wrapper, key):
         else:
             env = {**os.environ, "PATH": str(wrapper) + os.pathsep + os.environ["PATH"],
                    "PILOT_GH": args.gh, "PILOT_CALLS": str(call_file), "GIT_TERMINAL_PROMPT": "0"}
-            cmd = ["node", "--max-old-space-size=8192", str(args.cli), *command,
+            cmd = ["node", f"--max-old-space-size={args.heap_mb}", str(args.cli), *command,
                    "--manifest", str(args.manifest), "--cache-dir", str(cache), "--repo", repo]
             with (job / f"{stage}.log").open("ab") as log:
                 code = subprocess.run(cmd, env=env, stdout=log, stderr=log, check=False).returncode
@@ -218,6 +221,7 @@ def main():
     parser.add_argument("--archive", action="append", type=Path, default=[])
     parser.add_argument("--repo", action="append")
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--heap-mb", type=int, default=8192)
     parser.add_argument("--retry-ci", action="store_true")
     args = parser.parse_args()
     for field in ("manifest", "work_dir", "sdk_dir"):

@@ -1,0 +1,9 @@
+[Unit]
+Description=Rework Risk scans: daily report
+ConditionPathExists=/data/scan/queue.json
+
+[Service]
+Type=oneshot
+User=scan
+EnvironmentFile=/etc/rework-scan.env
+ExecStart=/usr/bin/python3 /opt/hokusai-sdk/scripts/corpus/scan-queue.py --root /data/scan report --sns-topic ${SNS_TOPIC_ARN}
