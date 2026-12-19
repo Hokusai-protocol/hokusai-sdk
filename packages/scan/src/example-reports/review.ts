@@ -17,6 +17,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_REPORT_POLICY, applyReportSuppression } from '../report/suppression.js';
 import { buildRetrospectiveResult } from '../retrospective/results.js';
 import { checkConsentRecord } from '../scored-report/run.js';
+import { FINE_TUNED_ARTIFACT_FORMAT } from '../retrospective/precomputed.js';
 import { repoKey } from '../repo-identity.js';
 import type { TrainingExclusion } from './select.js';
 
@@ -377,6 +378,9 @@ function reviewV2(input: ExampleReviewInput): ExampleReviewResult {
       consentProblem = (error as Error).message;
     }
   }
+  // 0.2.0 sends PR text to a provider the private-repo disclosure does not name (HOK-3722).
+  if (consentProblem === null && input.repoVisibility === 'private' && retro.heads.some((head) => head.artifact_format !== FINE_TUNED_ARTIFACT_FORMAT))
+    consentProblem = 'a private repository may be scored only with the fine-tuned model';
   add('repository_consent', consentProblem === null, consentProblem ?? undefined);
 
   const page = input.pageText ?? '';
@@ -387,12 +391,15 @@ function reviewV2(input: ExampleReviewInput): ExampleReviewResult {
     return displayedThresholds.some((value) => value === formatted || value === String(threshold.value));
   });
   add('threshold_shown', thresholdShown, 'the rendered report must label each score threshold');
-  add('reader_shown', retro.heads.length > 0 && retro.heads.every((head) => page.includes(head.head_version) && head.reader && page.includes(head.reader.model)), 'the rendered report must name the model version and frontier reader');
+  // A head with no separate reader, such as the fine-tuned model (HOK-3722), names its version only.
+  add('reader_shown', retro.heads.length > 0 && retro.heads.every((head) => page.includes(head.head_version) && (head.reader === null || page.includes(head.reader.model))), 'the rendered report must name the model version and any frontier reader');
 
   const cutoffBlocks = page.split(/PRs merged after the reader['’]s cutoff/i).slice(1);
   const cutoffResults = retro.results.filter((r) => r.period === 'after_reader_cutoff' && r.segment === 'all');
   const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
-  const cutoffShown = cutoffResults.length > 0 && cutoffResults.every((result) => {
+  // With no reader there is no cutoff to show, and there must be no post-cutoff result.
+  const readerless = retro.heads.every((head) => head.reader === null);
+  const cutoffShown = readerless ? cutoffResults.length === 0 : cutoffResults.length > 0 && cutoffResults.every((result) => {
     const calibration = calibrations.find((c) => c.calibration_ref === result.calibration_ref);
     const date = calibration && heads.get(calibration.head_ref)?.reader?.knowledge_cutoff;
     if (!date) return false;

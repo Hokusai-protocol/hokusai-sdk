@@ -17,7 +17,7 @@ import {
   type PublicationOptions,
   type PublicationSite,
 } from './publish.js';
-import { reviewExampleReport } from './review.js';
+import { htmlToText, reviewExampleReport } from './review.js';
 import { buildRetrospectiveResult } from '../retrospective/results.js';
 import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
 import { hashRepo } from '../repo-identity.js';
@@ -57,6 +57,33 @@ function reportFixture(): ArbiterReportV2 {
   return report;
 }
 
+/** The same report as scored by the fine-tuned model: no separate reader, so no cutoff period. */
+function fineTunedFixture(): ArbiterReportV2 {
+  const report = reportFixture();
+  const head = report.retrospective.heads[0]!;
+  head.head_version = '0.3.0';
+  head.artifact_format = 'rework-risk-tinker-manifest';
+  head.reader = null;
+  report.retrospective.results = report.retrospective.results
+    .filter((result) => result.period === 'all')
+    .map(({ target, horizon_days, calibration_ref, segment, period }) =>
+      buildRetrospectiveResult(
+        report.prs,
+        { target, horizon_days, calibration_ref, segment, period },
+        DEFAULT_REPORT_POLICY,
+        null,
+      ),
+    );
+  if (report.retrospective.scored_not_reported)
+    report.retrospective.scored_not_reported.periods =
+      report.retrospective.scored_not_reported.periods.filter(
+        (p) => p.period === 'all',
+      );
+  return report;
+}
+const fineTunedPage =
+  '<main><p>Rework Risk 0.3.0 · Leave-repo-out.</p><p>Flag threshold Score ≥ 0.5</p></main>';
+
 function harness(html = page) {
   const batchDir = mkdtempSync(join(tmpdir(), 'example-publication-'));
   dirs.push(batchDir);
@@ -88,7 +115,9 @@ function harness(html = page) {
   };
   const site = {
     repoIsPublic: vi.fn(() => true),
-    stagedReport: vi.fn<PublicationSite['stagedReport']>().mockResolvedValue({ report: structuredClone(report), page: html }),
+    stagedReport: vi
+      .fn<PublicationSite['stagedReport']>()
+      .mockResolvedValue({ report: structuredClone(report), page: html }),
     setVisibility: vi.fn<PublicationSite['setVisibility']>(),
   };
   return { options, site, report, dir };
@@ -189,15 +218,64 @@ describe('scored review and publication', () => {
     expect(refreshDue(asOf, Date.parse('2026-11-13T00:00:00Z'), 30)).toBe(true);
   });
 
-  it('checks current consent for a private review and excludes held-out repositories', () => {
+  it('passes a fine-tuned report that names no frontier reader (HOK-3722)', () => {
+    const report = fineTunedFixture();
+    const result = reviewExampleReport({
+      report,
+      rescan: report,
+      expectedRepo: repo,
+      repoVisibility: 'public',
+      exclusion: new TrainingExclusion(),
+      pageText: htmlToText(fineTunedPage),
+    });
+    expect(result.checks.filter((check) => !check.passed)).toEqual([]);
+    // It must still name the model version.
+    expect(
+      reviewExampleReport({
+        report,
+        rescan: report,
+        expectedRepo: repo,
+        repoVisibility: 'public',
+        exclusion: new TrainingExclusion(),
+        pageText: htmlToText(fineTunedPage.replace('0.3.0', '')),
+      }).checks,
+    ).toContainEqual(
+      expect.objectContaining({ code: 'reader_shown', passed: false }),
+    );
+  });
+
+  it('never passes a private report scored by 0.2.0, even with consent', () => {
     const report = reportFixture();
+    const consentRecord = JSON.stringify({
+      repo,
+      who: 'owner',
+      when: '2026-10-14T00:00:00Z',
+      disclosure_version: 'v1',
+    });
+    expect(
+      reviewExampleReport({
+        report,
+        rescan: report,
+        expectedRepo: repo,
+        repoVisibility: 'private',
+        consentRecord,
+        exclusion: new TrainingExclusion(),
+        pageText: page + " Read with the owner's consent.",
+      }).checks,
+    ).toContainEqual(
+      expect.objectContaining({ code: 'repository_consent', passed: false }),
+    );
+  });
+
+  it('checks current consent for a private review and excludes held-out repositories', () => {
+    const report = fineTunedFixture();
     const input = {
       report,
       rescan: report,
       expectedRepo: repo,
       repoVisibility: 'private' as const,
       exclusion: new TrainingExclusion(),
-      pageText: page + " Read with the owner's consent.",
+      pageText: htmlToText(fineTunedPage) + " Read with the owner's consent.",
     };
     expect(reviewExampleReport(input).checks).toContainEqual(
       expect.objectContaining({ code: 'repository_consent', passed: false }),

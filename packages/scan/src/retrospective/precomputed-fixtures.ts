@@ -4,7 +4,11 @@
  */
 import { createHash } from 'node:crypto';
 import { REWORK_RISK_FEATURE_MANIFEST_VERSION } from '@hokusai/core';
-import { PRECOMPUTED_SCORES_SCHEMA } from './precomputed.js';
+import {
+  FINE_TUNED_INPUT_CONTRACT,
+  FINE_TUNED_SCORES_SCHEMA,
+  PRECOMPUTED_SCORES_SCHEMA,
+} from './precomputed.js';
 
 export interface ScoresFixtureRow {
   pr_number: number;
@@ -96,6 +100,62 @@ export function scoresFixture(
     target: 'cr-0.2.0',
     horizon_days: 30,
   };
+}
+
+/** The threshold HOK-3659 set for the fine-tuned model. Never 0.2.0's 0.0508. */
+export const FINE_TUNED_FIXTURE_THRESHOLD = 0.041633065809281465;
+
+/**
+ * A scores file as the fine-tuned scorer writes it (HOK-3722): no reader, a text input
+ * contract, the training-overlap check and list-price spend. Scores are made up.
+ */
+export function fineTunedScoresFixture(
+  repo: string,
+  rows: readonly ScoresFixtureRow[],
+  edit?: Parameters<typeof scoresFixture>[2],
+) {
+  return scoresFixture(repo, rows, (value) => {
+    const model = value.header.model as Record<string, unknown>;
+    delete model.recipe_sha256;
+    delete model.feature_manifest_version;
+    delete model.scikit_learn_version;
+    delete model.training_rows;
+    Object.assign(model, {
+      model_version: 'rework-risk/0.3.0',
+      kind: 'fine_tuned',
+      base_model: 'fixture/base-model',
+      base_model_released: '2026-11-20',
+      seeds: [0, 1, 2],
+      aggregation: 'mean_log_odds',
+      input_contract: FINE_TUNED_INPUT_CONTRACT,
+      reader: null,
+      threshold: {
+        probability: FINE_TUNED_FIXTURE_THRESHOLD,
+        source: 'fixture',
+      },
+    });
+    Object.assign(value.header, {
+      schema_version: FINE_TUNED_SCORES_SCHEMA,
+      training_repository_count: 188,
+      training_overlap: { checked: true, in_training: false },
+      visibility: 'public',
+      consent: null,
+      not_scored: {},
+      spend: {
+        cap_usd: 1,
+        actual_usd: 0.0078,
+        window_usd: 0.0078,
+        pricing: 'list',
+        usd_per_mtok: 0.15,
+        rows_scored: rows.length,
+        usd_per_pr: rows.length ? 0.0078 / rows.length : 0,
+        reservation_usd_per_row: 0,
+      },
+    });
+    for (const row of value.rows)
+      row.flagged = (row.probability as number) >= FINE_TUNED_FIXTURE_THRESHOLD;
+    edit?.(value);
+  });
 }
 
 /** A membership check over a fixed list of repos. */

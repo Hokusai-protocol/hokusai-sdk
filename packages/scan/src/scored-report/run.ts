@@ -18,9 +18,17 @@
  * - Resumable and safe to re-run: `<out>/scored-report-state.json` records each
  *   step. A finished step whose output exists is skipped. The scorer caches
  *   every answer it paid for, so a re-run makes no new model requests.
+ * - Two models (HOK-3722). `--model` ending in `.json` is the fine-tuned model's
+ *   manifest, the one the live Check serves, so a report and its repo's Check
+ *   come from the same model. Anything else is a fitted `rework-risk/0.2.0` file.
+ *   An `--out` scored with one model is never scored again with the other.
  * - Private repositories: the run stops before anything is collected unless a
- *   consent record for this repository is supplied (HOK-3550).
+ *   consent record for this repository is supplied (HOK-3550), and only the
+ *   fine-tuned model scores them: 0.2.0 sends PR text to a provider the
+ *   disclosure does not name.
  * - Training and held-out repositories are refused, with one reason for both.
+ *   For the fine-tuned model the scorer also checks the manifest's own training
+ *   list, before anything is collected.
  * - Raw titles, bodies and diffs stay under `<out>/corpus/` and the scorer's
  *   cache. `<out>` must be outside any git work tree. The scores file and the
  *   report carry numbers and hashes only.
@@ -51,7 +59,7 @@ export const SCORED_REPORT_STEPS = [
   'report',
 ] as const;
 export type ScoredReportStep = (typeof SCORED_REPORT_STEPS)[number];
-/** The target and horizon `rework-risk/0.2.0` was trained for. A scores file for anything else is refused. */
+/** The target and horizon both Rework Risk models were trained for. A scores file for anything else is refused. */
 export const SCORED_REPORT_TARGET = 'cr-0.2.0';
 export const SCORED_REPORT_HORIZON_DAYS = 30;
 export const SCORED_REPORT_DEFAULTS = Object.freeze({
@@ -108,6 +116,16 @@ export interface ScoredReportState {
     spent_usd: number;
     window_usd: number;
     model_file_sha256: string | null;
+    /** The model that scored the report, e.g. `rework-risk/0.3.0`. Absent in older state files. */
+    model_version?: string | null;
+    /** The fine-tuned model's base model. Null for 0.2.0. */
+    base_model?: string | null;
+    /** The window's cost divided by the PRs it scored: what a quote is checked against (HOK-3743). */
+    usd_per_pr?: number | null;
+    /** `list` for the fine-tuned model on Tinker, `batch` for 0.2.0's reader. */
+    pricing?: string | null;
+    /** The disclosure a private repository's consent was given under. Null for a public one. */
+    disclosure_version?: string | null;
   } | null;
   totals: { wall_ms: number; cost_usd: number };
 }
@@ -125,6 +143,11 @@ export interface ScoredReportDeps {
   runCli(args: readonly string[], logPath?: string): CommandResult;
   /** Runs the data pipeline's scorer with the arguments after `score`. Exit 2: stopped at the cap, resumable. */
   runScorer(args: readonly string[], logPath?: string): CommandResult;
+  /**
+   * Whether the fine-tuned model trained on this repository, from the manifest's hashed list
+   * (`rework_risk.py overlap`). Throws when it cannot tell. Never lists other repositories.
+   */
+  trainedOn?(repo: string, model: string): boolean;
   insideGitWorkTree(dir: string): boolean;
   now(): number;
   log(line: string): void;
@@ -139,7 +162,7 @@ export interface ScoredReportOptions {
   maxPrs?: number;
   /** The most the report's readings may cost, in dollars, over every run into this directory. */
   capUsd: number;
-  /** The fitted model file. */
+  /** The fitted 0.2.0 model file, or the fine-tuned model's manifest (`.json`). */
   model: string;
   /** Consent record for a private repository (HOK-3550). */
   consent?: string;
@@ -162,6 +185,7 @@ export class ScoredReportRefusal extends Error {
       | 'membership_unverifiable'
       | 'consent_required'
       | 'consent_invalid'
+      | 'private_needs_fine_tuned'
       | 'out_inside_git'
       | 'state_mismatch'
       | 'invalid_option',
@@ -192,9 +216,13 @@ export const scoredReportPaths = (outDir: string, repo: string) => {
  * keeps merges from `lookback_days` to `min_age_days` before `as_of`, both ends included, to
  * the second. The scorer keeps `from <= merged < until`, so `until` is one second past the end.
  */
-export function scoredReportWindow(asOf: string, plan: Pick<ScoredReportPlan, 'lookback_days' | 'min_age_days'>): { from: string; until: string } {
+export function scoredReportWindow(
+  asOf: string,
+  plan: Pick<ScoredReportPlan, 'lookback_days' | 'min_age_days'>,
+): { from: string; until: string } {
   const asOfSeconds = Math.floor(Date.parse(asOf) / 1000);
-  const second = (s: number) => new Date(s * 1000).toISOString().replace('.000Z', 'Z');
+  const second = (s: number) =>
+    new Date(s * 1000).toISOString().replace('.000Z', 'Z');
   return {
     from: second(asOfSeconds - plan.lookback_days * 86_400),
     until: second(asOfSeconds - (plan.min_age_days ?? 0) * 86_400 + 1),
@@ -319,6 +347,9 @@ export function scoredReportScanArgs(input: {
 const sha256File = (path: string) =>
   createHash('sha256').update(readFileSync(path)).digest('hex');
 
+/** Whether `--model` is the fine-tuned model's manifest rather than a fitted 0.2.0 file. */
+export const isFineTunedModel = (model: string) => model.endsWith('.json');
+
 /** Exit code 0: finished. 2: scoring stopped at the cap; run again with the same `--out` to resume. 1: a step failed. */
 export function runScoredReport(
   opts: ScoredReportOptions,
@@ -364,11 +395,31 @@ export function runScoredReport(
       'membership_unverifiable',
       'no training exclusion list was supplied, so the repository cannot be shown to be unseen',
     );
-  if (opts.exclusion.has(repo))
-    throw new ScoredReportRefusal(
+  const inTraining = () =>
+    new ScoredReportRefusal(
       'in_training_or_holdout',
       `${repo} is in the training or held-out data and cannot be reported as unseen`,
     );
+  if (opts.exclusion.has(repo)) throw inTraining();
+  const fineTuned = isFineTunedModel(opts.model);
+  if (fineTuned) {
+    // The fine-tuned model trained on 187 repos, which no corpus manifest here lists in full.
+    if (!deps.trainedOn)
+      throw new ScoredReportRefusal(
+        'membership_unverifiable',
+        "the fine-tuned model's training list cannot be checked, so the repository cannot be shown to be unseen",
+      );
+    let trained: boolean;
+    try {
+      trained = deps.trainedOn(repo, opts.model);
+    } catch (error) {
+      throw new ScoredReportRefusal(
+        'membership_unverifiable',
+        `the fine-tuned model's training list cannot be checked: ${(error as Error).message}`,
+      );
+    }
+    if (trained) throw inTraining();
+  }
   mkdirSync(opts.outDir, { recursive: true });
   if (deps.insideGitWorkTree(opts.outDir))
     throw new ScoredReportRefusal(
@@ -429,6 +480,11 @@ export function runScoredReport(
     const started = deps.now();
     const visibility = deps.visibility(repo);
     if (visibility === 'private') {
+      if (!fineTuned)
+        throw new ScoredReportRefusal(
+          'private_needs_fine_tuned',
+          `${repo} is private: only the fine-tuned model may score it, under a consent record (HOK-3722)`,
+        );
       if (!opts.consent)
         throw new ScoredReportRefusal(
           'consent_required',
@@ -486,6 +542,22 @@ export function runScoredReport(
     throw new ScoredReportRefusal(
       'consent_required',
       `${repo} is private: scoring needs the owner's consent record (--consent)`,
+    );
+  if (plan.visibility === 'private' && !fineTuned)
+    throw new ScoredReportRefusal(
+      'private_needs_fine_tuned',
+      `${repo} is private: only the fine-tuned model may score it (HOK-3722)`,
+    );
+  // One report, one model: scores from another model file are never extended or mixed in.
+  const modelSha256 = existsSync(opts.model) ? sha256File(opts.model) : null;
+  if (
+    modelSha256 &&
+    state.scoring?.model_file_sha256 &&
+    state.scoring.model_file_sha256 !== modelSha256
+  )
+    throw new ScoredReportRefusal(
+      'state_mismatch',
+      `${paths.state} was scored with another model file; use a new --out`,
     );
 
   const corpusArgs = [
@@ -565,7 +637,15 @@ export function runScoredReport(
     interface ScoresHeader {
       model_file_sha256?: string;
       unresolved_readings?: number;
-      spend?: { window_usd?: number; reservation_usd_per_row?: number };
+      model?: { model_version?: string; base_model?: string };
+      consent?: { disclosure_version?: string } | null;
+      spend?: {
+        window_usd?: number;
+        reservation_usd_per_row?: number;
+        usd_per_pr?: number;
+        rows_scored?: number;
+        pricing?: string;
+      };
     }
     const readHeader = (): { header: ScoresHeader; rows: number } | null => {
       if (!existsSync(paths.scores)) return null;
@@ -592,39 +672,49 @@ export function runScoredReport(
         'score',
         paths.scores,
         (log) =>
-          deps.runScorer([
-            '--repo',
-            repo,
-            '--visibility',
-            plan.visibility,
-            ...(opts.consent ? ['--consent', opts.consent] : []),
-            '--corpus',
-            paths.corpus,
-            '--model',
-            opts.model,
-            '--from',
-            scorerWindow.from,
-            '--until',
-            scorerWindow.until,
-            '--cache-dir',
-            paths.scoreCache,
-            '--cap-usd',
-            String(passCap),
-            '--out',
-            paths.scores,
-          ], log),
+          deps.runScorer(
+            [
+              '--repo',
+              repo,
+              '--visibility',
+              plan.visibility,
+              ...(opts.consent ? ['--consent', opts.consent] : []),
+              '--corpus',
+              paths.corpus,
+              '--model',
+              opts.model,
+              '--from',
+              scorerWindow.from,
+              '--until',
+              scorerWindow.until,
+              '--cache-dir',
+              paths.scoreCache,
+              '--cap-usd',
+              String(passCap),
+              '--out',
+              paths.scores,
+            ],
+            log,
+          ),
         2,
       );
       // The scorer writes what it has even when it stops at the cap.
       const after = status === 'failed' ? null : readHeader();
       if (after) {
         const paid = after.header.spend?.window_usd ?? 0;
+        const spend = after.header.spend ?? {};
         state.scoring = {
           scores_sha256: sha256File(paths.scores),
           rows: after.rows,
           spent_usd: paid,
           window_usd: paid,
           model_file_sha256: after.header.model_file_sha256 ?? null,
+          model_version: after.header.model?.model_version ?? null,
+          base_model: after.header.model?.base_model ?? null,
+          usd_per_pr:
+            spend.usd_per_pr ?? (after.rows > 0 ? paid / after.rows : null),
+          pricing: spend.pricing ?? null,
+          disclosure_version: after.header.consent?.disclosure_version ?? null,
         };
         save();
         if (paid > opts.capUsd + 1e-9) {
