@@ -1,9 +1,12 @@
 /**
- * Precomputed scores for the merge-time retrospective (HOK-3552).
+ * Precomputed scores for the merge-time retrospective (HOK-3552, HOK-3722).
  *
- * `rework-risk/0.2.0` reads each PR's title, description and diff through a
- * language model, so it cannot run inside the scanner. The data pipeline's
- * scoring command (HOK-3549) writes a `rework_risk_scores` file instead, and
+ * Both Rework Risk models read each PR's title, description and diff through a
+ * language model, so neither can run inside the scanner. `rework-risk/0.2.0`
+ * asks a frontier reader and combines its answers with merge-time features
+ * (`rework_risk_scores/1.1.0`). The fine-tuned model the live Check serves
+ * reads the PR itself and has no separate reader (`rework_risk_scores/1.2.0`).
+ * The data pipeline's scoring command (HOK-3549) writes a `rework_risk_scores` file, and
  * this module turns that file into the same value the fixture scorer returns:
  * a head, its calibrations and one prediction per PR. Step 4
  * (`buildRetrospective`) cannot tell the two apart.
@@ -51,11 +54,18 @@ import {
   type ScoringWindow,
 } from './scorer.js';
 
-/** The scores schema this scanner reads. 1.0.0 lacks the model file hash and the per-row `as_of`. */
+/** The 0.2.0 scores schema. 1.0.0 lacks the model file hash and the per-row `as_of`. */
 export const PRECOMPUTED_SCORES_SCHEMA = 'rework_risk_scores/1.1.0' as const;
+/** The fine-tuned model's scores schema: no reader, a text input contract, and a training-overlap check. */
+export const FINE_TUNED_SCORES_SCHEMA = 'rework_risk_scores/1.2.0' as const;
 /** How the head names its artifact: the fitted model file the scores came from. */
 export const PRECOMPUTED_ARTIFACT_FORMAT = 'rework-risk-model-joblib';
+/** The fine-tuned model's artifact: the manifest the live API loads (samplers, threshold, training repos as hashes). */
+export const FINE_TUNED_ARTIFACT_FORMAT = 'rework-risk-tinker-manifest';
+/** What the fine-tuned model reads: the merge-time state of HOK-3026, rendered into its prompt. */
+export const FINE_TUNED_INPUT_CONTRACT = 'jev-state/0.1.0';
 const CORPUS_ID = 'rework-risk-development';
+const FINE_TUNED_CORPUS_ID = 'rework-risk-agent-corpus';
 const HEAD_REF = 'head-1';
 const DAY_MS = 86_400_000;
 
@@ -200,18 +210,26 @@ export function loadPrecomputedScores(
   const reader = model && isObject(model.reader) ? model.reader : null;
   const thresholdFit =
     model && isObject(model.threshold) ? model.threshold : null;
+  const fineTuned =
+    isObject(header) && header.schema_version === FINE_TUNED_SCORES_SCHEMA;
   if (
     !isObject(parsed) ||
     !header ||
     !model ||
     !target ||
-    !reader ||
+    // 0.2.0 must name its reader. The fine-tuned model must say it has none.
+    (fineTuned
+      ? model.reader !== null || model.kind !== 'fine_tuned'
+      : !reader) ||
     !thresholdFit
   ) {
     failed.add('artifact_malformed');
     return unavailable();
   }
-  if (header.schema_version !== PRECOMPUTED_SCORES_SCHEMA)
+  if (
+    header.schema_version !== PRECOMPUTED_SCORES_SCHEMA &&
+    header.schema_version !== FINE_TUNED_SCORES_SCHEMA
+  )
     failed.add('runtime_unsupported');
   if (header.complete !== true || header.unresolved_readings !== 0)
     failed.add('scores_incomplete');
@@ -220,7 +238,13 @@ export function loadPrecomputedScores(
     repoKey(header.repo) !== repoKey(input.repo)
   )
     failed.add('scores_repo_mismatch');
-  if (model.feature_manifest_version !== REWORK_RISK_FEATURE_MANIFEST_VERSION)
+  const contract = fineTuned
+    ? FINE_TUNED_INPUT_CONTRACT
+    : REWORK_RISK_FEATURE_MANIFEST_VERSION;
+  if (
+    (fineTuned ? model.input_contract : model.feature_manifest_version) !==
+    contract
+  )
     failed.add('feature_contract_mismatch');
 
   const [headId, headVersion, ...extra] = String(model.model_version).split(
@@ -235,7 +259,8 @@ export function loadPrecomputedScores(
     extra.length ||
     !SEMVER.test(headVersion) ||
     !SHA256.test(String(header.model_file_sha256)) ||
-    !SHA256.test(String(model.recipe_sha256))
+    // A fitted 0.2.0 file pins its recipe. The fine-tuned manifest pins its samplers itself.
+    (!fineTuned && !SHA256.test(String(model.recipe_sha256)))
   )
     failed.add('artifact_malformed');
   if (threshold === null) failed.add('threshold_provenance_invalid');
@@ -268,10 +293,11 @@ export function loadPrecomputedScores(
     Date.parse(rowsMergedBefore) + horizon * DAY_MS >
       Date.parse(labelsObservedBy) ||
     Date.parse(labelsObservedBy) > Date.parse(trainedAt) ||
-    typeof reader.model !== 'string' ||
-    !MODEL_ID.test(reader.model) ||
-    typeof reader.knowledge_cutoff !== 'string' ||
-    !DATE.test(reader.knowledge_cutoff)
+    (reader &&
+      (typeof reader.model !== 'string' ||
+        !MODEL_ID.test(reader.model) ||
+        typeof reader.knowledge_cutoff !== 'string' ||
+        !DATE.test(reader.knowledge_cutoff)))
   )
     failed.add('training_provenance_invalid');
 
@@ -282,6 +308,15 @@ export function loadPrecomputedScores(
     failed.add('membership_unverifiable');
   else if (input.membership.has(input.repo))
     failed.add('repo_in_training_or_holdout');
+  // The fine-tuned model trained on far more repos than any corpus manifest here lists. Its
+  // scorer checks the repo against the manifest's own training list and says so.
+  if (fineTuned) {
+    const overlap = isObject(header.training_overlap)
+      ? header.training_overlap
+      : null;
+    if (!overlap || overlap.checked !== true || overlap.in_training !== false)
+      failed.add('repo_in_training_or_holdout');
+  }
 
   const rows = parseRows(parsed.rows, threshold, failed);
   if (failed.size) return unavailable();
@@ -291,20 +326,24 @@ export function loadPrecomputedScores(
     head_id: headId!,
     head_version: headVersion!,
     artifact_sha256: header.model_file_sha256 as string,
-    artifact_format: PRECOMPUTED_ARTIFACT_FORMAT,
+    artifact_format: fineTuned
+      ? FINE_TUNED_ARTIFACT_FORMAT
+      : PRECOMPUTED_ARTIFACT_FORMAT,
     feature_contract: Object.freeze({
-      id: REWORK_RISK_FEATURE_MANIFEST_VERSION.split('/')[0]!,
-      version: REWORK_RISK_FEATURE_MANIFEST_VERSION.split('/')[1]!,
+      id: contract.split('/')[0]!,
+      version: contract.split('/')[1]!,
     }),
     target: target.definition_version as string,
     horizon_days: horizon as 14 | 30 | 60,
     score_direction: 'higher_is_riskier' as const,
-    reader: Object.freeze({
-      model: reader.model as string,
-      knowledge_cutoff: reader.knowledge_cutoff as string,
-    }),
+    reader: reader
+      ? Object.freeze({
+          model: reader.model as string,
+          knowledge_cutoff: reader.knowledge_cutoff as string,
+        })
+      : null,
     training: Object.freeze({
-      corpus_id: CORPUS_ID,
+      corpus_id: fineTuned ? FINE_TUNED_CORPUS_ID : CORPUS_ID,
       dataset_version: null,
       dataset_sha256: model.training_rows_sha256 as string,
       repo_count: repoCount as number,
@@ -389,7 +428,9 @@ export function loadPrecomputedScores(
     const landed = new Set(prs.map((pr) => pr.merge_sha));
     const from = window ? Date.parse(window.merged_from) : NaN;
     const to = window ? Date.parse(window.merged_to) : NaN;
-    const periods: RetrospectivePeriod[] = ['all', 'after_reader_cutoff'];
+    const periods: RetrospectivePeriod[] = head.reader
+      ? ['all', 'after_reader_cutoff']
+      : ['all'];
     return {
       head_ref: HEAD_REF,
       calibration_ref: PORTABLE_CALIBRATION_REF,

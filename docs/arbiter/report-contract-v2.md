@@ -57,7 +57,9 @@ results or predictions.
   `horizon_days`;
 - `score_direction`;
 - `reader`: the language model whose reading of each PR feeds the score, and
-  its `knowledge_cutoff` (a UTC date). Null when the head uses none;
+  its `knowledge_cutoff` (a UTC date). Null when the head uses none, as the
+  fine-tuned Rework Risk model does (HOK-3722): it reads the PR itself, and its
+  head has only `all`-period results;
 - `training` provenance: corpus, dataset version or content hash, repo count, whether this
   repo is in the training data (`repo_membership`), `split` (`leave_repo_out`
   or `time_split`), the split manifest hash (null when the membership list is
