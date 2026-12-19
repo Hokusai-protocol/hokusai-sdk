@@ -2,7 +2,7 @@
  * `hokusai-scan report-scored` (HOK-3552): one command from a repository to a
  * scored `arbiter_report/v2`. See `run.ts` and docs/arbiter/scored-report.md.
  *
- *   report-scored <owner/name> --out <dir outside git> --model <fitted model> --pipeline-dir <hokusai-data-pipeline>
+ *   report-scored <owner/name> --out <dir outside git> --model <fine-tuned manifest .json | fitted 0.2.0 file> --pipeline-dir <hokusai-data-pipeline>
  *                 --cap-usd <dollars> (--exclude-corpus-manifest <path>... | --exclude-hashes <file>)
  *                 [--consent <json>] [--as-of <iso>] [--lookback-days 365] [--min-age-days 30] [--max-prs 2000]
  *                 [--python <bin>] [--force] [--no-report]
@@ -18,6 +18,7 @@ import { TrainingExclusion } from '../example-reports/select.js';
 import {
   SCORED_REPORT_DEFAULTS,
   ScoredReportRefusal,
+  isFineTunedModel,
   runScoredReport,
   scoredReportPaths,
   type CommandResult,
@@ -31,9 +32,15 @@ const STEP_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 const REPORT_SCAN_MS_PER_PR = 30_000;
 
 /** Appends one run's whole stderr to a step's log, under a dated line with its exit code. */
-export function appendStepLog(logPath: string, r: { status: number | null; stderr?: string | null; error?: Error }): void {
+export function appendStepLog(
+  logPath: string,
+  r: { status: number | null; stderr?: string | null; error?: Error },
+): void {
   mkdirSync(dirname(logPath), { recursive: true });
-  appendFileSync(logPath, `--- ${new Date().toISOString()} exit ${r.error ? 'none' : (r.status ?? 'none')}\n${r.stderr ?? ''}${r.error ? `did not finish: ${r.error.message}\n` : ''}`);
+  appendFileSync(
+    logPath,
+    `--- ${new Date().toISOString()} exit ${r.error ? 'none' : (r.status ?? 'none')}\n${r.stderr ?? ''}${r.error ? `did not finish: ${r.error.message}\n` : ''}`,
+  );
 }
 
 /**
@@ -44,7 +51,9 @@ export function appendStepLog(logPath: string, r: { status: number | null; stder
 export function stepTimeoutMs(args: readonly string[]): number {
   if (args[0] !== 'report') return STEP_TIMEOUT_MS;
   const maxPrs = Number(args[args.indexOf('--max-prs') + 1]);
-  return args.includes('--max-prs') && Number.isInteger(maxPrs) && maxPrs > 0 ? Math.max(STEP_TIMEOUT_MS, maxPrs * REPORT_SCAN_MS_PER_PR) : STEP_TIMEOUT_MS;
+  return args.includes('--max-prs') && Number.isInteger(maxPrs) && maxPrs > 0
+    ? Math.max(STEP_TIMEOUT_MS, maxPrs * REPORT_SCAN_MS_PER_PR)
+    : STEP_TIMEOUT_MS;
 }
 
 export interface ScoredCliIO {
@@ -75,15 +84,16 @@ const OPTIONS = {
 export function loadExclusionLists(
   manifests: readonly string[],
   hashes: string | undefined,
-): { exclusion: TrainingExclusion; args: string[] } {
+): { exclusion: TrainingExclusion; args: string[]; issues: string[] } {
   const exclusion = new TrainingExclusion();
   const args: string[] = [];
+  const issues: string[] = [];
   for (const path of manifests) {
-    exclusion.addCorpusManifest(
-      JSON.parse(readFileSync(path, 'utf8')) as Parameters<
-        TrainingExclusion['addCorpusManifest']
-      >[0],
-    );
+    const manifest = JSON.parse(readFileSync(path, 'utf8')) as Parameters<
+      TrainingExclusion['addCorpusManifest']
+    >[0] & { issue?: unknown };
+    exclusion.addCorpusManifest(manifest);
+    if (typeof manifest.issue === 'string') issues.push(manifest.issue);
     args.push('--exclude-corpus-manifest', path);
   }
   if (hashes) {
@@ -94,8 +104,15 @@ export function loadExclusionLists(
     );
     args.push('--exclude-hashes', hashes);
   }
-  return { exclusion, args };
+  return { exclusion, args, issues };
 }
+
+/**
+ * The fine-tuned model trained on repos HOK-3612 chose from the HOK-3627 roster, and its
+ * held-out repos came from there too. Only the roster covers both, so a fine-tuned report
+ * needs it: the model's own list names training repos only.
+ */
+export const FINE_TUNED_EXCLUSION_ISSUE = 'HOK-3627';
 
 const tail = (text: string | null | undefined) =>
   (text ?? '').split('\n').slice(-6).join('\n');
@@ -167,7 +184,40 @@ export function defaultScoredReportDeps(input: {
         ]),
       );
     },
-    runCli: (args, logPath) => spawn(process.execPath, [cliPath, ...args], undefined, stepTimeoutMs(args), logPath),
+    runCli: (args, logPath) =>
+      spawn(
+        process.execPath,
+        [cliPath, ...args],
+        undefined,
+        stepTimeoutMs(args),
+        logPath,
+      ),
+    trainedOn: (repo, model) => {
+      const r = spawnSync(
+        python,
+        [
+          join(input.pipelineDir, 'scripts', 'arbiter', 'rework_risk.py'),
+          'overlap',
+          '--model',
+          model,
+          '--repo',
+          repo,
+        ],
+        { env, encoding: 'utf8', cwd: input.pipelineDir, timeout: 120_000 },
+      );
+      if (r.status !== 0)
+        throw new Error(
+          r.error?.message ?? tail(r.stderr) ?? 'overlap check failed',
+        );
+      // It names only repositories the model never trained on, and counts the rest.
+      const result = JSON.parse(r.stdout) as {
+        repos: number;
+        trained_on: number;
+      };
+      if (result.repos !== 1)
+        throw new Error('overlap check answered for another repository');
+      return result.trained_on > 0;
+    },
     runScorer: (args, logPath) =>
       spawn(
         python,
@@ -230,7 +280,9 @@ export function runScoredReportCli(
       'report-scored needs <owner/name>, --out <dir>, --model <file>, --pipeline-dir <dir> and --cap-usd <dollars>',
     );
   if (!existsSync(model))
-    return fail('--model must point to the fitted model file');
+    return fail(
+      "--model must point to the fine-tuned model's manifest or a fitted 0.2.0 file",
+    );
   if (!existsSync(join(pipelineDir, 'scripts', 'arbiter', 'rework_risk.py')))
     return fail(
       '--pipeline-dir must be a hokusai-data-pipeline checkout with scripts/arbiter/rework_risk.py',
@@ -248,6 +300,13 @@ export function runScoredReportCli(
   } catch (error) {
     return fail(`unreadable exclusion list: ${(error as Error).message}`);
   }
+  if (
+    isFineTunedModel(model) &&
+    !lists.issues.includes(FINE_TUNED_EXCLUSION_ISSUE)
+  )
+    return fail(
+      'membership_unverifiable: the fine-tuned model needs --exclude-corpus-manifest fixtures/arbiter/corpus/hok-3627-candidate-roster.json, which holds every repo it trained on or is held out for',
+    );
   const consent = path('consent');
   const lookbackDays = whole('lookback-days');
   const maxPrs = whole('max-prs');

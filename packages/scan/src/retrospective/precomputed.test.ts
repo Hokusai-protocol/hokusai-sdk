@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { loadPrecomputedScores, ScoreAfterMergeError } from './precomputed.js';
 import {
+  FINE_TUNED_FIXTURE_THRESHOLD,
   SCORES_FIXTURE_MODEL_SHA256,
+  fineTunedScoresFixture,
   membershipOf,
   scoresFixture,
   type ScoresFixtureRow,
@@ -448,5 +450,125 @@ describe('precomputed scores: every scored PR is accounted for', () => {
       { reason: 'shared_landing_commit', count: 1 },
     ]);
     expect(all.not_reported_flagged).toEqual([]);
+  });
+});
+
+describe('precomputed scores: the fine-tuned model (HOK-3722)', () => {
+  const loadFineTuned = (edit?: Edit, rows: ScoresFixtureRow[] = ROWS) => {
+    const { scores, ...expected } = fineTunedScoresFixture(REPO, rows, edit);
+    return loadPrecomputedScores({
+      scores,
+      expected,
+      repo: REPO,
+      membership: OTHER,
+    });
+  };
+
+  it('names the model version and no reader, and flags at its own threshold', () => {
+    const scorer = loadFineTuned();
+    if (scorer.status !== 'ok') throw new Error(failedChecks(scorer).join(','));
+    expect(scorer.head).toMatchObject({
+      head_id: 'rework-risk',
+      head_version: '0.3.0',
+      artifact_format: 'rework-risk-tinker-manifest',
+      feature_contract: { id: 'jev-state', version: '0.1.0' },
+      reader: null,
+      training: {
+        repo_count: 188,
+        repo_membership: 'excluded',
+        split: 'leave_repo_out',
+      },
+    });
+    expect(scorer.calibrations[0]!.threshold).toEqual({
+      value: FINE_TUNED_FIXTURE_THRESHOLD,
+      comparison: 'gte',
+    });
+    const result = scorer.score(cohort([1, 2, 3]), []);
+    expect(result.prs.map((pr) => pr.predictions[0]!.flagged)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    // No reader, so no after-cutoff period to account for.
+    expect(result.scored_not_reported!.periods.map((p) => p.period)).toEqual([
+      'all',
+    ]);
+  });
+
+  it('never reports a repo the model trained on as unseen', () => {
+    for (const overlap of [
+      { checked: true, in_training: true },
+      { checked: false },
+      undefined,
+    ])
+      expect(
+        failedChecks(
+          loadFineTuned((v) => {
+            v.header.training_overlap = overlap;
+          }),
+        ),
+      ).toContain('repo_in_training_or_holdout');
+    expect(
+      failedChecks(
+        loadPrecomputedScores({
+          ...(({ scores, ...expected }) => ({ scores, expected }))(
+            fineTunedScoresFixture(REPO, ROWS),
+          ),
+          repo: REPO,
+          membership: membershipOf(REPO),
+        }),
+      ),
+    ).toContain('repo_in_training_or_holdout');
+  });
+
+  it('refuses a fine-tuned file that names a reader, and a 0.2.0 file that names none', () => {
+    expect(
+      failedChecks(
+        loadFineTuned((v) => {
+          v.header.model.reader = {
+            model: 'claude-opus-5-5',
+            knowledge_cutoff: '2026-06-30',
+          };
+        }),
+      ),
+    ).toContain('artifact_malformed');
+    expect(
+      failedChecks(
+        load((v) => {
+          v.header.model.reader = null;
+        }),
+      ),
+    ).toContain('artifact_malformed');
+  });
+
+  it("refuses flags that follow 0.2.0's threshold", () => {
+    expect(
+      failedChecks(
+        loadFineTuned(
+          (v) => {
+            for (const row of v.rows)
+              row.flagged = (row.probability as number) >= 0.0508;
+          },
+          [
+            {
+              pr_number: 4,
+              merge_sha: sha(4),
+              as_of: MERGED,
+              probability: 0.045,
+            },
+          ],
+        ),
+      ),
+    ).toContain('scores_flag_mismatch');
+  });
+
+  it('refuses another input contract', () => {
+    expect(
+      failedChecks(
+        loadFineTuned((v) => {
+          v.header.model.input_contract = 'rr-merge-features/1.0.0';
+        }),
+      ),
+    ).toContain('feature_contract_mismatch');
   });
 });

@@ -139,7 +139,9 @@ export async function publishExamples(
       if (!validRepo(repo))
         throw new Error('invalid repository in batch state');
       if (options.exclusion.has(repo))
-        throw new Error('example repository is in the training or held-out inventory');
+        throw new Error(
+          'example repository is in the training or held-out inventory',
+        );
       const dir = join(options.batchDir, repoSlug(repo));
       const read = (file: string) => readFileSync(join(dir, file), 'utf8');
       const reportBytes = read('report.json');
@@ -318,7 +320,8 @@ export async function runExamplePublishCli(
       read(manifestPath),
       DEFAULT_REPORT_POLICY.min_reworked_for_retrospective,
     );
-    const { exclusion } = loadExclusion(manifest, manifestPath);
+    // Reports now come from the fine-tuned model (HOK-3722): its training and held-out repos are excluded too.
+    const { exclusion } = loadExclusion(manifest, manifestPath, true);
     if (values['exclude-hashes'])
       exclusion.addHashedList(
         read(values['exclude-hashes']) as { salt: string; sha256: string[] },

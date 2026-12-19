@@ -13,6 +13,40 @@ not accepted, so nothing should consume the output yet.
   (HOK-3549, `docs/arbiter/rework-risk-scoring.md` there)
 - Contract: [report-contract-v2.md](report-contract-v2.md)
 
+## Which model (HOK-3722)
+
+Reports score with the fine-tuned model the live Check serves, so a repo's report and its
+Check come from the same model. Pass its manifest as `--model` (a `.json` file, e.g.
+`~/.hokusai-private/hok-3719/rework-risk-0.3.0.json`) and a `--pipeline-dir` whose Python has
+`tinker` and `tml_renderers` (`--python ~/.venvs/hok-3555/bin/python`). A fitted
+`rework-risk-0.2.0.joblib` still works for public repos, as a rollback.
+
+|                      | Fine-tuned (`rework-risk/0.3.0`)                                                                                                                                                     | 0.2.0 (rollback)                     |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------ |
+| Scorer               | Tinker: three seeds, averaged log-odds, same prompt and code as the live Check                                                                                                       | Frontier reader plus fitted features |
+| Threshold            | 0.0416 (HOK-3659), from the manifest                                                                                                                                                 | 0.0508                               |
+| Reader in the report | None (`heads[].reader: null`, no after-cutoff period)                                                                                                                                | Named, with its knowledge cutoff     |
+| Scores file          | `rework_risk_scores/1.2.0`                                                                                                                                                           | `rework_risk_scores/1.1.0`           |
+| Cost                 | List price, about $0.0026 a PR, reserved exactly                                                                                                                                     | Batch, about $0.016 a PR             |
+| Private repos        | With a consent record under the current disclosure                                                                                                                                   | Refused                              |
+| Training check       | The manifest's own list (`rework_risk.py overlap`), before anything is collected, plus `--exclude-corpus-manifest fixtures/arbiter/corpus/hok-3627-candidate-roster.json` (required) | The corpus manifests                 |
+
+**Training overlap.** The fine-tuned model trained on 187 repos (188 with validation), all
+chosen from the HOK-3627 roster or the HOK-3022 cohort. Its held-out repos came from the
+roster too. So a fine-tuned run needs the roster as an exclusion list, and refuses every repo
+in it with the same reason as a training repo: the output never says which a repo is. The
+plan step also asks the pipeline whether the manifest's hashed training list holds the repo.
+That check prints a count and names only repos that pass, so it never lists a training repo.
+
+**One report, one model.** The state file records the model version, its base model, the cost
+per PR, the pricing and, for a private repo, the disclosure version. An `--out` scored with one
+model file is refused for another: 0.2.0 and fine-tuned scores never mix.
+
+**Base model.** The fine-tuned model is built on `thinkingmachines/Inkling-2-Mini`, released on
+2026-11-20 with no published training cutoff. The scores file records both. Every PR in a
+report window ending 30 days back predates that release, so pretraining may have seen some of
+them: leave-repo-out rules out the model's own training, not its base model's.
+
 ## Why a separate command
 
 `rework-risk/0.2.0` reads each PR's title, description and diff through a
@@ -35,7 +69,7 @@ hokusai-scan report-scored owner/name \
 | Option                               | Meaning                                                                               |
 | ------------------------------------ | ------------------------------------------------------------------------------------- |
 | `--out`                              | Everything the run writes. Must be outside any git work tree                          |
-| `--model`, `--pipeline-dir`          | The fitted model file and the checkout that holds the scorer                          |
+| `--model`, `--pipeline-dir`          | The fine-tuned manifest (`.json`) or a fitted 0.2.0 file, and the scorer's checkout   |
 | `--cap-usd`                          | The most the report's readings may cost, over every run. Required                     |
 | `--exclude-corpus-manifest` (repeat) | Corpus manifests: every repo the model trained on or is held out for. At least one of |
 | `--exclude-hashes`                   | this and `--exclude-hashes` (a salted hash list, as the example probe takes)          |
@@ -179,10 +213,13 @@ Repo calibration stays `unavailable: local_calibration_undefined` (HOK-2824).
 ## Private repositories
 
 Scoring sends PR text to a model provider. For a private repository the run
-stops in `plan`, before anything is collected, unless `--consent` names a
-record for that repository with `who`, `repo`, `when` and
-`disclosure_version` (HOK-3550 owns collecting it). The record is needed on
-every run and is passed to the scorer, which checks it again.
+stops in `plan`, before anything is collected, unless the model is the
+fine-tuned one and `--consent` names a record for that repository with `who`,
+`repo`, `when` and `disclosure_version` (HOK-3550 owns collecting it). The
+record is needed on every run and is passed to the scorer, which also checks
+that its disclosure version is the current one (it names Tinker). 0.2.0 never
+scores a private repository: it sends PR text to a provider the disclosure
+does not name, and `example-review` fails such a report.
 
 ## Where raw text lives
 

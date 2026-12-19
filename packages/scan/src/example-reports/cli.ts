@@ -18,12 +18,14 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import type { ArbiterReportV2 } from '@hokusai/core';
 import { SCAN_CONTRACT } from '../contract.js';
 import { DEFAULT_REPORT_POLICY } from '../report/suppression.js';
 import { SCAN_VERSION } from '../version.js';
 import { runExampleBatch, type ScoreOutcome } from './batch.js';
 import { appendStepLog, defaultScoredReportDeps, stepTimeoutMs } from '../scored-report/cli.js';
-import { SCORED_REPORT_DEFAULTS, SCORED_REPORT_HORIZON_DAYS, SCORED_REPORT_TARGET, ScoredReportRefusal, runScoredReport, scoredReportPaths, scoredReportScanArgs } from '../scored-report/run.js';
+import { SCORED_REPORT_DEFAULTS, SCORED_REPORT_HORIZON_DAYS, SCORED_REPORT_TARGET, ScoredReportRefusal, isFineTunedModel, runScoredReport, scoredReportPaths, scoredReportScanArgs } from '../scored-report/run.js';
+import { FINE_TUNED_ARTIFACT_FORMAT } from '../retrospective/precomputed.js';
 import { htmlToText, isExampleReportV2, reviewExampleReport } from './review.js';
 import { TrainingExclusion, parseExampleManifest, type ExampleManifest } from './select.js';
 
@@ -65,12 +67,24 @@ const OPTIONS = {
 const sha256File = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex');
 const readJson = (p: string): unknown => JSON.parse(readFileSync(p, 'utf8'));
 
+/**
+ * The fine-tuned model trained on repos HOK-3612 chose from this roster, and its held-out
+ * repos came from there too (HOK-3722). Its reports exclude the whole roster, one reason for both.
+ */
+export const FINE_TUNED_EXCLUDE_CORPUS_MANIFEST = 'fixtures/arbiter/corpus/hok-3627-candidate-roster.json';
+
+/** Whether a v2 report was scored by the fine-tuned model. */
+const scoredByFineTuned = (report: unknown): boolean =>
+  isExampleReportV2(report) &&
+  (report as ArbiterReportV2).retrospective.heads.some((head) => head.artifact_format === FINE_TUNED_ARTIFACT_FORMAT);
+
 /** Corpus manifest paths are repo-relative; resolve them from the example manifest's checkout. */
-export function loadExclusion(manifest: ExampleManifest, manifestPath: string): { exclusion: TrainingExclusion; paths: string[] } {
+export function loadExclusion(manifest: ExampleManifest, manifestPath: string, fineTuned = false): { exclusion: TrainingExclusion; paths: string[] } {
   const ex = new TrainingExclusion();
+  const rels = [...manifest.exclude_corpus_manifests, ...(fineTuned && !manifest.exclude_corpus_manifests.includes(FINE_TUNED_EXCLUDE_CORPUS_MANIFEST) ? [FINE_TUNED_EXCLUDE_CORPUS_MANIFEST] : [])];
   let root = dirname(manifestPath);
-  for (let i = 0; i < 6 && !manifest.exclude_corpus_manifests.every((rel) => existsSync(resolve(root, rel))); i++) root = dirname(root);
-  const paths = manifest.exclude_corpus_manifests.map((rel) => resolve(root, rel));
+  for (let i = 0; i < 6 && !rels.every((rel) => existsSync(resolve(root, rel))); i++) root = dirname(root);
+  const paths = rels.map((rel) => resolve(root, rel));
   for (const path of paths) ex.addCorpusManifest(readJson(path) as { repos: { repo: string }[]; alternates: { repo: string }[] });
   return { exclusion: ex, paths };
 }
@@ -94,9 +108,12 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
   }
   const path = (k: keyof typeof OPTIONS) => (typeof values[k] === 'string' ? resolve(io.cwd, values[k]) : undefined);
 
-  const { exclusion, paths: exclusionPaths } = loadExclusion(manifest, manifestPath);
   const holdout = path('exclude-hashes');
-  if (holdout) exclusion.addHashedList(readJson(holdout) as { salt: string; sha256: string[] });
+  const exclusionFor = (fineTuned: boolean) => {
+    const loaded = loadExclusion(manifest, manifestPath, fineTuned);
+    if (holdout) loaded.exclusion.addHashedList(readJson(holdout) as { salt: string; sha256: string[] });
+    return loaded;
+  };
 
   if (command === 'example-review') {
     const reportPath = path('report');
@@ -107,6 +124,7 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     const rescanPath = path('rescan');
     const pagePath = path('page');
     const report = readJson(reportPath);
+    const { exclusion } = exclusionFor(scoredByFineTuned(report));
     const repoVisibility = isExampleReportV2(report) ? githubRepoVisibility(values.repo, io.env) : undefined;
     const consentPath = path('consent');
     const result = reviewExampleReport({
@@ -147,6 +165,7 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
     return { exitCode: 2 };
   }
   const scoring = modelPath && pipelineDir ? { model: modelPath, pipelineDir, capUsd: Number(values['cap-usd']) } : null;
+  const { exclusion, paths: exclusionPaths } = exclusionFor(!!scoring && isFineTunedModel(scoring.model));
   // Readings cost $0.013 to $0.029 a PR across repos, so one cap for all is too tight or too loose: `owner/name=dollars` overrides it.
   const capFor = new Map<string, number>();
   for (const spec of (values['cap-usd-for'] as string[] | undefined) ?? []) {
@@ -196,7 +215,12 @@ export function runExampleCli(command: string, argv: readonly string[], io: Exam
         labeller_version: SCAN_CONTRACT.labellerVersion,
         normalization_version: SCAN_CONTRACT.normalizationVersion,
         report_policy: DEFAULT_REPORT_POLICY.policy_version,
-        model: scoring ? { version: 'rework-risk/0.2.0', file_sha256: sha256File(scoring.model) } : null,
+        model: scoring
+          ? {
+              version: isFineTunedModel(scoring.model) ? String((readJson(scoring.model) as { model_version?: unknown }).model_version) : 'rework-risk/0.2.0',
+              file_sha256: sha256File(scoring.model),
+            }
+          : null,
         label_definition: scoring ? SCORED_REPORT_TARGET : null,
         ...(scoring ? { scoring: { cap_usd_per_repo: scoring.capUsd, ...(capFor.size ? { cap_usd_for: Object.fromEntries(capFor) } : {}), lookback_days: lookbackDays, min_age_days: minAgeDays, max_prs: maxPrs } } : {}),
         manifest_sha256: sha256File(manifestPath),

@@ -6,6 +6,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { membershipOf } from '../retrospective/precomputed-fixtures.js';
@@ -70,6 +71,7 @@ function world(outDir: string): World {
           Math.round((until.getTime() - from.getTime()) / 86_400_000),
         ),
       insideGitWorkTree: () => false,
+      trainedOn: () => false,
       now: (() => {
         let t = Date.parse(AS_OF);
         return () => (t += 1000);
@@ -353,10 +355,10 @@ describe('report-scored', () => {
     expect(state.plan!.min_age_days).toBe(30);
     expect(state.plan!.collect_until).toBe('2026-11-02T00:00:00Z');
     const scorer = w.scorer[0]!;
-    expect([scorer[scorer.indexOf('--from') + 1], scorer[scorer.indexOf('--until') + 1]]).toEqual([
-      '2026-04-15T12:00:00Z',
-      '2026-11-01T12:00:01Z',
-    ]);
+    expect([
+      scorer[scorer.indexOf('--from') + 1],
+      scorer[scorer.indexOf('--until') + 1],
+    ]).toEqual(['2026-04-15T12:00:00Z', '2026-11-01T12:00:01Z']);
     const report = w.cli.at(-1)!;
     expect([
       report[report.indexOf('--lookback-days') + 1],
@@ -462,13 +464,17 @@ describe('report-scored: refusals', () => {
     disclosure_version: '1.0.0',
   };
 
+  const FINE_TUNED = '/models/rework-risk-0.3.0.json';
+
   it('sends nothing for a private repository without a consent record', () => {
     const out = tmp();
     const w = world(out);
     w.visibility = 'private';
-    expect(refusal(() => runScoredReport(options(out), w.deps))).toBe(
-      'consent_required',
-    );
+    expect(
+      refusal(() =>
+        runScoredReport(options(out, { model: FINE_TUNED }), w.deps),
+      ),
+    ).toBe('consent_required');
     // Nothing was collected and the scorer was never started.
     expect([w.cli.length, w.scorer.length]).toEqual([0, 0]);
   });
@@ -479,15 +485,128 @@ describe('report-scored: refusals', () => {
     w.visibility = 'private';
     const path = consent(out, RECORD);
     expect(
-      runScoredReport(options(out, { consent: path }), w.deps).exitCode,
+      runScoredReport(
+        options(out, { consent: path, model: FINE_TUNED }),
+        w.deps,
+      ).exitCode,
     ).toBe(0);
     const scorer = w.scorer[0]!;
     expect(scorer[scorer.indexOf('--visibility') + 1]).toBe('private');
     expect(scorer[scorer.indexOf('--consent') + 1]).toBe(path);
     // The record is needed on every run: it can be withdrawn between them.
     expect(
-      refusal(() => runScoredReport(options(out, { force: true }), w.deps)),
+      refusal(() =>
+        runScoredReport(
+          options(out, { force: true, model: FINE_TUNED }),
+          w.deps,
+        ),
+      ),
     ).toBe('consent_required');
+  });
+
+  it('never scores a private repository with 0.2.0, even with consent (HOK-3722)', () => {
+    const out = tmp();
+    const w = world(out);
+    w.visibility = 'private';
+    expect(
+      refusal(() =>
+        runScoredReport(
+          options(out, { consent: consent(out, RECORD) }),
+          w.deps,
+        ),
+      ),
+    ).toBe('private_needs_fine_tuned');
+    expect([w.cli.length, w.scorer.length]).toEqual([0, 0]);
+  });
+
+  it('refuses a repository the fine-tuned model trained on, before anything is collected', () => {
+    const out = tmp();
+    const w = world(out);
+    const asked: string[] = [];
+    w.deps.trainedOn = (repo, model) => {
+      asked.push(`${repo} ${model}`);
+      return true;
+    };
+    expect(
+      refusal(() =>
+        runScoredReport(options(out, { model: FINE_TUNED }), w.deps),
+      ),
+    ).toBe('in_training_or_holdout');
+    expect(asked).toEqual([`${REPO} ${FINE_TUNED}`]);
+    // The same reason as a held-out repository: the refusal says nothing about which it is.
+    expect(
+      refusal(() =>
+        runScoredReport(
+          options(out, { model: FINE_TUNED, exclusion: membershipOf(REPO) }),
+          world(out).deps,
+        ),
+      ),
+    ).toBe('in_training_or_holdout');
+    expect([w.cli.length, w.scorer.length]).toEqual([0, 0]);
+
+    w.deps.trainedOn = () => {
+      throw new Error('no manifest');
+    };
+    expect(
+      refusal(() =>
+        runScoredReport(options(out, { model: FINE_TUNED }), w.deps),
+      ),
+    ).toBe('membership_unverifiable');
+    delete w.deps.trainedOn;
+    expect(
+      refusal(() =>
+        runScoredReport(options(out, { model: FINE_TUNED }), w.deps),
+      ),
+    ).toBe('membership_unverifiable');
+    // 0.2.0 has no such list; its corpus manifests are the check.
+    expect(runScoredReport(options(out), w.deps).exitCode).toBe(0);
+  });
+
+  it('records the model, its cost per PR and the disclosure, and never mixes in another model', () => {
+    const out = tmp();
+    const w = world(out);
+    w.visibility = 'private';
+    const model = join(out, 'rework-risk-0.3.0.json');
+    writeFileSync(model, '{"model_version":"rework-risk/0.3.0"}');
+    const scorer = w.deps.runScorer.bind(w.deps);
+    w.deps.runScorer = (args, log) => {
+      const result = scorer(args, log);
+      const path = args[args.indexOf('--out') + 1]!;
+      const value = JSON.parse(readFileSync(path, 'utf8'));
+      value.header.model_file_sha256 = createHash('sha256')
+        .update(readFileSync(model))
+        .digest('hex');
+      value.header.model = {
+        model_version: 'rework-risk/0.3.0',
+        base_model: 'fixture/base',
+      };
+      value.header.consent = { disclosure_version: '2026-12-18' };
+      value.header.spend.pricing = 'list';
+      value.header.spend.usd_per_pr = 0.02;
+      writeFileSync(path, JSON.stringify(value));
+      return result;
+    };
+    const { state } = runScoredReport(
+      options(out, { model, consent: consent(out, RECORD) }),
+      w.deps,
+    );
+    expect(state.scoring).toMatchObject({
+      model_version: 'rework-risk/0.3.0',
+      base_model: 'fixture/base',
+      usd_per_pr: 0.02,
+      pricing: 'list',
+      disclosure_version: '2026-12-18',
+      spent_usd: 0.06,
+    });
+    writeFileSync(model, '{"model_version":"rework-risk/0.3.1"}');
+    expect(
+      refusal(() =>
+        runScoredReport(
+          options(out, { model, consent: consent(out, RECORD), force: true }),
+          w.deps,
+        ),
+      ),
+    ).toBe('state_mismatch');
   });
 
   it('refuses a consent record for another repository or without a dated signature', () => {
@@ -503,7 +622,7 @@ describe('report-scored: refusals', () => {
       expect(
         refusal(() =>
           runScoredReport(
-            options(out, { consent: consent(out, record) }),
+            options(out, { consent: consent(out, record), model: FINE_TUNED }),
             w.deps,
           ),
         ),
@@ -564,9 +683,16 @@ describe('report-scored: refusals', () => {
 });
 
 describe('scoredReportWindow', () => {
-  it('is the report scan\'s window to the second, with the end one second past its last merge', () => {
-    expect(scoredReportWindow('2026-12-01T23:00:00.000Z', { lookback_days: 281 })).toEqual({ from: '2026-02-23T23:00:00Z', until: '2026-12-01T23:00:01Z' });
-    expect(scoredReportWindow('2026-12-01T23:00:00.750Z', { lookback_days: 10, min_age_days: 3 })).toEqual({ from: '2026-11-21T23:00:00Z', until: '2026-11-28T23:00:01Z' });
+  it("is the report scan's window to the second, with the end one second past its last merge", () => {
+    expect(
+      scoredReportWindow('2026-12-01T23:00:00.000Z', { lookback_days: 281 }),
+    ).toEqual({ from: '2026-02-23T23:00:00Z', until: '2026-12-01T23:00:01Z' });
+    expect(
+      scoredReportWindow('2026-12-01T23:00:00.750Z', {
+        lookback_days: 10,
+        min_age_days: 3,
+      }),
+    ).toEqual({ from: '2026-11-21T23:00:00Z', until: '2026-11-28T23:00:01Z' });
   });
 });
 
