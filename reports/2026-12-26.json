@@ -1,0 +1,161 @@
+{
+  "schema_version": "arbiter_shadow_report/v1",
+  "generated_at": "2026-12-26T09:53:25.452Z",
+  "window_days": 30,
+  "horizon_days": 30,
+  "malformed_lines": {
+    "scores": 0,
+    "outcomes": 0
+  },
+  "repos": [
+    {
+      "repo": "Hokusai-protocol/hokusai-sdk",
+      "n_scored": 25,
+      "n_matured": 0,
+      "n_unlabelled": 0,
+      "n_flagged": 7,
+      "would_flag_rate": 0.28,
+      "precision": null,
+      "false_positive_rate": null,
+      "base_survival_rate": null,
+      "scorer_id": "baseline-v0",
+      "scorer_version": "0.1.0",
+      "scorer_mixed": false,
+      "threshold_sweep": [
+        {
+          "threshold": 0.05,
+          "would_flag_count": 0,
+          "would_flag_rate": 0,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.1,
+          "would_flag_count": 0,
+          "would_flag_rate": 0,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.15,
+          "would_flag_count": 0,
+          "would_flag_rate": 0,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.2,
+          "would_flag_count": 0,
+          "would_flag_rate": 0,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.25,
+          "would_flag_count": 0,
+          "would_flag_rate": 0,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.3,
+          "would_flag_count": 0,
+          "would_flag_rate": 0,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.35,
+          "would_flag_count": 2,
+          "would_flag_rate": 0.08,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.4,
+          "would_flag_count": 4,
+          "would_flag_rate": 0.16,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.45,
+          "would_flag_count": 5,
+          "would_flag_rate": 0.2,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.5,
+          "would_flag_count": 7,
+          "would_flag_rate": 0.28,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.55,
+          "would_flag_count": 7,
+          "would_flag_rate": 0.28,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.6,
+          "would_flag_count": 8,
+          "would_flag_rate": 0.32,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.65,
+          "would_flag_count": 9,
+          "would_flag_rate": 0.36,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.7,
+          "would_flag_count": 14,
+          "would_flag_rate": 0.56,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.75,
+          "would_flag_count": 19,
+          "would_flag_rate": 0.76,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.8,
+          "would_flag_count": 24,
+          "would_flag_rate": 0.96,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.85,
+          "would_flag_count": 25,
+          "would_flag_rate": 1,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.9,
+          "would_flag_count": 25,
+          "would_flag_rate": 1,
+          "precision": null,
+          "false_positive_rate": null
+        },
+        {
+          "threshold": 0.95,
+          "would_flag_count": 25,
+          "would_flag_rate": 1,
+          "precision": null,
+          "false_positive_rate": null
+        }
+      ]
+    }
+  ]
+}
