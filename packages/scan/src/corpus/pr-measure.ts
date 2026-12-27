@@ -3,7 +3,7 @@
  * (`scripts/corpus/measure-pilot.mjs`) and the hosted repo reports
  * (`corpus-repo-report`), so the two cannot disagree (HOK-3681).
  *
- * For each PR it gives the public agent attribution (protocol 1.0.0), the bot
+ * For each PR it gives the public agent attribution (protocol 2.0.0), the bot
  * flags from the merge-time feature row, and the corrective-rework outcome at
  * each horizon, read as stored in `corrective.<definition>.jsonl.gz`. It never
  * recomputes a label.
@@ -19,7 +19,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { canonicalHash, type ArbiterSurvivalLabelV1, type CorrectiveReworkLabelV1 } from '@hokusai/core';
-import { attributePublicAgent, type PublicAgent, type PublicAgentAttribution } from '../attribution/public-agents.js';
+import { attributePublicAgent, type AttributedAgent, type PublicAgentAttribution } from '../attribution/public-agents.js';
 import type { CorpusPrRecord } from './enumerate.js';
 import { chunkNumbers } from './feature-capture.js';
 import { loadEvidenceChunk, readRecords } from './feature-run.js';
@@ -52,8 +52,8 @@ export interface CorpusPrMeasure {
   captured: boolean;
   has_text: { title: boolean; body: boolean; diff: boolean };
   attribution: PublicAgentAttribution;
-  /** The named agent, never for a dependency bot. */
-  leaderboard_agent: PublicAgent | null;
+  /** The named agent, or `multiple`; never for a dependency bot. */
+  leaderboard_agent: AttributedAgent | null;
   outcomes: Record<number, CorpusPrOutcome>;
 }
 
@@ -205,7 +205,8 @@ export function measureCorpusRepo(input: MeasureCorpusRepoInput): CorpusPrMeasur
  * `agent_at_merge` for a report row: `agent` when the public attribution names
  * an agent (never for a dependency bot); `not_agent_signal` when nothing was
  * named, no agent signal was found and the author is known; `unknown`
- * otherwise, including conflicting or inherited agent signals.
+ * otherwise, including inherited agent signals and a mark that an editor adds
+ * without agent use. Several agents are still `agent`.
  */
 export function agentAtMergeOf(measure: Pick<CorpusPrMeasure, 'leaderboard_agent' | 'attribution' | 'author_login' | 'author_type'>): 'agent' | 'not_agent_signal' | 'unknown' {
   if (measure.leaderboard_agent) return 'agent';

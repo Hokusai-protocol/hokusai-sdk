@@ -109,15 +109,15 @@ function summarize(repo, rows) {
     PUBLIC_AGENTS.map((agent) => [agent, { marked: 0, model: 0 }]),
   );
   let unknown = 0;
-  let conflicting = 0;
+  let multiple = 0;
   let inherited = 0;
   for (const row of rows) {
-    if (row.agent) {
+    if (row.agent === 'multiple') multiple++;
+    else if (row.agent) {
       agents[row.agent].marked++;
       if (row.model) agents[row.agent].model++;
     } else {
       unknown++;
-      if (row.unknownReason === 'conflicting_agents') conflicting++;
       if (row.unknownReason === 'inherited_upstream') inherited++;
     }
   }
@@ -125,7 +125,7 @@ function summarize(repo, rows) {
     repo,
     eligible: rows.length,
     unknown,
-    conflicting,
+    multiple,
     inherited,
     agents,
   };
@@ -141,6 +141,7 @@ function markdown(summary) {
         const n = row.agents[agent].marked;
         return `${n} (${pct(n, row.eligible)})`;
       }),
+      `${row.multiple} (${pct(row.multiple, row.eligible)})`,
       `${row.unknown} (${pct(row.unknown, row.eligible)})`,
     ].join(' | '),
   );
@@ -149,8 +150,8 @@ function markdown(summary) {
     '',
     `Protocol ${summary.protocol_version}. Window ${summary.window.from.slice(0, 10)} through ${summary.window.until.slice(0, 10)} (exclusive). Eligible merged PRs have a 30-day outcome in the pinned 18-repo cohort. Percentages use all eligible PRs in the row as the denominator.`,
     '',
-    `| Repository | Eligible | ${PUBLIC_AGENTS.join(' | ')} | Unknown agent |`,
-    `| ${Array(PUBLIC_AGENTS.length + 3)
+    `| Repository | Eligible | ${PUBLIC_AGENTS.join(' | ')} | Multiple agents | Unknown agent |`,
+    `| ${Array(PUBLIC_AGENTS.length + 4)
       .fill('---')
       .join(' | ')} |`,
     ...table.map((line) => `| ${line} |`),
@@ -162,7 +163,7 @@ function markdown(summary) {
       return `| ${agent} | ${row.marked} | ${row.model} (${pct(row.model, row.marked)}) | ${summary.audit.sample[agent]}/${MIN_AUDIT} |`;
     }),
     '',
-    `Unknown agent includes ${summary.totals.conflicting} conflicting and ${summary.totals.inherited} inherited-upstream PRs. Unknown provenance does not establish human authorship. Explicit model coverage uses marked PRs for that agent as the denominator.`,
+    `Unknown agent includes ${summary.totals.inherited} inherited-upstream PRs. Unknown provenance does not establish human authorship. Explicit model coverage uses marked PRs for that agent as the denominator.`,
     '',
     'These are observable signal counts. Independent human precision results are pending.',
     '',

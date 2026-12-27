@@ -217,7 +217,8 @@ describe('agentAtMergeOf', () => {
     expect(of({ agent: 'codex', unknownReason: null }, null)).toBe('unknown');
     expect(of(none)).toBe('not_agent_signal');
     expect(of(none, null, null)).toBe('unknown');
-    expect(of({ agent: null, unknownReason: 'conflicting_agents' })).toBe('unknown');
+    expect(of({ agent: 'multiple', unknownReason: null })).toBe('agent');
+    expect(of({ agent: null, unknownReason: 'unreliable_marker' })).toBe('unknown');
     expect(of({ agent: null, unknownReason: 'inherited_upstream' })).toBe('unknown');
   });
 });

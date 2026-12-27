@@ -92,11 +92,15 @@ const METHOD_OF_SIGNAL: Record<PublicAgentAttribution['signals'][number], Attrib
   landing_trailer: 'commit_signature',
   owner_label: 'pr_label',
   coder_route: 'first_party_route_metadata',
+  general_co_author: 'co_authored_by_trailer',
+  general_branch: 'branch_prefix',
+  autofix_co_author: 'co_authored_by_trailer',
 };
 
 /**
  * The scanner's attribution with the agent named as the open dataset names it
- * (HOK-3686). `harness.id` is the public attribution's agent, and null unless
+ * (HOK-3686). `harness.id` is the public attribution's agent (`multiple` when
+ * several tools left marks, HOK-3784), and null unless
  * `agent_at_merge` is `agent`, so the two never disagree. A named PR is also an
  * identified agent PR; otherwise the scanner's agent evidence stands, since it
  * covers disclosures that name no tool. The model is the scanner's.

@@ -3467,7 +3467,7 @@ var prRowClosed = reportSchemaKit.obj({
   ...prProps,
   agent_at_merge: {
     ...reportSchemaKit.en(["agent", "not_agent_signal", "unknown"]),
-    description: "agent: the PR names a coding agent under public agent attribution protocol 1.0.0, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human."
+    description: "agent: the PR names a coding agent under the public agent attribution protocol, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human."
   },
   author_is_bot: {
     type: "boolean",
@@ -15960,15 +15960,16 @@ import { join as join9 } from "node:path";
 import { gunzipSync as gunzipSync2 } from "node:zlib";
 
 // src/attribution/public-agents.ts
-var PUBLIC_AGENT_ATTRIBUTION_VERSION = "1.0.0";
+var PUBLIC_AGENT_ATTRIBUTION_VERSION = "2.0.0";
 var PUBLIC_AGENTS = [
   "claude-code",
   "codex",
   "github-copilot",
   "devin",
-  "cursor-background-agent",
+  "cursor",
   "jules"
 ];
+var MULTIPLE_AGENTS = "multiple";
 var rules = [
   {
     id: "claude-code",
@@ -15991,7 +15992,8 @@ var rules = [
     tool: "(?:GitHub )?Copilot (?:coding|cloud) agent",
     account: /^(?:copilot|copilot-swe-agent)$/,
     branch: /^copilot\//i,
-    identity: /^(?:\d+\+)?copilot-swe-agent\[bot\]@users\.noreply\.github\.com$/i
+    identity: /^(?:\d+\+)?copilot-swe-agent\[bot\]@users\.noreply\.github\.com$/i,
+    generalIdentity: /^(?:\d+\+)?copilot@users\.noreply\.github\.com$/i
   },
   {
     id: "devin",
@@ -16002,9 +16004,11 @@ var rules = [
     session: "https://app.devin.ai/sessions/"
   },
   {
-    id: "cursor-background-agent",
+    id: "cursor",
     tool: "Cursor (?:Background |Cloud )Agent",
     account: /^(?:cursor|cursoragent)$/,
+    generalIdentity: /^(?:(?:cursoragent|cursor|noreply)@cursor\.com|(?:\d+\+)?(?:cursor\[bot\]|cursoragent)@users\.noreply\.github\.com)$/i,
+    generalBranch: /^cursor\//i,
     session: "https://cursor.com/agents/"
   },
   {
@@ -16015,6 +16019,8 @@ var rules = [
     identity: /^(?:\d+\+)?google-labs-jules\[bot\]@users\.noreply\.github\.com$/i
   }
 ];
+var AUTOFIX_NAME = /^Copilot Autofix\b/i;
+var EDITOR_DEFAULT_IDENTITY = /^copilot@github\.com$/i;
 var account = (login) => (login ?? "").toLowerCase().replace(/\[bot\]$/, "");
 var isBot = (login) => /\[bot\]$/i.test(login ?? "");
 var modelId2 = (value) => typeof value === "string" && /^(?:(?:claude|gpt|gemini)-[a-z0-9]+(?:[.-][a-z0-9]+)*|o[134](?:-[a-z0-9]+)*)$/i.test(
@@ -16065,6 +16071,8 @@ var agentFooters = rules.map((rule) => ({
 function attributePublicAgent(input) {
   const matches2 = /* @__PURE__ */ new Map();
   const models = /* @__PURE__ */ new Map();
+  let autofix = false;
+  let editorDefault = false;
   function rememberModel(value, signal) {
     const explicit = modelId2(value);
     if (!explicit) return;
@@ -16084,6 +16092,8 @@ function attributePublicAgent(input) {
     }
     if (input.headRef && rule.branch?.test(input.headRef))
       remember(rule.id, "branch_prefix", "medium");
+    if (input.headRef && rule.generalBranch?.test(input.headRef))
+      remember(rule.id, "general_branch", "medium");
   }
   for (const label2 of input.labels) {
     const mapped = input.ownerLabels?.[label2];
@@ -16105,10 +16115,22 @@ function attributePublicAgent(input) {
   function readCommit(commit, landing = false) {
     if (!landing) {
       for (const rule of rules) {
-        if (rule.identity?.test(commit.authorEmail ?? "") || isBot(commit.authorLogin) && rule.account.test(account(commit.authorLogin))) {
+        if (rule.identity?.test(commit.authorEmail ?? "") || rule.generalIdentity?.test(commit.authorEmail ?? "") || isBot(commit.authorLogin) && rule.account.test(account(commit.authorLogin))) {
           remember(rule.id, "commit_author", "high");
         }
       }
+    }
+    for (const line of visibleLines(commit.message)) {
+      const coAuthor = /^\s*(?:[-*] )?Co-authored-by:\s*([^<]*)<([^>]+)>\s*$/i.exec(line);
+      if (!coAuthor) continue;
+      const name = coAuthor[1].trim();
+      const email = coAuthor[2].trim();
+      if (AUTOFIX_NAME.test(name)) autofix = true;
+      else if (EDITOR_DEFAULT_IDENTITY.test(email)) editorDefault = true;
+      else
+        for (const rule of rules)
+          if (rule.generalIdentity?.test(email))
+            remember(rule.id, "general_co_author", "medium");
     }
     for (const line of trailingEvidence(commit.message)) {
       const coAuthor = /^\s*Co-authored-by:\s*([^<]+)<([^>]+)>\s*$/i.exec(line);
@@ -16143,18 +16165,25 @@ function attributePublicAgent(input) {
     const model2 = modelId2(route.model);
     if (named) remember(named, "coder_route", "high", model2);
   }
+  if (autofix && (!matches2.size || matches2.has("github-copilot")))
+    remember("github-copilot", "autofix_co_author", "medium");
   const inherited = isUpstreamImportTitle(input.title);
-  const agent2 = !inherited && matches2.size === 1 ? [...matches2.keys()][0] : null;
-  const signals = agent2 ? matches2.get(agent2) : /* @__PURE__ */ new Map();
-  const model = agent2 && models.size === 1 ? [...models.keys()][0] : null;
+  const agents = inherited ? [] : PUBLIC_AGENTS.filter((id2) => matches2.has(id2));
+  const agent2 = agents.length > 1 ? MULTIPLE_AGENTS : agents.length ? agents[0] : null;
+  const signals = /* @__PURE__ */ new Map();
+  for (const id2 of agents)
+    for (const [signal, confidence] of matches2.get(id2))
+      if (signals.get(signal) !== "high") signals.set(signal, confidence);
+  const model = agents.length === 1 && models.size === 1 ? [...models.keys()][0] : null;
   return {
     version: PUBLIC_AGENT_ATTRIBUTION_VERSION,
     agent: agent2,
+    agents,
     model,
     signals: [...signals.keys()].sort(),
     modelSignals: model ? [...models.get(model)].sort() : [],
     confidence: agent2 ? [...signals.values()].includes("high") ? "high" : "medium" : null,
-    unknownReason: agent2 ? null : inherited ? "inherited_upstream" : matches2.size > 1 ? "conflicting_agents" : "no_named_signal"
+    unknownReason: agent2 ? null : inherited ? "inherited_upstream" : editorDefault ? "unreliable_marker" : "no_named_signal"
   };
 }
 
@@ -16286,7 +16315,10 @@ var METHOD_OF_SIGNAL = {
   commit_trailer: "commit_signature",
   landing_trailer: "commit_signature",
   owner_label: "pr_label",
-  coder_route: "first_party_route_metadata"
+  coder_route: "first_party_route_metadata",
+  general_co_author: "co_authored_by_trailer",
+  general_branch: "branch_prefix",
+  autofix_co_author: "co_authored_by_trailer"
 };
 function withNamedAgent(scanner, measure) {
   const id2 = measure.leaderboard_agent;
