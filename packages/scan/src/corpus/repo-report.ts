@@ -64,6 +64,12 @@ export interface CorpusRepoReportInput {
   scannerVersion: string;
   horizons?: readonly HorizonDays[];
   policy?: ReportPolicy;
+  /**
+   * An earlier report for this repo (its JSON). A PR in it keeps its diff
+   * features, which depend only on the merge and the merge-time text, instead of
+   * reading the diff again. Attribution, labels and targets are always rebuilt.
+   */
+  featuresFrom?: string | undefined;
 }
 
 export interface CorpusRepoReportResult {
@@ -125,6 +131,17 @@ export function targetOf(horizon: HorizonDays, outcome: CorpusPrMeasure['outcome
   return { ...base, status: outcome?.status === 'immature' ? 'immature' : 'missing', positive: null };
 }
 
+type ReportFeatures = ArbiterReportV1['prs'][number]['features'];
+
+/** Features by PR number and merge time, from an earlier report under the same feature contract. */
+function earlierFeatures(json: string | undefined, repo: string): Map<string, ReportFeatures> {
+  if (json === undefined) return new Map();
+  const report = JSON.parse(json) as Pick<ArbiterReportV1, 'repo' | 'scan' | 'prs'>;
+  if (`${report.repo.owner}/${report.repo.name}` !== repo) throw new Error(`${repo}: the earlier report is for another repo`);
+  if (report.scan.contracts.candidate_features !== 'candidate_features/v1') throw new Error(`${repo}: the earlier report uses another feature contract`);
+  return new Map(report.prs.map((pr) => [`${pr.pr_number}:${Date.parse(pr.merged_at)}`, pr.features]));
+}
+
 export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoReportResult {
   const [owner, name] = input.repo.split('/') as [string, string];
   if (!owner || !name) throw new Error(`repo must be owner/name, got ${input.repo}`);
@@ -162,6 +179,7 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
   }
 
   const config = resolveAttributionConfig({});
+  const earlier = earlierFeatures(input.featuresFrom, input.repo);
   const rows: ArbiterReportV1['prs'] = [];
   const cohort: { pr_number: number; merge_sha: string; merged_at: string }[] = [];
   const evidenceRows: { pr_number: number; merge_sha: string; agent_at_merge: PrRowV2['agent_at_merge'] }[] = [];
@@ -192,7 +210,7 @@ export function buildCorpusRepoReport(input: CorpusRepoReportInput): CorpusRepoR
           body,
           headSha: record.head_sha ?? '',
         }, config)), measures.get(number)!);
-        const features = extractCandidateFeatures({
+        const features = earlier.get(`${number}:${Date.parse(record.merged_at)}`) ?? extractCandidateFeatures({
           checkoutDir: gitDir,
           prNumber: number,
           baseRef: `${record.merge_sha}^1`,
@@ -253,17 +271,18 @@ export interface RepoReportCliIO {
 
 /**
  * `hokusai-scan corpus-repo-report --cache-dir <corpus> --repo <owner/name> [--repo ...]
- *   --merged-from <date> --merged-until <date> --as-of <iso> --out <dir>`
+ *   --merged-from <date> --merged-until <date> --as-of <iso> --out <dir>
+ *   [--reuse-features <dir of earlier reports>]`
  *
  * Writes `<out>/<owner>__<name>.json` (the report) and `<owner>__<name>.summary.json`
  * (counts only) for each repo. A repo that fails is reported and the rest continue.
  */
 export function runCorpusRepoReportCli(argv: readonly string[], io: RepoReportCliIO, scannerVersion: string): { exitCode: number } {
-  let values: { 'cache-dir'?: string; repo?: string[]; 'merged-from'?: string; 'merged-until'?: string; 'as-of'?: string; out?: string };
+  let values: { 'cache-dir'?: string; repo?: string[]; 'merged-from'?: string; 'merged-until'?: string; 'as-of'?: string; out?: string; 'reuse-features'?: string };
   try {
     ({ values } = parseArgs({
       args: [...argv], strict: true, allowPositionals: false,
-      options: { 'cache-dir': { type: 'string' }, repo: { type: 'string', multiple: true }, 'merged-from': { type: 'string' }, 'merged-until': { type: 'string' }, 'as-of': { type: 'string' }, out: { type: 'string' } },
+      options: { 'cache-dir': { type: 'string' }, repo: { type: 'string', multiple: true }, 'merged-from': { type: 'string' }, 'merged-until': { type: 'string' }, 'as-of': { type: 'string' }, out: { type: 'string' }, 'reuse-features': { type: 'string' } },
     }));
   } catch (error) {
     io.writeStderr(`error: ${(error as Error).message}\n`);
@@ -281,7 +300,9 @@ export function runCorpusRepoReportCli(argv: readonly string[], io: RepoReportCl
     const slug = repo.replace('/', '__');
     try {
       const started = Date.now();
-      const result = buildCorpusRepoReport({ repo, repoDir: join(resolve(io.cwd, cacheDir), slug), mergedFrom, mergedUntil, asOf, scannerVersion });
+      const reuse = values['reuse-features'];
+      const featuresFrom = reuse === undefined ? undefined : readFileSync(join(resolve(io.cwd, reuse), `${slug}.json`), 'utf8');
+      const result = buildCorpusRepoReport({ repo, repoDir: join(resolve(io.cwd, cacheDir), slug), mergedFrom, mergedUntil, asOf, scannerVersion, featuresFrom });
       writeFileSync(join(outDir, `${slug}.json`), result.json);
       const { json, ...counts } = result;
       writeFileSync(join(outDir, `${slug}.summary.json`), `${JSON.stringify({ repo, report_version: CORPUS_REPO_REPORT_VERSION, sha256: createHash('sha256').update(json).digest('hex'), seconds: (Date.now() - started) / 1000, ...counts }, null, 2)}\n`);

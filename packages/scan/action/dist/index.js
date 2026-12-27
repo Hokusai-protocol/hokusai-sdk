@@ -16338,6 +16338,13 @@ function targetOf(horizon3, outcome2) {
   if (outcome2?.status === "resolved") return { ...base, status: "mature", positive: outcome2.corrective };
   return { ...base, status: outcome2?.status === "immature" ? "immature" : "missing", positive: null };
 }
+function earlierFeatures(json, repo) {
+  if (json === void 0) return /* @__PURE__ */ new Map();
+  const report = JSON.parse(json);
+  if (`${report.repo.owner}/${report.repo.name}` !== repo) throw new Error(`${repo}: the earlier report is for another repo`);
+  if (report.scan.contracts.candidate_features !== "candidate_features/v1") throw new Error(`${repo}: the earlier report uses another feature contract`);
+  return new Map(report.prs.map((pr2) => [`${pr2.pr_number}:${Date.parse(pr2.merged_at)}`, pr2.features]));
+}
 function buildCorpusRepoReport(input) {
   const [owner, name] = input.repo.split("/");
   if (!owner || !name) throw new Error(`repo must be owner/name, got ${input.repo}`);
@@ -16369,6 +16376,7 @@ function buildCorpusRepoReport(input) {
     labelsByPr.set(row.prUrl, byHorizon);
   }
   const config = resolveAttributionConfig({});
+  const earlier = earlierFeatures(input.featuresFrom, input.repo);
   const rows = [];
   const cohort = [];
   const evidenceRows = [];
@@ -16396,7 +16404,7 @@ function buildCorpusRepoReport(input) {
           body,
           headSha: record.head_sha ?? ""
         }, config)), measures.get(number));
-        const features = extractCandidateFeatures({
+        const features = earlier.get(`${number}:${Date.parse(record.merged_at)}`) ?? extractCandidateFeatures({
           checkoutDir: gitDir,
           prNumber: number,
           baseRef: `${record.merge_sha}^1`,
@@ -16466,7 +16474,7 @@ function runCorpusRepoReportCli(argv, io, scannerVersion) {
       args: [...argv],
       strict: true,
       allowPositionals: false,
-      options: { "cache-dir": { type: "string" }, repo: { type: "string", multiple: true }, "merged-from": { type: "string" }, "merged-until": { type: "string" }, "as-of": { type: "string" }, out: { type: "string" } }
+      options: { "cache-dir": { type: "string" }, repo: { type: "string", multiple: true }, "merged-from": { type: "string" }, "merged-until": { type: "string" }, "as-of": { type: "string" }, out: { type: "string" }, "reuse-features": { type: "string" } }
     }));
   } catch (error) {
     io.writeStderr(`error: ${error.message}
@@ -16485,7 +16493,9 @@ function runCorpusRepoReportCli(argv, io, scannerVersion) {
     const slug = repo.replace("/", "__");
     try {
       const started = Date.now();
-      const result2 = buildCorpusRepoReport({ repo, repoDir: join10(resolve5(io.cwd, cacheDir), slug), mergedFrom, mergedUntil, asOf, scannerVersion });
+      const reuse = values["reuse-features"];
+      const featuresFrom = reuse === void 0 ? void 0 : readFileSync7(join10(resolve5(io.cwd, reuse), `${slug}.json`), "utf8");
+      const result2 = buildCorpusRepoReport({ repo, repoDir: join10(resolve5(io.cwd, cacheDir), slug), mergedFrom, mergedUntil, asOf, scannerVersion, featuresFrom });
       writeFileSync4(join10(outDir, `${slug}.json`), result2.json);
       const { json, ...counts } = result2;
       writeFileSync4(join10(outDir, `${slug}.summary.json`), `${JSON.stringify({ repo, report_version: CORPUS_REPO_REPORT_VERSION, sha256: createHash7("sha256").update(json).digest("hex"), seconds: (Date.now() - started) / 1e3, ...counts }, null, 2)}
@@ -23062,7 +23072,7 @@ corpus-corrective-derive --manifest <cohort.json> --cache-dir <path> --definitio
                  (corrective rows under another definition, from existing repair pairs; HOK-3269)
 corpus-report    --manifest <cohort.json> --cache-dir <path> --as-of <iso> --out <dir> [--notes <flag-notes.json>]
                  (per repo \xD7 horizon sanity report, flags and run manifest from persisted outputs; HOK-3268)
-corpus-repo-report --cache-dir <path> --repo <owner/name> [--repo ...] --merged-from <date> --merged-until <date> --as-of <iso> --out <dir>
+corpus-repo-report --cache-dir <path> --repo <owner/name> [--repo ...] --merged-from <date> --merged-until <date> --as-of <iso> --out <dir> [--reuse-features <dir>]
                  (descriptive arbiter_report/v2 per repo from a finished corpus run; no GitHub or model calls; HOK-3656)
 corpus-calibration-sample --manifest <cohort.json> --cache-dir <path> --plan <plan.json> --exclude-slice <slice.json> [--exclude-sample <sample.json> ...] --out <private dir>
                  (stratified calibration sample, evaluation slice excluded; HOK-3269)
