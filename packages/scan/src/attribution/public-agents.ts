@@ -13,7 +13,9 @@ export const PUBLIC_AGENTS = [
 export type PublicAgent = (typeof PUBLIC_AGENTS)[number];
 /** The name given to a PR that carries marks from two or more tools. */
 export const MULTIPLE_AGENTS = 'multiple';
-export type AttributedAgent = PublicAgent | typeof MULTIPLE_AGENTS;
+/** Every name `agent` can take: tally over these, not `PUBLIC_AGENTS`. */
+export const ATTRIBUTED_AGENTS = [...PUBLIC_AGENTS, MULTIPLE_AGENTS] as const;
+export type AttributedAgent = (typeof ATTRIBUTED_AGENTS)[number];
 
 type Signal =
   | 'bot_account'

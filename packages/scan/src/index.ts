@@ -219,8 +219,11 @@ export { runScoredReport, chooseLookback, checkConsentRecord, scoredReportScanAr
 
 export {
   attributePublicAgent,
+  ATTRIBUTED_AGENTS,
+  MULTIPLE_AGENTS,
   PUBLIC_AGENT_ATTRIBUTION_VERSION,
   PUBLIC_AGENTS,
+  type AttributedAgent,
   type PublicAgent,
   type PublicAgentAttribution,
   type PublicAgentInput,

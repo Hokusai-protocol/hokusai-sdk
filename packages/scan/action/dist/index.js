@@ -15970,6 +15970,7 @@ var PUBLIC_AGENTS = [
   "jules"
 ];
 var MULTIPLE_AGENTS = "multiple";
+var ATTRIBUTED_AGENTS = [...PUBLIC_AGENTS, MULTIPLE_AGENTS];
 var rules = [
   {
     id: "claude-code",
