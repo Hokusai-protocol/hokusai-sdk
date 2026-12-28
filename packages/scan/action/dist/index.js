@@ -17829,9 +17829,21 @@ function toMergedPrRef(record) {
     subject: record.title
   };
 }
-function prefetchCrossReferences(repo, prNumbers, graphql, cache) {
+var MENTIONS_PROBE = { owner: "facebook", name: "react", pr: 13968 };
+function assertMentionsVisible(graphql) {
+  const { owner, name, pr: pr2 } = MENTIONS_PROBE;
+  const data = graphql(
+    `query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ probe: pullRequest(number:${pr2}){ timelineItems(itemTypes:[CROSS_REFERENCED_EVENT], first:1){ nodes{ __typename } } } } }`,
+    { owner, name }
+  );
+  if (!data.repository?.probe?.timelineItems.nodes.length) {
+    throw new Error(`the GitHub token cannot see PR mentions: ${owner}/${name}#${pr2} came back with none. Use a classic token with no scopes`);
+  }
+}
+function prefetchCrossReferences(repo, prNumbers, graphql, cache, options = {}) {
   const [owner, name] = repo.split("/");
   const out = /* @__PURE__ */ new Map();
+  let mentionsVisible = !options.probeMentions;
   for (let i = 0; i < prNumbers.length; i += CROSS_REFERENCE_BATCH) {
     const batch = prNumbers.slice(i, i + CROSS_REFERENCE_BATCH);
     const key = crossReferenceCacheKey(batch);
@@ -17850,6 +17862,10 @@ function prefetchCrossReferences(repo, prNumbers, graphql, cache) {
         })).filter((ref3) => Number.isFinite(ref3.createdAtEpoch));
         return [n, refs];
       });
+      if (!mentionsVisible) {
+        if (!rows.some(([, refs]) => refs.length)) assertMentionsVisible(graphql);
+        mentionsVisible = true;
+      }
       cache?.set(key, rows);
     }
     for (const [n, refs] of rows) out.set(n, refs);
@@ -18939,7 +18955,7 @@ function runLabel(entries, cacheRoot, asOf, graphql, io, log, receipt) {
       const gitDir = join14(repoDir, "repo.git");
       const runGit3 = (args) => execArgvCommand("git", ["-C", gitDir, ...args], { encoding: "utf8", maxBuffer: GIT_OUTPUT_MAX_BUFFER });
       log(`info: ${entry2.repo}: prefetching cross-references for ${records.length} PRs`);
-      const crossReferences = prefetchCrossReferences(entry2.repo, records.map((r) => r.pr_number), graphql, fileCache(join14(repoDir, "graphql")));
+      const crossReferences = prefetchCrossReferences(entry2.repo, records.map((r) => r.pr_number), graphql, fileCache(join14(repoDir, "graphql")), { probeMentions: true });
       const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
       let source;
       let unavailable3 = "archive_missing";
@@ -19048,7 +19064,7 @@ function runCorrective(entries, cacheRoot, window, asOf, graphql, io, log, recei
         }
       });
       log(`info: ${entry2.repo}: loading cross-references and S2 rows`);
-      const crossReferences = prefetchCrossReferences(entry2.repo, originals.map((r) => r.pr_number), graphql, cache);
+      const crossReferences = prefetchCrossReferences(entry2.repo, originals.map((r) => r.pr_number), graphql, cache, { probeMentions: true });
       const closing = [...originals, ...laterPrs].flatMap((pr2) => pr2.closing_issues);
       log(`info: ${entry2.repo}: fetching labels for ${new Set(closing).size} closed issues`);
       const issues = prefetchIssueMeta(entry2.repo, closing, graphql, cache);

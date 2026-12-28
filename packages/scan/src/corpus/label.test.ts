@@ -135,4 +135,27 @@ describe('corpus labelling', () => {
     expect(client.listCrossReferences(3)).toEqual([]);
     expect(client.getPrMetadata('https://github.com/org/repo/pull/2')).toBe(null);
   });
+
+  describe('when a batch has no mentions', () => {
+    const graphqlWith = (probeNodes: unknown[], queries: string[] = []): GraphqlRunner => (query) => {
+      queries.push(query);
+      return { repository: query.includes('probe:') ? { probe: { timelineItems: { nodes: probeNodes } } } : {} };
+    };
+
+    it('stops, and caches nothing, if the token cannot see mentions anywhere', () => {
+      const cached = new Map<string, unknown>();
+      const cache = { get: (key: string) => cached.get(key), set: (key: string, value: unknown) => void cached.set(key, value) };
+      expect(() => prefetchCrossReferences('org/repo', [1, 2], graphqlWith([]), cache, { probeMentions: true })).toThrow(/cannot see PR mentions/);
+      expect(cached.size).toBe(0);
+    });
+
+    it('accepts it, after one check, if the token can see them elsewhere', () => {
+      const queries: string[] = [];
+      const numbers = Array.from({ length: 101 }, (_, i) => i + 1);
+      const refs = prefetchCrossReferences('org/repo', numbers, graphqlWith([{ __typename: 'CrossReferencedEvent' }], queries), undefined, { probeMentions: true });
+      expect([...refs.values()].flat()).toEqual([]);
+      expect(queries.filter((query) => query.includes('probe:'))).toHaveLength(1);
+      expect(queries).toHaveLength(4);
+    });
+  });
 });

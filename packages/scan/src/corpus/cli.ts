@@ -625,7 +625,7 @@ function runLabel(
       const gitDir = join(repoDir, 'repo.git');
       const runGit: GitRunner = (args) => execArgvCommand('git', ['-C', gitDir, ...args], { encoding: 'utf8', maxBuffer: GIT_OUTPUT_MAX_BUFFER });
       log(`info: ${entry.repo}: prefetching cross-references for ${records.length} PRs`);
-      const crossReferences = prefetchCrossReferences(entry.repo, records.map((r) => r.pr_number), graphql, fileCache(join(repoDir, 'graphql')));
+      const crossReferences = prefetchCrossReferences(entry.repo, records.map((r) => r.pr_number), graphql, fileCache(join(repoDir, 'graphql')), { probeMentions: true });
       const archiveDir = archiveRepoDir(receipt.root, repoDir, `${owner}__${name}`);
       let source: ReturnType<typeof readLabelArchive>;
       let unavailable: 'archive_missing' | 'archive_invalid' = 'archive_missing';
@@ -742,7 +742,7 @@ function runCorrective(
         },
       });
       log(`info: ${entry.repo}: loading cross-references and S2 rows`);
-      const crossReferences = prefetchCrossReferences(entry.repo, originals.map((r) => r.pr_number), graphql, cache);
+      const crossReferences = prefetchCrossReferences(entry.repo, originals.map((r) => r.pr_number), graphql, cache, { probeMentions: true });
       const closing = [...originals, ...laterPrs].flatMap((pr) => pr.closing_issues);
       log(`info: ${entry.repo}: fetching labels for ${new Set(closing).size} closed issues`);
       const issues = prefetchIssueMeta(entry.repo, closing, graphql, cache);
