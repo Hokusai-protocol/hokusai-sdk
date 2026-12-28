@@ -48,6 +48,24 @@ export function toMergedPrRef(record: CorpusPrRecord): MergedPrRef {
   };
 }
 
+/** A public PR with dozens of mentions, used to tell "no mentions" from "this token cannot see mentions". */
+const MENTIONS_PROBE = { owner: 'facebook', name: 'react', pr: 13968 } as const;
+
+/**
+ * GitHub leaves every mention out, with no error, for some fine-grained tokens.
+ * Labels made from that look complete but miss each fix found through an issue (HOK-3751).
+ */
+function assertMentionsVisible(graphql: GraphqlRunner): void {
+  const { owner, name, pr } = MENTIONS_PROBE;
+  const data = graphql(
+    `query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ probe: pullRequest(number:${pr}){ timelineItems(itemTypes:[CROSS_REFERENCED_EVENT], first:1){ nodes{ __typename } } } } }`,
+    { owner, name },
+  ) as { repository: { probe: { timelineItems: { nodes: unknown[] } } | null } | null };
+  if (!data.repository?.probe?.timelineItems.nodes.length) {
+    throw new Error(`the GitHub token cannot see PR mentions: ${owner}/${name}#${pr} came back with none. Use a classic token with no scopes`);
+  }
+}
+
 /**
  * Cross-referenced timeline events per PR, matching the REST lookup the
  * labeller makes by default (`event === 'cross-referenced'`, first 100).
@@ -57,9 +75,12 @@ export function prefetchCrossReferences(
   prNumbers: readonly number[],
   graphql: GraphqlRunner,
   cache?: { get(key: string): unknown; set(key: string, value: unknown): void },
+  /** Public corpus scans only: a token limited to one customer's repository cannot read the probe. */
+  options: { probeMentions?: boolean } = {},
 ): Map<number, CrossReference[]> {
   const [owner, name] = repo.split('/') as [string, string];
   const out = new Map<number, CrossReference[]>();
+  let mentionsVisible = !options.probeMentions;
   for (let i = 0; i < prNumbers.length; i += CROSS_REFERENCE_BATCH) {
     const batch = prNumbers.slice(i, i + CROSS_REFERENCE_BATCH);
     // v2: sources carry author and base branch for the labeller's follow-up filter.
@@ -86,6 +107,11 @@ export function prefetchCrossReferences(
           .filter((ref) => Number.isFinite(ref.createdAtEpoch));
         return [n, refs];
       });
+      if (!mentionsVisible) {
+        // Checked before caching, so an unusable token leaves nothing behind to resume from.
+        if (!rows.some(([, refs]) => refs.length)) assertMentionsVisible(graphql);
+        mentionsVisible = true;
+      }
       cache?.set(key, rows);
     }
     for (const [n, refs] of rows) out.set(n, refs);
