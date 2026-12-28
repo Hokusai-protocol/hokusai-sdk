@@ -1,16 +1,21 @@
 import { isUpstreamImportTitle } from './disclosures.js';
 import { extractMetadataBlock } from './metadata-block.js';
 
-export const PUBLIC_AGENT_ATTRIBUTION_VERSION = '1.0.0';
+export const PUBLIC_AGENT_ATTRIBUTION_VERSION = '2.0.0';
 export const PUBLIC_AGENTS = [
   'claude-code',
   'codex',
   'github-copilot',
   'devin',
-  'cursor-background-agent',
+  'cursor',
   'jules',
 ] as const;
 export type PublicAgent = (typeof PUBLIC_AGENTS)[number];
+/** The name given to a PR that carries marks from two or more tools. */
+export const MULTIPLE_AGENTS = 'multiple';
+/** Every name `agent` can take: tally over these, not `PUBLIC_AGENTS`. */
+export const ATTRIBUTED_AGENTS = [...PUBLIC_AGENTS, MULTIPLE_AGENTS] as const;
+export type AttributedAgent = (typeof ATTRIBUTED_AGENTS)[number];
 
 type Signal =
   | 'bot_account'
@@ -21,7 +26,13 @@ type Signal =
   | 'commit_trailer'
   | 'landing_trailer'
   | 'owner_label'
-  | 'coder_route';
+  | 'coder_route'
+  /** A co-author line shared by every product of a tool, so it names the tool only. */
+  | 'general_co_author'
+  /** A branch prefix that other uses of the tool share. */
+  | 'general_branch'
+  /** GitHub's Copilot Autofix co-author. */
+  | 'autofix_co_author';
 type Confidence = 'high' | 'medium';
 
 interface AgentRule {
@@ -30,6 +41,10 @@ interface AgentRule {
   account: RegExp;
   branch?: RegExp;
   identity?: RegExp;
+  /** Service email shared by the tool's agent, editor and command-line use. */
+  generalIdentity?: RegExp;
+  /** Branch prefix shared by the tool's agent and its other uses. */
+  generalBranch?: RegExp;
   session?: string;
 }
 
@@ -59,6 +74,7 @@ const rules: readonly AgentRule[] = [
     branch: /^copilot\//i,
     identity:
       /^(?:\d+\+)?copilot-swe-agent\[bot\]@users\.noreply\.github\.com$/i,
+    generalIdentity: /^(?:\d+\+)?copilot@users\.noreply\.github\.com$/i,
   },
   {
     id: 'devin',
@@ -70,9 +86,12 @@ const rules: readonly AgentRule[] = [
     session: 'https://app.devin.ai/sessions/',
   },
   {
-    id: 'cursor-background-agent',
+    id: 'cursor',
     tool: 'Cursor (?:Background |Cloud )Agent',
     account: /^(?:cursor|cursoragent)$/,
+    generalIdentity:
+      /^(?:(?:cursoragent|cursor|noreply)@cursor\.com|(?:\d+\+)?(?:cursor\[bot\]|cursoragent)@users\.noreply\.github\.com)$/i,
+    generalBranch: /^cursor\//i,
     session: 'https://cursor.com/agents/',
   },
   {
@@ -84,6 +103,17 @@ const rules: readonly AgentRule[] = [
       /^(?:\d+\+)?google-labs-jules\[bot\]@users\.noreply\.github\.com$/i,
   },
 ];
+
+/** Copilot Autofix commits under GitHub's security bot, so only its name identifies it. */
+const AUTOFIX_NAME = /^Copilot Autofix\b/i;
+/**
+ * The line VS Code's Git extension writes (`git.addAICoAuthor`). It is not
+ * evidence of agent work: versions 1.117 and 1.118 (April to May 2026) added it
+ * by default, including to commits that used no AI, and it also covers inline
+ * completions. Copilot's own tools use the noreply address instead.
+ * https://github.com/microsoft/vscode/pull/313931
+ */
+const EDITOR_DEFAULT_IDENTITY = /^copilot@github\.com$/i;
 
 interface CommitEvidence {
   message: string;
@@ -105,15 +135,19 @@ export interface PublicAgentInput {
 
 export interface PublicAgentAttribution {
   version: typeof PUBLIC_AGENT_ATTRIBUTION_VERSION;
-  agent: PublicAgent | null;
+  /** The tool, `multiple` when several left marks, or null. */
+  agent: AttributedAgent | null;
+  /** Every tool that left a mark, in `PUBLIC_AGENTS` order. */
+  agents: PublicAgent[];
   model: string | null;
   signals: Signal[];
   modelSignals: (Signal | 'model_trailer')[];
   confidence: Confidence | null;
   unknownReason:
     | 'no_named_signal'
-    | 'conflicting_agents'
     | 'inherited_upstream'
+    /** The only mark is one that an editor adds without agent use. */
+    | 'unreliable_marker'
     | null;
 }
 
@@ -194,6 +228,8 @@ export function attributePublicAgent(
 ): PublicAgentAttribution {
   const matches = new Map<PublicAgent, Map<Signal, Confidence>>();
   const models = new Map<string, Set<Signal | 'model_trailer'>>();
+  let autofix = false;
+  let editorDefault = false;
   function rememberModel(value: unknown, signal: Signal | 'model_trailer') {
     const explicit = modelId(value);
     if (!explicit) return;
@@ -223,6 +259,8 @@ export function attributePublicAgent(
     }
     if (input.headRef && rule.branch?.test(input.headRef))
       remember(rule.id, 'branch_prefix', 'medium');
+    if (input.headRef && rule.generalBranch?.test(input.headRef))
+      remember(rule.id, 'general_branch', 'medium');
   }
   for (const label of input.labels) {
     const mapped = input.ownerLabels?.[label];
@@ -251,12 +289,28 @@ export function attributePublicAgent(
       for (const rule of rules) {
         if (
           rule.identity?.test(commit.authorEmail ?? '') ||
+          rule.generalIdentity?.test(commit.authorEmail ?? '') ||
           (isBot(commit.authorLogin) &&
             rule.account.test(account(commit.authorLogin)))
         ) {
           remember(rule.id, 'commit_author', 'high');
         }
       }
+    }
+    // Squash merges and later edits leave these lines above the final trailer
+    // block. The addresses belong to the tools, so any unquoted line counts.
+    for (const line of visibleLines(commit.message)) {
+      const coAuthor =
+        /^\s*(?:[-*] )?Co-authored-by:\s*([^<]*)<([^>]+)>\s*$/i.exec(line);
+      if (!coAuthor) continue;
+      const name = coAuthor[1]!.trim();
+      const email = coAuthor[2]!.trim();
+      if (AUTOFIX_NAME.test(name)) autofix = true;
+      else if (EDITOR_DEFAULT_IDENTITY.test(email)) editorDefault = true;
+      else
+        for (const rule of rules)
+          if (rule.generalIdentity?.test(email))
+            remember(rule.id, 'general_co_author', 'medium');
     }
     for (const line of trailingEvidence(commit.message)) {
       const coAuthor = /^\s*Co-authored-by:\s*([^<]+)<([^>]+)>\s*$/i.exec(line);
@@ -301,14 +355,27 @@ export function attributePublicAgent(
     if (named) remember(named, 'coder_route', 'high', model);
   }
 
+  // An accepted Autofix suggestion marks the PR, but does not make it the work
+  // of a second agent when another tool is already named.
+  if (autofix && (!matches.size || matches.has('github-copilot')))
+    remember('github-copilot', 'autofix_co_author', 'medium');
+
+  // Marks only add up: a second tool changes the name to `multiple` and never
+  // removes the PR from the agent group.
   const inherited = isUpstreamImportTitle(input.title);
+  const agents = inherited ? [] : PUBLIC_AGENTS.filter((id) => matches.has(id));
   const agent =
-    !inherited && matches.size === 1 ? [...matches.keys()][0]! : null;
-  const signals = agent ? matches.get(agent)! : new Map<Signal, Confidence>();
-  const model = agent && models.size === 1 ? [...models.keys()][0]! : null;
+    agents.length > 1 ? MULTIPLE_AGENTS : agents.length ? agents[0]! : null;
+  const signals = new Map<Signal, Confidence>();
+  for (const id of agents)
+    for (const [signal, confidence] of matches.get(id)!)
+      if (signals.get(signal) !== 'high') signals.set(signal, confidence);
+  const model =
+    agents.length === 1 && models.size === 1 ? [...models.keys()][0]! : null;
   return {
     version: PUBLIC_AGENT_ATTRIBUTION_VERSION,
     agent,
+    agents,
     model,
     signals: [...signals.keys()].sort(),
     modelSignals: model ? [...models.get(model)!].sort() : [],
@@ -321,8 +388,8 @@ export function attributePublicAgent(
       ? null
       : inherited
         ? 'inherited_upstream'
-        : matches.size > 1
-          ? 'conflicting_agents'
+        : editorDefault
+          ? 'unreliable_marker'
           : 'no_named_signal',
   };
 }

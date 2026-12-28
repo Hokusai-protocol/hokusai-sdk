@@ -105,7 +105,7 @@ function corpusRepo() {
 
 describe('buildCorpusRepoReport', () => {
   let corpus: ReturnType<typeof corpusRepo>;
-  const build = () => buildCorpusRepoReport({ repo: REPO, repoDir: corpus.repoDir, mergedFrom: '2026-04-01', mergedUntil: '2026-08-01', asOf: '2026-10-01T00:00:00.000Z', scannerVersion: '0.9.0' });
+  const build = (featuresFrom?: string) => buildCorpusRepoReport({ featuresFrom, repo: REPO, repoDir: corpus.repoDir, mergedFrom: '2026-04-01', mergedUntil: '2026-08-01', asOf: '2026-10-01T00:00:00.000Z', scannerVersion: '0.9.0' });
   beforeAll(() => { corpus = corpusRepo(); });
 
   it('emits a valid v2 report for the window, with the retrospective unavailable', () => {
@@ -156,6 +156,21 @@ describe('buildCorpusRepoReport', () => {
     const targets = (n: number) => prOf(report, n).targets.map((t) => [t.target, t.horizon_days, t.status, t.positive]);
     expect(targets(1)).toEqual([['cr-0.2.0', 14, 'mature', false], ['cr-0.2.0', 30, 'mature', true], ['cr-0.2.0', 60, 'mature', true]]);
     expect(targets(2)).toEqual([['cr-0.2.0', 14, 'mature', false], ['cr-0.2.0', 30, 'mature', false], ['cr-0.2.0', 60, 'missing', null]]);
+  });
+
+  it('reuses features from an earlier report, but never its attribution or labels', () => {
+    const full = build().json;
+    expect(build(full).json).toBe(full);
+    const stale = JSON.parse(full) as Report;
+    prOf(stale, 1).features.files_touched = 9;
+    Object.assign(prOf(stale, 2), { agent_at_merge: 'unknown', labels: [], targets: [] });
+    prOf(stale, 2).attribution.harness.id = null;
+    stale.prs = stale.prs.filter((pr) => pr.pr_number !== 4);
+    const rebuilt = parse(build(JSON.stringify(stale)).json);
+    expect(prOf(rebuilt, 1).features.files_touched).toBe(9);
+    expect(prOf(rebuilt, 2)).toEqual(prOf(parse(full), 2));
+    expect(prOf(rebuilt, 4)).toEqual(prOf(parse(full), 4));
+    expect(() => build(full.replace('"widgets"', '"other"'))).toThrow('another repo');
   });
 
   it('is deterministic and carries no PR text', () => {
@@ -217,7 +232,8 @@ describe('agentAtMergeOf', () => {
     expect(of({ agent: 'codex', unknownReason: null }, null)).toBe('unknown');
     expect(of(none)).toBe('not_agent_signal');
     expect(of(none, null, null)).toBe('unknown');
-    expect(of({ agent: null, unknownReason: 'conflicting_agents' })).toBe('unknown');
+    expect(of({ agent: 'multiple', unknownReason: null })).toBe('agent');
+    expect(of({ agent: null, unknownReason: 'unreliable_marker' })).toBe('unknown');
     expect(of({ agent: null, unknownReason: 'inherited_upstream' })).toBe('unknown');
   });
 });

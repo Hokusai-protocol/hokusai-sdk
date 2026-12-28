@@ -18,18 +18,18 @@ const LANGUAGES = ['TypeScript', 'Python', 'Java', 'JavaScript', 'Go', 'Rust', '
 const LEADS = {
   'github-copilot': 'author:app/copilot-swe-agent',
   devin: 'author:app/devin-ai-integration',
-  'cursor-background-agent': 'author:app/cursor',
+  cursor: 'author:app/cursor',
   jules: 'author:app/google-labs-jules',
   'claude-code': '"claude.ai/code/session" in:body',
   codex: '"chatgpt.com/codex/tasks" in:body',
 };
 const EXTRA_LEADS = {
-  'cursor-background-agent': ['author:app/cursoragent', '"cursor.com/agents" in:body'],
+  cursor: ['author:app/cursoragent', '"cursor.com/agents" in:body'],
   devin: ['"app.devin.ai/sessions" in:body'],
   codex: ['author:app/chatgpt-codex-connector'],
   'claude-code': ['"Generated with Claude Code" in:body'],
 };
-const TARGETED = ['github-copilot', 'devin', 'cursor-background-agent', 'jules'];
+const TARGETED = ['github-copilot', 'devin', 'cursor', 'jules'];
 const META = 'nameWithOwner isPrivate isArchived isFork diskUsage primaryLanguage{name} defaultBranchRef{name}';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const sortText = (a, b) => a.localeCompare(b, 'en');

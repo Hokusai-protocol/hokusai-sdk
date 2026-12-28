@@ -23,12 +23,12 @@ test('uses the pinned detector and rejects the end boundary and non-default merg
   assert.equal(detectPr({ ...copilot, baseRefName: 'release' }, repo, window, attributePublicAgent), null);
 });
 
-test('ignores post-merge edits, ordinary agent mentions, and conflicting named signals', () => {
+test('ignores post-merge edits, and ordinary agent mentions, and names several agents as multiple', () => {
   const cursor = { ...pr, body: '[Cursor session](https://cursor.com/agents/bc_test)' };
-  assert.equal(detectPr(cursor, repo, window, attributePublicAgent).agent, 'cursor-background-agent');
+  assert.equal(detectPr(cursor, repo, window, attributePublicAgent).agent, 'cursor');
   assert.equal(detectPr({ ...cursor, lastEditedAt: '2026-08-02T12:00:00Z' }, repo, window, attributePublicAgent).agent, null);
   assert.equal(detectPr({ ...pr, body: 'This release might integrate with Devin.' }, repo, window, attributePublicAgent).agent, null);
-  assert.equal(detectPr({ ...cursor, author: { login: 'devin-ai-integration', __typename: 'Bot' } }, repo, window, attributePublicAgent).agent, null);
+  assert.equal(detectPr({ ...cursor, author: { login: 'devin-ai-integration', __typename: 'Bot' } }, repo, window, attributePublicAgent).agent, 'multiple');
 });
 
 function candidate(name, language, named, merged, origins = [], disk_kib = 5) {

@@ -267,8 +267,8 @@ export interface PrPredictionV2 {
 type PrRowV1 = ArbiterReportV1['prs'][number];
 export type PrRowV2 = Omit<PrRowV1, 'prediction'> & {
   /**
-   * `agent` when the PR names a coding agent under public agent attribution
-   * protocol 1.0.0, from evidence that existed at merge time; a dependency bot
+   * `agent` when the PR names a coding agent under the public agent
+   * attribution protocol, from evidence that existed at merge time; a dependency bot
    * is never an agent. `not_agent_signal` when no agent signal was found and
    * the author is known. Unknown is never human.
    */
@@ -342,7 +342,7 @@ const prRowClosed = k.obj({
   agent_at_merge: {
     ...k.en(['agent', 'not_agent_signal', 'unknown']),
     description:
-      'agent: the PR names a coding agent under public agent attribution protocol 1.0.0, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human.',
+      'agent: the PR names a coding agent under the public agent attribution protocol, from evidence that existed at merge time; a dependency bot is never an agent. not_agent_signal: no agent signal and the author is known. unknown: anything else; never read as human.',
   },
   author_is_bot: {
     type: 'boolean',

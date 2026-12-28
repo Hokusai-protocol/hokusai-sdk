@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  PUBLIC_AGENTS,
+  ATTRIBUTED_AGENTS,
   PUBLIC_AGENT_ATTRIBUTION_VERSION,
 } from '../../packages/scan/dist/attribution/public-agents.js';
 import { measureCorpusRepo } from '../../packages/scan/dist/corpus/pr-measure.js';
@@ -43,7 +43,7 @@ const newCounts = () => ({
     ]),
   ),
   agents: Object.fromEntries(
-    [...PUBLIC_AGENTS, 'unknown'].map((a) => [
+    [...ATTRIBUTED_AGENTS, 'unknown'].map((a) => [
       a,
       Object.fromEntries(
         plan.horizons_days.map((h) => [
