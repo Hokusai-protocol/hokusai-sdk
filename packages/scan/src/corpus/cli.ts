@@ -198,7 +198,7 @@ export function createGhGraphql(
       // gh exits 1 on any GraphQL error but still prints the partial response.
       // NOT_FOUND is per-alias (deleted PRs named by merge-bot trailers): keep the rest as null.
       const parsed = parseGraphqlResponse(result.stdout);
-      if (parsed?.data && (parsed.errors ?? []).every((error) => error.type === 'NOT_FOUND')) return parsed.data;
+      if (parsed?.data && (parsed.errors ?? []).every((error) => error.type === 'NOT_FOUND' || isRefusedEdit(error))) return parsed.data;
       const stderr = result.stderr || result.stdout;
       if (ciDeadline !== undefined) {
         const detail = `${stderr}\n${parsed?.errors?.map((error) => `${error.type ?? ''} ${error.message}`).join('\n') ?? ''}`;
@@ -235,9 +235,17 @@ export function createGhGraphql(
   };
 }
 
-function parseGraphqlResponse(stdout: string): { data?: unknown; errors?: { type?: string; message: string }[] } | null {
+interface GraphqlError { type?: string; message: string; path?: (string | number)[] }
+
+/**
+ * GitHub hides a private repo's description edits from a GitHub App and gives null in their
+ * place. `lastEditedAt` stays readable, so `bodyAt` still knows whether today's body is the old one.
+ */
+const isRefusedEdit = (error: GraphqlError) => error.type === 'FORBIDDEN' && error.path?.includes('userContentEdits') === true;
+
+function parseGraphqlResponse(stdout: string): { data?: unknown; errors?: GraphqlError[] } | null {
   try {
-    return JSON.parse(stdout) as { data?: unknown; errors?: { type?: string; message: string }[] };
+    return JSON.parse(stdout) as { data?: unknown; errors?: GraphqlError[] };
   } catch {
     return null;
   }

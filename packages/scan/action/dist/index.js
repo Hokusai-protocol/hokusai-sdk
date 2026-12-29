@@ -18558,7 +18558,7 @@ function createGhGraphql(sleep, log, ciDeadline, run = execArgvCommand) {
         ...ciDeadline === void 0 ? {} : { timeout: Math.min(remaining, CI_REQUEST_TIMEOUT_MS), killSignal: "SIGKILL" }
       });
       const parsed = parseGraphqlResponse(result2.stdout);
-      if (parsed?.data && (parsed.errors ?? []).every((error) => error.type === "NOT_FOUND")) return parsed.data;
+      if (parsed?.data && (parsed.errors ?? []).every((error) => error.type === "NOT_FOUND" || isRefusedEdit(error))) return parsed.data;
       const stderr = result2.stderr || result2.stdout;
       if (ciDeadline !== void 0) {
         const detail = `${stderr}
@@ -18594,6 +18594,7 @@ ${parsed?.errors?.map((error) => `${error.type ?? ""} ${error.message}`).join("\
     }
   };
 }
+var isRefusedEdit = (error) => error.type === "FORBIDDEN" && error.path?.includes("userContentEdits") === true;
 function parseGraphqlResponse(stdout) {
   try {
     return JSON.parse(stdout);

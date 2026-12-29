@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GraphqlRunner } from './enumerate.js';
 import { createGhGraphql } from './cli.js';
 import { TIMELINE_SPLIT_NODES, captureCommitCi, capturePrEvidence, captureRepo, captureRepoCi, chunkNumbers, normalizeCi, normalizeEvidence, normalizeTimeline, readCapturedBatch, readCiBatches, type TimelineEvidence } from './feature-capture.js';
-import type { PrEvidence } from './features.js';
+import { bodyAt, type PrEvidence } from './features.js';
 
 const page = (nodes: unknown[], hasNextPage = false, endCursor: string | null = null) => ({ pageInfo: { hasNextPage, endCursor }, nodes });
 const BEFORE_CI = '2026-01-01T01:00:00Z';
@@ -253,6 +253,20 @@ describe('optional CI checkpoints', () => {
     expect(() => bounded('query', {})).toThrow('time_budget_exhausted');
     expect(run).toHaveBeenCalledExactlyOnceWith('gh', expect.any(Array), expect.objectContaining({ timeout: expect.any(Number), killSignal: 'SIGKILL' }));
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('reads a private PR whose description edits GitHub hides, but no other refusal', () => {
+    const answer = (field: string) => createGhGraphql(() => {}, () => {}, undefined, () => ({
+      stdout: JSON.stringify({ data: { repository: { pr1: apiPr(1, { lastEditedAt: '2026-01-01T06:00:00Z', [field]: page([null]) }) } }, errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration', path: ['repository', 'pr1', field, 'nodes', 0] }] }),
+      stderr: 'gh: Resource not accessible by integration', exitCode: 1, failed: true,
+    }));
+    const repoDir = tempDir();
+    expect(captureRepo('evidence', 'org/repo', repoDir, [1], answer('userContentEdits'), () => {})).toMatchObject({ failed: 0 });
+    const value = readCapturedBatch<PrEvidence>(repoDir, 'evidence', [1])!.items[0]!.value!;
+    expect(value.body_edits).toEqual([]);
+    expect(bodyAt(value, '2026-01-02T00:00:00Z')).toBe('b');
+    expect(bodyAt(value, '2026-01-01T03:00:00Z')).toBeNull();
+    expect(captureRepo('evidence', 'org/repo', tempDir(), [1], answer('reviews'), () => {})).toMatchObject({ failed: 1 });
   });
 
   it('goes on without CI when the token may not read it, and only then', () => {

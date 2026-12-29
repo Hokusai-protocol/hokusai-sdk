@@ -204,7 +204,8 @@ class Job:
             code = self._command(command, env, deadline)
             if code in (0, REFUSED, AT_CAP):
                 break
-            log("private_report_step_failed", attempt=attempt + 1, step=self._failed_step(out), refused_by_github=self._refused(out))
+            step = self._failed_step(out)
+            log("private_report_step_failed", attempt=attempt + 1, step=step, refused_by_github=self._refused(out, step))
             if attempt + 1 < settings["tries"]:
                 self.stop.wait(settings["retry_seconds"])
                 self._check()
@@ -245,9 +246,9 @@ class Job:
         except (OSError, ValueError, KeyError):
             return None
 
-    def _refused(self, out):
-        """Whether GitHub said the App lacks a permission. The message itself may name the repository."""
-        return any(b"Resource not accessible by integration" in path.read_bytes() for path in out.rglob("*.log"))
+    def _refused(self, out, step):
+        """Whether GitHub said, in the step that failed, that the App lacks a permission. The message itself may name the repository."""
+        return any(b"Resource not accessible by integration" in path.read_bytes() for path in out.rglob(f"{step}.log"))
 
     def _command(self, command, env, deadline):
         """Run the scan in its own process group, so stopping it ends its children too."""
