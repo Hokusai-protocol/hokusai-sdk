@@ -6,6 +6,8 @@ run-pilot.py on it in its own work directory. When no new repository waits, it
 adds later months to the repositories already scanned. When the queue runs low,
 it looks for new candidates.
 
+Repositories people ask for on the site come before all of these (site_requests.py, HOK-3738).
+
 A repository is put in training or held out when it enters, by a secret hash.
 It never changes sides. The state file names held-out repositories, so logs and
 reports carry counts only.
@@ -28,6 +30,8 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+from site_requests import Requests
 
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[1]
@@ -170,6 +174,8 @@ class Queue:
         if not found["public"] or found["fork"] or found["archived"]:
             return "not_public_active"
         with self.lock:
+            if self.find(found["id"], found["repo"]):  # another thread added it meanwhile
+                return "known"
             self.repos.append({
                 "id": found["id"], "repo": found["repo"], "names": sorted({repo, found["repo"]}),
                 "selection": selection, "added_at": stamp(), "status": QUEUED, "attempts": 0, "scans": {},
@@ -300,8 +306,9 @@ class Queue:
 class Runner:
     """Runs the scans. Stopping it leaves every scan resumable."""
 
-    def __init__(self, queue, sdk=SDK):
+    def __init__(self, queue, sdk=SDK, connect=Requests.from_env):
         self.queue = queue
+        self.connect, self.connect_after, self.requests = connect, 0, None
         self.sdk = Path(sdk)
         self.commit = subprocess.check_output(["git", "-C", str(self.sdk), "rev-parse", "HEAD"], text=True).strip()
         self.stopping = threading.Event()
@@ -315,19 +322,28 @@ class Runner:
             except ProcessLookupError:
                 pass
 
-    def run(self, command, log_file, timeout):
-        """Run a command in its own process group, so a timeout or a stop ends its children too."""
+    def run(self, command, log_file, timeout, env=None, cancelled=None):
+        """Run a command in its own process group, so a timeout or a stop ends its children too.
+
+        ``cancelled`` is an event that ends this command alone.
+        """
+        deadline = time.monotonic() + timeout
         with log_file.open("ab") as out:
-            child = subprocess.Popen(command, stdout=out, stderr=out, start_new_session=True)
+            child = subprocess.Popen(command, stdout=out, stderr=out, start_new_session=True, env=env)
             self.children.add(child)
             try:
                 if self.stopping.is_set():
                     os.killpg(child.pid, signal.SIGTERM)
-                return child.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                return 124
+                while True:
+                    left = deadline - time.monotonic()
+                    try:
+                        return child.wait(timeout=max(0, min(left, 5) if cancelled else left))
+                    except subprocess.TimeoutExpired:
+                        if left > 5 and not (cancelled and cancelled.is_set()):
+                            continue
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait()
+                        return 124
             finally:
                 self.children.discard(child)
 
@@ -410,6 +426,24 @@ class Runner:
         queue.note(search_after=stamp(now() + timedelta(days=1 if code else config["refill_every_days"])))
         log("candidates_searched", exit=code, added=added)
 
+    def next(self):
+        """Return the next thing to run: a repository somebody asked for, then the corpus queue."""
+        if self.requests is None and self.connect and time.monotonic() >= self.connect_after:
+            try:
+                self.requests = self.connect(self, log)
+                if self.requests is None:
+                    self.connect = None  # this server is not set up for requests
+            except Exception as error:  # noqa: BLE001 - the corpus queue runs without the site's
+                self.connect_after = time.monotonic() + 600
+                log("requests_off", error=type(error).__name__)
+        try:
+            if self.requests and (job := self.requests.take()):
+                return self.requests.work, job
+        except Exception as error:  # noqa: BLE001 - as above
+            log("requests_failed", error=type(error).__name__)
+        task = self.queue.take()
+        return task and (self.work, *task)
+
     def loop(self, once=False, poll=60):
         queue, jobs = self.queue, self.queue.config["jobs"]
         queue.recover()
@@ -427,8 +461,8 @@ class Runner:
                 if full and not low_disk:
                     log("low_disk")
                 low_disk = full
-                while len(active) < jobs and not full and (task := queue.take()):
-                    active.add(pool.submit(self.work, *task))
+                while len(active) < jobs and not full and (task := self.next()):
+                    active.add(pool.submit(*task))
                 if once and not active:
                     break
                 if active:

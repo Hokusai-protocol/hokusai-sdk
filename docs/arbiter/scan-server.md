@@ -11,6 +11,23 @@ The scan server works through a queue of public repositories without stopping ([
 
 A scan that fails is tried three times, an hour or more apart, and then skipped. After a restart, scans continue from their checkpoints. The queue takes no new scans when less than 40 GB of disk is free.
 
+## Repositories people ask for on the site
+
+When a scan slot is free, the server first asks the site for a public repository somebody requested ([HOK-3738](https://linear.app/hokusai/issue/HOK-3738)). Only then does it go on with the corpus queue. A scan that is already running is not interrupted. The code is `scripts/corpus/site_requests.py`.
+
+1. It claims one repository from the site and renews the claim every 5 minutes. A claim that is not renewed for 30 minutes goes back in the queue.
+2. It checks the limits: public, at most 10 GB, and at least 300 merged PRs in the report's window. The window is the year that ended 30 days ago, up to 2,000 PRs.
+3. It puts the repository on the training or held-out side with the same hash as any other. The repository also joins the end of the corpus queue. Forks and archived repositories get a report but do not join.
+4. It runs `report-scored` with the model the live Check serves. If the repository is in the training or held-out data, or scoring stops at its cap, it builds the report without scores.
+5. It puts the report in the staging bucket under `reports/requests/`. An AWS Lambda function publishes it. The server holds no site or report-store credential.
+6. It tells the site the request is complete, which the site accepts only once the report is public. If it fails, it sends a reason that the site shows.
+
+**Spend.** A report's readings cost at most $6. A day's cost at most $50, counted in UTC on the day each repository was claimed. The $6 is set aside before a claim. When the day has no room left, requests wait in the site's queue until the next day, and the log says `requests_daily_limit`. `requests/spend.json` has the amounts.
+
+**After a restart** the server goes on with the claims it had. After a request ends, its text is deleted. Its readings are kept, so asking again does not pay for them twice.
+
+Requests are on only when `/etc/rework-scan.env` has every name in `REQUIRED` in `site_requests.py`. hokusai-infrastructure writes that file. The log says `requests_off` when a secret is missing, and the server tries again every 10 minutes.
+
 ## Training and held-out repositories
 
 Each repository is put on one side when it enters the queue, before it is scanned. The choice is a hash of its GitHub id and a secret in `queue.json`, so a rename does not change it. One in four is held out.
@@ -49,4 +66,4 @@ The report is also emailed every day. An alarm is raised when no scan has finish
 
 ## Change the version
 
-The server installs one SDK commit, set by `rework_scan_sdk_commit` in hokusai-infrastructure. Changing it replaces the server and keeps the data disk. Finished scans are kept. Unfinished ones start again, so one scan never mixes two versions.
+The server installs one SDK commit and one hokusai-data-pipeline commit (the report scorer), set by `rework_scan_sdk_commit` and `rework_scan_scorer_commit` in hokusai-infrastructure. Changing it replaces the server and keeps the data disk. Finished scans are kept. Unfinished ones start again, so one scan never mixes two versions.
