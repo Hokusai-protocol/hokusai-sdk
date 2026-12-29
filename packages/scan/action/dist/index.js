@@ -15922,7 +15922,7 @@ function runCorpusFeatures(input) {
         const numbers2 = ciNumbersFor(records, ciCaptureFrom);
         const batches = readCiBatches(repoDir, numbers2);
         const result3 = skipCi ? { fetched: 0, deferred: skipCi } : captureRepoCi(entry2.repo, repoDir, batches, input.graphql, log);
-        if (result3.deferred && result3.deferred !== "incomplete_response") skipCi = result3.deferred;
+        if (result3.deferred && result3.deferred !== "incomplete_response" && result3.deferred !== "no_permission") skipCi = result3.deferred;
         const coverage = ciCoverage(batches, ciCaptureFrom, result3.deferred);
         if (coverage.status === "deferred") log(`warn: ${entry2.repo}: deferred CI for ${coverage.pending_prs} PRs (${coverage.reason})`);
         writeCiReceipt(repoDir, coverage, ciCensusHash(batches));
@@ -18564,6 +18564,7 @@ function createGhGraphql(sleep, log, ciDeadline, run = execArgvCommand) {
         const detail = `${stderr}
 ${parsed?.errors?.map((error) => `${error.type ?? ""} ${error.message}`).join("\n") ?? ""}`;
         if (RATE_LIMITED.test(detail) || /HTTP 429/i.test(detail)) throw new CiCaptureDeferred("rate_limited");
+        if (/Resource not accessible by (integration|personal access token)/i.test(detail)) throw new CiCaptureDeferred("no_permission");
         if (result2.timedOut || RETRYABLE.test(detail)) {
           if (performance.now() >= ciDeadline) throw new CiCaptureDeferred("time_budget_exhausted");
           if (attempt2 >= 2) throw new CiCaptureDeferred("retry_exhausted");

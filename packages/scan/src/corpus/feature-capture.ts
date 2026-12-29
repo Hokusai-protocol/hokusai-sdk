@@ -32,7 +32,7 @@ export const EVIDENCE_BATCH_SIZE = 25;
 export const CI_CAPTURE_FROM = '2025-07-01T00:00:00Z';
 
 export type CaptureKind = 'evidence' | 'ci' | 'timeline';
-export type CiDeferralReason = 'retry_exhausted' | 'time_budget_exhausted' | 'rate_limited' | 'incomplete_response';
+export type CiDeferralReason = 'retry_exhausted' | 'time_budget_exhausted' | 'rate_limited' | 'incomplete_response' | 'no_permission';
 
 export class CiCaptureDeferred extends Error {
   constructor(readonly reason: CiDeferralReason) {

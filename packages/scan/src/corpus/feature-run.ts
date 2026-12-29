@@ -270,7 +270,8 @@ export function runCorpusFeatures(input: {
         const numbers = ciNumbersFor(records, ciCaptureFrom);
         const batches = readCiBatches(repoDir, numbers);
         const result: ReturnType<typeof captureRepoCi> = skipCi ? { fetched: 0, deferred: skipCi } : captureRepoCi(entry.repo, repoDir, batches, input.graphql, log);
-        if (result.deferred && result.deferred !== 'incomplete_response') skipCi = result.deferred;
+        // These two are about one repo; the others would stop the next repo as well.
+        if (result.deferred && result.deferred !== 'incomplete_response' && result.deferred !== 'no_permission') skipCi = result.deferred;
         const coverage = ciCoverage(batches, ciCaptureFrom, result.deferred);
         if (coverage.status === 'deferred') log(`warn: ${entry.repo}: deferred CI for ${coverage.pending_prs} PRs (${coverage.reason})`);
         writeCiReceipt(repoDir, coverage, ciCensusHash(batches));

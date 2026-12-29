@@ -255,6 +255,15 @@ describe('optional CI checkpoints', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
+  it('goes on without CI when the token may not read it, and only then', () => {
+    const answer = (message: string) => createGhGraphql(() => {}, () => {}, performance.now() + 60_000, () => ({
+      stdout: JSON.stringify({ data: { repository: { pr1: null } }, errors: [{ type: 'FORBIDDEN', message }] }), stderr: `gh: ${message}`, exitCode: 1, failed: true,
+    }));
+    const capture = (message: string) => { const repoDir = tempDir(); return captureRepoCi('org/repo', repoDir, readCiBatches(repoDir, [1]), answer(message), () => {}); };
+    expect(capture('Resource not accessible by integration')).toEqual({ fetched: 0, deferred: 'no_permission' });
+    expect(() => capture('Something else')).toThrow('GitHub CI request failed');
+  });
+
   it('leaves CI unknown when a page disappears instead of retaining a partial count', () => {
     const repoDir = tempDir();
     const batches = readCiBatches(repoDir, [1]);

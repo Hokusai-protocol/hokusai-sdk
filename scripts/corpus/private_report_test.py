@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,7 +34,7 @@ if mode == "slow": subprocess.run(["sleep", "30"])
 if mode == "refused": sys.exit(2)
 if mode == "cap": sys.exit(4)
 if mode == "broken" or (mode == "flaky" and not seen):
-    (out / "scored-report-state.json").write_text(json.dumps({"steps": {"plan": {"status": "done"}, "ci": {"status": "failed"}}})); sys.exit(3)
+    (out / "scored-report-state.json").write_text(json.dumps({"steps": {"plan": {"status": "done"}, "ci": {"status": "failed"}}})); (out / "ci.log").write_text("Acme/Secret-App: Resource not accessible by integration"); sys.exit(3)
 (out / "scored-report-state.json").write_text(json.dumps({"steps": {}, "scoring": {"rows": 0 if mode == "empty" else 41, "spent_usd": 1}}))
 (out / "report.json").write_text(json.dumps({"schema_version": "arbiter_report/v2", "repo": {"owner": "acme" if mode != "other" else "b", "name": "secret-app"}, "prs": [0] * 43}))
 """
@@ -150,7 +151,10 @@ class PrivateReportTest(unittest.TestCase):
         self.assertEqual((self.scans(), self.fake.did("token")), ([], []))
 
     def test_a_failed_step_is_tried_again(self):
-        self.assertEqual(self.run_job("flaky"), "done")
+        logged = []
+        with unittest.mock.patch.object(pr, "log", lambda event, **facts: logged.append((event, facts))):
+            self.assertEqual(self.run_job("flaky"), "done")
+        self.assertIn(("private_report_step_failed", {"attempt": 1, "step": "ci", "refused_by_github": True}), logged)
         self.assertEqual(len(self.scans()), 2)
 
     def test_no_report_goes_out_without_scores(self):

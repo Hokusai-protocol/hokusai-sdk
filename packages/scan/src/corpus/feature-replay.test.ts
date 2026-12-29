@@ -169,13 +169,13 @@ describe('replay on a real repository', () => {
     expect(runFeatureReplay({ entries, cacheRoot: root, slicePath: slice, outDir: join(work, 'out'), cuts: 1, perCut: 1, io, log: () => {} }).exitCode).toBe(2);
   }, 60_000);
 
-  it('extracts features and labels outcomes after optional CI is deferred', () => {
+  it.each(['retry_exhausted', 'no_permission'] as const)('extracts features and labels outcomes after optional CI is deferred: %s', (reason) => {
     const rows: FeatureRow[] = [];
     const options = {
       entries: [{ repo: 'org/repo', status: 'kept' as const }],
       cacheRoot: root,
       cohortSha256: 'c'.repeat(64),
-      graphql: () => { throw new CiCaptureDeferred('retry_exhausted'); },
+      graphql: () => { throw new CiCaptureDeferred(reason); },
       writeRows: (path: string, captured: readonly FeatureRow[]) => {
         rows.push(...captured);
         writeFileSync(path, gzipSync(captured.map((row) => JSON.stringify(row)).join('\n')));
@@ -198,7 +198,7 @@ describe('replay on a real repository', () => {
     for (const path of [ciOut, manifest]) {
       expect(JSON.parse(readFileSync(path, 'utf8')).repos[0].ci_capture).toMatchObject({
         status: 'deferred',
-        reason: 'retry_exhausted',
+        reason,
         captured_prs: 0,
         pending_prs: records.length,
         pending_batches: 1,
