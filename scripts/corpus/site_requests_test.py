@@ -118,7 +118,7 @@ class RequestsTest(unittest.TestCase):
             os.environ[name] = value
             self.addCleanup(lambda name=name, old=old: os.environ.pop(name) if old is None else os.environ.__setitem__(name, old))
         self.sdk, self.out = sdk, io.StringIO()
-        self.sizes, self.counts = {}, {}
+        self.sizes, self.counts, self.mentions = {}, {}, lambda: True
 
     def start(self, *repos, site=None, **settings):
         self.site = site or FakeSite(repos)
@@ -126,7 +126,7 @@ class RequestsTest(unittest.TestCase):
             runner, {"REPORT_BUCKET": "b", "TINKER_SECRET_ID": "tinker", "SCORER_DIR": "/s", "SCORER_PYTHON": "/p", "MODEL_S3_URI": "s3://m/m.json",
                      "MODEL_SHA256": hashlib.sha256(MODEL).hexdigest()}, log, aws=FakeAws(self.site), site=self.site,
             lookup=lambda repo: {"id": ident(repo), "public": "private" not in repo, "size_kb": self.sizes.get(repo, 1)},
-            count=lambda repo, *_: self.counts.get(repo, 500), add_lookup=record,
+            count=lambda repo, *_: self.counts.get(repo, 500), mentions=lambda: self.mentions(), add_lookup=record,
             settings={"retry_minutes": 0, "publish_minutes": 0, **settings}))
         # The corpus side is recorded, not run.
         self.corpus = []
@@ -228,6 +228,40 @@ class RequestsTest(unittest.TestCase):
         self.site.down = True
         self.loop()
         self.assertEqual([repo for repo, _ in self.corpus], ["corpus/one"])
+
+    def test_nothing_is_claimed_while_the_token_cannot_see_mentions(self):
+        def no_answer():
+            raise RuntimeError
+        for mentions, event in ((lambda: False, "requests_token_cannot_see_mentions"), (no_answer, "requests_token_unchecked")):
+            with self.subTest(event):
+                self.queue.add(f"corpus/{event}", "agent_signals", record)
+                self.mentions = mentions
+                self.start("a/first")
+                self.loop()
+                self.assertEqual((self.site.calls, self.site.waiting, self.calls()), ([], ["a/first"], []))
+                self.assertEqual([repo for repo, _ in self.corpus], [f"corpus/{event}"])
+                self.assertEqual(self.out.getvalue().count(event), 1)
+
+    def test_requests_go_on_once_the_token_passes_and_it_is_not_checked_again(self):
+        answers = [False, True]
+        self.mentions = lambda: answers.pop(0)
+        self.start("a/first", "a/second", token_check_minutes=0)
+        self.loop()
+        self.assertEqual(self.site.waiting, ["a/first", "a/second"])
+        self.loop()
+        self.assertEqual((self.site.waiting, answers), ([], []))
+
+    def test_the_mention_check_reads_githubs_answer(self):
+        gh = self.base / "bin/gh"
+        def pull(nodes):
+            return json.dumps({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": nodes}}}}})
+        for body, code, seen in ((pull([{"__typename": "CrossReferencedEvent"}]), 0, True), (pull([]), 0, False), ("{}", 1, None)):
+            gh.write_text(f"#!/bin/sh\necho '{body}'\nexit {code}\n")
+            gh.chmod(0o755)
+            if seen is None:
+                self.assertRaises(RuntimeError, sr.sees_mentions)
+            else:
+                self.assertIs(sr.sees_mentions(), seen)
 
     def test_logs_never_name_a_repository(self):
         self.start("a/trained", "a/broken", "a/fine")

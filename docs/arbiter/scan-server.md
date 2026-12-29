@@ -28,6 +28,8 @@ When a scan slot is free, the server first asks the site for a public repository
 
 Requests are on only when `/etc/rework-scan.env` has every name in `REQUIRED` in `site_requests.py`. hokusai-infrastructure writes that file. The log says `requests_off` when a secret is missing, and the server tries again every 10 minutes.
 
+**The GitHub token must be a classic token with no scopes.** GitHub leaves PR mentions out, with no error, for some fine-grained tokens. Fixes found through an issue are then missed, and rework rates read too low ([HOK-3751](https://linear.app/hokusai/issue/HOK-3751)). Before the server claims or resumes a request, it checks a public PR that has mentions. If it sees none, the log says `requests_token_cannot_see_mentions`. If GitHub does not answer, it says `requests_token_unchecked`. Either way requests wait in the site's queue, and the server checks again every 10 minutes. The service reads the token only when it starts, so restart it after changing the token.
+
 ## Training and held-out repositories
 
 Each repository is put on one side when it enters the queue, before it is scanned. The choice is a hash of its GitHub id and a secret in `queue.json`, so a rename does not change it. One in four is held out.
