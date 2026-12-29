@@ -63,7 +63,10 @@ if [ -n "$scorer" ]; then
     pip="/opt/rework-scorer/bin/pip install -q --no-cache-dir"
     $pip -r /opt/hokusai-sdk/scripts/corpus/server/scorer-requirements.txt
     $pip --no-deps --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-tinker.txt
-    # Stop here, not on the first request, if the scorer cannot write the prompt it was trained on.
+    # Stop here, not on the first request, if a package is missing. transformers is left out on purpose.
+    missing="$(/opt/rework-scorer/bin/pip check | grep "is not installed" | grep -v "requires transformers," || true)"
+    [ -z "$missing" ] || { echo "$missing" >&2; exit 1; }
+    # The same if the scorer cannot write the prompt it was trained on.
     /opt/rework-scorer/bin/python -W ignore -c "import tinker; from src.arbiter.rework_live.fine_tuned import PromptBuilder; PromptBuilder.load()"
   ' "$scorer"
 fi
