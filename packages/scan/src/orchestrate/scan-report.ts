@@ -179,11 +179,13 @@ export async function runReportScan(target: ScanReportTarget, deps: ScanReportDe
   const stateVersions: ScanStateVersions = { scannerVersion: options.scannerVersion, labellerVersion: SCAN_CONTRACT.labellerVersion, normalizationVersion: SCAN_CONTRACT.normalizationVersion, integrationBranch: target.integrationBranch, config: { horizons: options.horizons ?? [14, 30, 60], attributionConfig: options.attributionConfig ?? {}, staticAnalysis: options.staticAnalysis ?? 'off', features: ['candidate_features/v1', 'historical-evidence/v1'], ...(scorer ? { retrospective: retrospectiveStateConfig(scorer.head, pin && isScoresPin(pin) ? pin.scores_sha256 : null) } : {}) } };
   const cached = options.stateDir ? readScanState(options.stateDir, stateVersions, (sha) => isAncestor(deps.runGit, sha, target.integrationBranch)) : null;
   if (cached?.invalidated) deps.onDiagnostic?.('info: incremental cache invalidated; performing a full rescan');
-  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: windowTo, cursor: cached?.header?.last_seen_merge_sha ?? null, maxPrs: maxPrs + 1 });
+  const enumerated = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from, to: windowTo, cursor: cached?.header?.last_seen_merge_sha ?? null });
+  // The cap counts PRs: commits pushed without one never reach the report, so they take no place.
   let merges = enumerated.merges.map(associate);
-  if (merges.length > maxPrs) { merges = merges.slice(-maxPrs); deps.onDiagnostic?.(`warn: capped report at newest ${maxPrs} PRs`); }
+  const numbered = merges.filter((merge) => merge.prNumber !== null);
+  if (numbered.length > maxPrs) { merges = numbered.slice(-maxPrs); deps.onDiagnostic?.(`warn: capped report at newest ${maxPrs} PRs`); }
   const allLocal = enumerateWindow({ runGit: deps.runGit, branch: evidenceTarget.integrationBranch, from: new Date(0), to: now }).merges.map(associate);
-  const reportMergeShas = new Set(allLocal.filter((merge) => merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(windowTo.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
+  const reportMergeShas = new Set(allLocal.filter((merge) => merge.prNumber !== null && merge.mergedAtEpoch >= Math.floor(from.getTime() / 1000) && merge.mergedAtEpoch <= Math.floor(windowTo.getTime() / 1000)).slice(-maxPrs).map((merge) => merge.mergeSha));
   merges = merges.filter((merge) => reportMergeShas.has(merge.mergeSha));
   const config = resolveAttributionConfig(options.attributionConfig);
   const reportRows = new Map<string, ArbiterReportV1['prs'][number]>();

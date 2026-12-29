@@ -64,6 +64,29 @@ describe('per-PR work a scan no longer does', () => {
   });
 });
 
+describe('the PR cap', () => {
+  it('counts PRs, not commits pushed without one', async () => {
+    const sha = (digit: string) => digit.repeat(40);
+    // Oldest first: three PRs, then more direct pushes than the cap.
+    const subjects = ['Merge pull request #1 from org/a', 'Merge pull request #2 from org/b', 'Merge pull request #3 from org/c', 'push', 'push', 'push'];
+    const runGit = (args: readonly string[]): GitCommandResult => ({
+      stdout: args[0] === 'log' ? subjects.map((subject, i) => `${sha(String(i + 1))}\t${parent} ${head}\t${1780272000 + i * 60}\t${subject}`).join('\n') : '', stderr: '', exitCode: 0,
+    });
+    const now = () => new Date('2026-10-16T00:00:00Z');
+    const draft = await runReportScan({ owner: 'org', repo: 'repo', repoDir: '/nonexistent-repo', integrationBranch: 'develop' }, {
+      runGit, now, labeller: { runGit, now, github: { getPrMetadata: () => null, listCrossReferences: () => [] } },
+      github: {
+        async getRepo() { await Promise.resolve(); return { defaultBranch: 'develop', private: false }; },
+        async getPullRequest(number: number) { await Promise.resolve(); return { number, title: 't', body: null, authorLogin: 'a', authorType: 'User', headRef: 'b', headSha: head, labels: [], mergedAt: '2026-06-01T00:00:00Z' }; },
+        async listPullCommits() { await Promise.resolve(); return ['m']; },
+        async getCheckConclusion() { await Promise.resolve(); return null; },
+      },
+      label: () => [harvestedSurvivalLabelFixture],
+    }, { horizons: [harvestedSurvivalLabelFixture.horizon_days], scannerVersion: '1.0.0', maxPrs: 2 });
+    expect(draft.prs.map((pr) => pr.pr_number).sort()).toEqual([2, 3]);
+  });
+});
+
 describe('a window that ends before the clock', () => {
   it('reports only PRs old enough, and still dates outcomes from the clock', async () => {
     const recent = 'e'.repeat(40);

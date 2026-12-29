@@ -1,10 +1,13 @@
 #!/bin/bash
 # Install the scan server's software on Ubuntu 24.04 (HOK-3725). Run as root:
-#   install.sh <sdk commit>
+#   install.sh <sdk commit> [hokusai-data-pipeline commit]
+# With the second commit it also installs the report scorer, which requests from the site need (HOK-3738).
 # It starts nothing: the service also needs /data/scan/queue.json and /etc/rework-scan.env.
 set -euo pipefail
 commit="$1"
+scorer="${2:-}"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "Pass a full commit hash" >&2; exit 2; }
+[[ -z "$scorer" || "$scorer" =~ ^[0-9a-f]{40}$ ]] || { echo "Pass a full commit hash for the scorer" >&2; exit 2; }
 
 NODE=22.22.2 GH=2.108.0 PNPM=10.11.0
 case "$(uname -m)" in
@@ -47,6 +50,23 @@ runuser -u scan -- bash -euo pipefail -c '
   pnpm --filter @hokusai/core build
   pnpm --filter @hokusai/scan build
 ' "$commit"
+
+if [ -n "$scorer" ]; then
+  apt-get install -qy --no-install-recommends python3-venv
+  install -d -o scan -g scan /opt/hokusai-data-pipeline /opt/rework-scorer
+  runuser -u scan -- bash -euo pipefail -c '
+    cd /opt/hokusai-data-pipeline
+    [ -d .git ] || git init -q
+    git fetch -q --depth 1 https://github.com/Hokusai-protocol/hokusai-data-pipeline "$0"
+    git checkout -qf "$0"
+    python3 -m venv /opt/rework-scorer
+    pip="/opt/rework-scorer/bin/pip install -q --no-cache-dir"
+    $pip -r /opt/hokusai-sdk/scripts/corpus/server/scorer-requirements.txt
+    $pip --no-deps --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-tinker.txt
+    # Stop here, not on the first request, if the scorer cannot write the prompt it was trained on.
+    /opt/rework-scorer/bin/python -W ignore -c "import tinker; from src.arbiter.rework_live.fine_tuned import PromptBuilder; PromptBuilder.load()"
+  ' "$scorer"
+fi
 
 if [ -d /run/systemd/system ]; then
   install -m 0644 /opt/hokusai-sdk/scripts/corpus/server/*.service /opt/hokusai-sdk/scripts/corpus/server/*.timer /etc/systemd/system/
