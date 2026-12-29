@@ -203,6 +203,8 @@ export function createGhGraphql(
       if (ciDeadline !== undefined) {
         const detail = `${stderr}\n${parsed?.errors?.map((error) => `${error.type ?? ''} ${error.message}`).join('\n') ?? ''}`;
         if (RATE_LIMITED.test(detail) || /HTTP 429/i.test(detail)) throw new CiCaptureDeferred('rate_limited');
+        // A GitHub App may read check runs but not commit statuses. CI is optional, so go on without it.
+        if (/Resource not accessible by (integration|personal access token)/i.test(detail)) throw new CiCaptureDeferred('no_permission');
         if (result.timedOut || RETRYABLE.test(detail)) {
           if (performance.now() >= ciDeadline) throw new CiCaptureDeferred('time_budget_exhausted');
           if (attempt >= 2) throw new CiCaptureDeferred('retry_exhausted');
