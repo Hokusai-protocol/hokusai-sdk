@@ -10,6 +10,7 @@ job publishes it: this server holds no site or report-store credential.
   set aside before a repository is claimed, so the day's limit is never passed.
 - Where the model may not score, or stops at the cap, the report goes out without scores. The
   reason is never published or logged with a name.
+- Nothing is claimed while the GitHub token cannot see PR mentions. Requests wait on the site.
 - A restart picks its claims up again. Readings already paid for are kept.
 
 Logs carry counts and codes, never a repository name.
@@ -42,6 +43,7 @@ SETTINGS = {
     "retry_minutes": 5,
     "renew_minutes": 5,
     "publish_minutes": 30,
+    "token_check_minutes": 10,
 }
 ROSTER = "fixtures/arbiter/corpus/hok-3627-candidate-roster.json"
 REQUIRED = ("REQUESTS_URL", "REQUESTS_TOKEN_SECRET_ID", "TINKER_SECRET_ID", "MODEL_S3_URI", "MODEL_SHA256",
@@ -87,6 +89,24 @@ def merged_prs(repo, start, end):
     query = f"repo:{repo} is:pr is:merged merged:{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}"
     found = gh_json("graphql", "-f", "query=query($q:String!){search(query:$q,type:ISSUE,first:1){issueCount}}", "-f", f"q={query}")
     return found["data"]["search"]["issueCount"]
+
+
+# The PR that the corpus scans check too (MENTIONS_PROBE in packages/scan/src/corpus/label.ts).
+MENTIONS_QUERY = """query{repository(owner:"facebook",name:"react"){pullRequest(number:13968){
+timelineItems(itemTypes:[CROSS_REFERENCED_EVENT],first:1){nodes{__typename}}}}}"""
+
+
+def sees_mentions():
+    """Whether the GitHub token can see PR mentions, checked on a public PR with dozens of them.
+
+    GitHub leaves mentions out, with no error, for some fine-grained tokens. A report made with
+    one misses every fix found through an issue, and its rework rate is too low (HOK-3751).
+    Raises when GitHub does not answer. It makes one call, because the corpus queue waits for it.
+    """
+    result = subprocess.run(["gh", "api", "graphql", "-f", f"query={MENTIONS_QUERY}"], capture_output=True, text=True, check=False, timeout=60)
+    if result.returncode != 0:
+        raise RuntimeError("GitHub did not answer")
+    return bool(json.loads(result.stdout)["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"])
 
 
 class Site:
@@ -135,14 +155,15 @@ class Aws:
 class Requests:
     """Claims requested repositories and sees each one through to its end."""
 
-    def __init__(self, runner, env, log, *, aws=None, site=None, lookup=repository, count=merged_prs, add_lookup=None, settings=None):
+    def __init__(self, runner, env, log, *, aws=None, site=None, lookup=repository, count=merged_prs, mentions=sees_mentions, add_lookup=None, settings=None):
         self.runner, self.env, self.log = runner, env, log
         self.settings = {**SETTINGS, **(settings or {})}
         self.root = runner.queue.root / "requests"
         self.root.mkdir(exist_ok=True, mode=0o700)
         self.aws = aws or Aws()
         self.site = site or Site(env["REQUESTS_URL"], self.aws.secret(env["REQUESTS_TOKEN_SECRET_ID"]))
-        self.lookup, self.count, self.add_lookup = lookup, count, add_lookup
+        self.lookup, self.count, self.mentions, self.add_lookup = lookup, count, mentions, add_lookup
+        self.mentions_seen, self.mentions_after = False, 0
         self.lock = threading.Lock()
         self.model = self._model()
         # Work a stopped process left. It goes on under the same claim.
@@ -194,8 +215,22 @@ class Requests:
 
     # ------------------------------------------------------------------ the claim
 
+    def _token_works(self):
+        """Check the token until it passes once. The service reads it only when it starts."""
+        if not self.mentions_seen and time.monotonic() >= self.mentions_after:
+            self.mentions_after = time.monotonic() + self.settings["token_check_minutes"] * 60
+            try:
+                self.mentions_seen = self.mentions()
+                if not self.mentions_seen:
+                    self.log("requests_token_cannot_see_mentions")
+            except Exception as error:  # noqa: BLE001 - no answer is not a pass
+                self.log("requests_token_unchecked", error=type(error).__name__)
+        return self.mentions_seen
+
     def take(self):
         """Return the next job, or None. A site that is down never stops the corpus queue."""
+        if not self._token_works():
+            return None
         while self.left:
             path = self.left.pop(0)
             job = json.loads(path.read_text())
