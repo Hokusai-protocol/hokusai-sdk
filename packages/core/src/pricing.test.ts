@@ -274,7 +274,33 @@ describe('computeActualCostUsd', () => {
   });
 });
 
-describe('OpenAI price table (pricing page, 2026-11-04)', () => {
+describe('current Claude models (pricing page, 2026-12-30)', () => {
+  it.each([
+    ['claude-fable-5-2', 8, 40, 0.2, 10],
+    ['claude-opus-5-6', 4, 20, 0.2, 5],
+    ['claude-sonnet-5-6', 2, 10, 0.1, 2.5],
+    ['claude-sonnet-5-5', 2, 10, 0.1, 2.5],
+    ['claude-haiku-5-5', 0.1, 0.5, 0.01, 0.125],
+  ])('prices %s', (model, input, output, cacheRead, cacheWrite) => {
+    const tokens = { model, inputTokens: 0, outputTokens: 0 };
+    expect(computeActualCostUsd({ ...tokens, inputTokens: 1_000_000 })).toBe(input);
+    expect(computeActualCostUsd({ ...tokens, outputTokens: 1_000_000 })).toBe(output);
+    expect(computeActualCostUsd({ ...tokens, cacheReadTokens: 1_000_000 })).toBe(cacheRead);
+    expect(computeActualCostUsd({ ...tokens, cacheCreationTokens: 1_000_000 })).toBe(cacheWrite);
+  });
+
+  it('bills a Haiku 5.5 request over 100K prompt tokens at the higher rates', () => {
+    const usage = { model: 'claude-haiku-5-5', inputTokens: 60_000, cacheReadTokens: 20_000, outputTokens: 0 };
+    // Exactly 100K: base rates.
+    expect(computeActualCostUsd({ ...usage, cacheCreationTokens: 20_000, requestScoped: true })).toBe(0.0087);
+    // 110K: 60K * $0.50 + 20K * $0.05 + 30K * $0.625.
+    expect(computeActualCostUsd({ ...usage, cacheCreationTokens: 30_000, requestScoped: true })).toBe(0.04975);
+    // A session total cannot be split into requests: base rates.
+    expect(computeActualCostUsd({ ...usage, cacheCreationTokens: 30_000 })).toBe(0.00995);
+  });
+});
+
+describe('OpenAI price table (pricing page, 2026-12-30)', () => {
   it('prices the HOK-3412 spike session on gpt-6.1-sol at the per-model cached rate', () => {
     // 12,634 uncached input + 26,624 cached + 118 output; cached is 0.05x input.
     expect(
@@ -328,13 +354,13 @@ describe('OpenAI price table (pricing page, 2026-11-04)', () => {
   });
 
   it('prices the newly listed models', () => {
-    for (const model of ['gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.1', 'gpt-5-nano', 'o3-pro']) {
+    for (const model of ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.1', 'gpt-5-nano', 'o3-pro']) {
       expect(computeActualCostUsd({ model, inputTokens: 1000, outputTokens: 1000 }), model).toBeGreaterThan(0);
     }
   });
 });
 
-describe('OpenAI Fast tier (pricing page, 2026-11-25)', () => {
+describe('OpenAI Fast tier (pricing page, 2026-12-30)', () => {
   const usage = {
     inputTokens: 1_000_000,
     outputTokens: 1_000_000,
@@ -365,14 +391,14 @@ describe('OpenAI Fast tier (pricing page, 2026-11-25)', () => {
         serviceTier: 'fast',
       }),
     ).toBe(12.1);
-    // gpt-5.6-sol Fast: $8 input, $0.80 cached, $40 output.
+    // gpt-5.6-sol Fast: $10 input, $1 cached, $60 output.
     expect(
       computeActualCostUsd({
         model: 'gpt-5.6-sol',
         ...usage,
         serviceTier: 'fast',
       }),
-    ).toBe(48.8);
+    ).toBe(71);
   });
 
   it('doubles the long-context rates too', () => {

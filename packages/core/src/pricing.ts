@@ -13,9 +13,12 @@
  */
 
 /** ISO date the price table below was last verified against Anthropic pricing. */
-export const ANTHROPIC_MODEL_PRICING_AS_OF = '2026-11-16';
+export const ANTHROPIC_MODEL_PRICING_AS_OF = '2026-12-30';
 
-/** Rates above a prompt-size threshold (OpenAI: more than 272K input tokens). */
+/**
+ * Rates above a prompt-size threshold (OpenAI: more than 272K input tokens;
+ * Claude Haiku 5.5: more than 100K).
+ */
 export interface LongContextPrice {
   /** Requests with more input tokens than this (cached included) use these rates. */
   thresholdInputTokens: number;
@@ -23,6 +26,8 @@ export interface LongContextPrice {
   outputPerMTokUsd: number;
   /** `null`: the model has no cached-input rate in this tier. */
   cachedInputPerMTokUsd?: number | null;
+  /** Absent or `null`: cache writes in this tier are unpriced. */
+  cacheWritePerMTokUsd?: number | null;
 }
 
 export interface ModelPrice {
@@ -64,7 +69,17 @@ export const CACHE_READ_INPUT_MULTIPLIER = 0.1;
  * {@link resolveModelPrice}, so only base ids need entries here.
  */
 export const ANTHROPIC_MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
+  'claude-fable-5-2': {
+    inputPerMTokUsd: 8,
+    outputPerMTokUsd: 40,
+    cachedInputPerMTokUsd: 0.2,
+  },
   'claude-fable-5': { inputPerMTokUsd: 10, outputPerMTokUsd: 50 },
+  'claude-opus-5-6': {
+    inputPerMTokUsd: 4,
+    outputPerMTokUsd: 20,
+    cachedInputPerMTokUsd: 0.2,
+  },
   'claude-opus-5-5': {
     inputPerMTokUsd: 4,
     outputPerMTokUsd: 20,
@@ -75,13 +90,36 @@ export const ANTHROPIC_MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
   'claude-opus-4-8': { inputPerMTokUsd: 5, outputPerMTokUsd: 25 },
   'claude-opus-4-7': { inputPerMTokUsd: 5, outputPerMTokUsd: 25 },
   'claude-opus-4-6': { inputPerMTokUsd: 5, outputPerMTokUsd: 25 },
+  'claude-sonnet-5-6': {
+    inputPerMTokUsd: 2,
+    outputPerMTokUsd: 10,
+    cachedInputPerMTokUsd: 0.1,
+  },
+  'claude-sonnet-5-5': {
+    inputPerMTokUsd: 2,
+    outputPerMTokUsd: 10,
+    cachedInputPerMTokUsd: 0.1,
+  },
   'claude-sonnet-5': { inputPerMTokUsd: 2, outputPerMTokUsd: 10 },
   'claude-sonnet-4-6': { inputPerMTokUsd: 3, outputPerMTokUsd: 15 },
+  // Prompts over 100K tokens (cache reads and writes included) cost 5x.
+  'claude-haiku-5-5': {
+    inputPerMTokUsd: 0.1,
+    outputPerMTokUsd: 0.5,
+    cachedInputPerMTokUsd: 0.01,
+    longContext: {
+      thresholdInputTokens: 100_000,
+      inputPerMTokUsd: 0.5,
+      outputPerMTokUsd: 2.5,
+      cachedInputPerMTokUsd: 0.05,
+      cacheWritePerMTokUsd: 0.625,
+    },
+  },
   'claude-haiku-4-5': { inputPerMTokUsd: 1, outputPerMTokUsd: 5 },
 };
 
 /** ISO date the OpenAI table was last verified against the pricing page. */
-export const OPENAI_MODEL_PRICING_AS_OF = '2026-11-04';
+export const OPENAI_MODEL_PRICING_AS_OF = '2026-12-30';
 
 /**
  * OpenAI service tiers this table can price. `standard` is the table itself.
@@ -95,7 +133,7 @@ export type OpenAiServiceTier = 'standard' | 'fast';
 export const OPENAI_FAST_TIER_MULTIPLIER = 2;
 
 /** ISO date the Fast tier rates were verified against the pricing page. */
-export const OPENAI_SERVICE_TIER_PRICING_AS_OF = '2026-11-25';
+export const OPENAI_SERVICE_TIER_PRICING_AS_OF = '2026-12-30';
 
 /**
  * Models whose Fast rates were checked against the page and equal 2x Standard.
@@ -103,6 +141,9 @@ export const OPENAI_SERVICE_TIER_PRICING_AS_OF = '2026-11-25';
  * or at an assumed multiple.
  */
 export const OPENAI_FAST_TIER_MODELS: readonly string[] = [
+  'gpt-6.3-astra',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
   'gpt-6-astra',
   'gpt-6.1-sol',
   'gpt-6.1-terra',
@@ -131,9 +172,9 @@ function openAiLong(
 
 /**
  * OpenAI pricing source, Standard tier:
- * https://developers.openai.com/api/docs/pricing (read 2026-11-04).
+ * https://developers.openai.com/api/docs/pricing (read 2026-12-30).
  * Fast (formerly Priority) is priced as a multiple of these rows for the models
- * in `OPENAI_FAST_TIER_MODELS` (read 2026-11-25). Batch / Flex / Ultrafast are
+ * in `OPENAI_FAST_TIER_MODELS` (read 2026-12-30). Batch / Flex / Ultrafast are
  * not represented: a usage source that knows its tier must leave those unpriced.
  * Regional and FedRAMP uplifts are out of scope.
  *
@@ -146,12 +187,34 @@ function openAiLong(
  * - `longContext` (more than 272K input tokens) applies per request only (see
  *   `TokenCostInput.requestScoped`).
  *
- * Rows not on the current page (`gpt-5-codex`, `codex-mini-latest`,
- * `gpt-4-turbo`, `o1*`, `o3-mini`, `o4-mini`) keep their earlier per-model
- * pages' rates and the legacy cache multipliers. `codex-auto-review` is not on
+ * Rows not on the current page (the retired `gpt-5`, `gpt-5-mini`,
+ * `gpt-5-nano`, `gpt-5-pro`, `gpt-5-codex`, `codex-mini-latest`, `gpt-4-turbo`,
+ * `o1*`, `o3*` and `o4-mini`, and the deprecated `gpt-5.3-codex`) keep the last
+ * published rates so past usage stays priced. `codex-auto-review` is not on
  * the page and is deliberately unpriced.
  */
 export const OPENAI_MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
+  'gpt-6.3-astra': {
+    inputPerMTokUsd: 8,
+    cachedInputPerMTokUsd: 0.4,
+    outputPerMTokUsd: 40,
+    cacheWritePerMTokUsd: null,
+    longContext: openAiLong(16, 0.8, 60),
+  },
+  'gpt-6.2-astra': {
+    inputPerMTokUsd: 8,
+    cachedInputPerMTokUsd: 0.4,
+    outputPerMTokUsd: 40,
+    cacheWritePerMTokUsd: null,
+    longContext: openAiLong(16, 0.8, 60),
+  },
+  'gpt-6.2-sol': {
+    inputPerMTokUsd: 2,
+    cachedInputPerMTokUsd: 0.1,
+    outputPerMTokUsd: 10,
+    cacheWritePerMTokUsd: null,
+    longContext: openAiLong(4, 0.2, 15),
+  },
   'gpt-6-astra': {
     inputPerMTokUsd: 10,
     cachedInputPerMTokUsd: 1,
@@ -187,13 +250,12 @@ export const OPENAI_MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
     cacheWritePerMTokUsd: null,
     longContext: openAiLong(0.2, 0.02, 0.75),
   },
-  // Promotional pricing "until 2026-11-30": re-verify after then.
   'gpt-5.6-sol': {
-    inputPerMTokUsd: 4,
-    cachedInputPerMTokUsd: 0.4,
-    outputPerMTokUsd: 20,
+    inputPerMTokUsd: 5,
+    cachedInputPerMTokUsd: 0.5,
+    outputPerMTokUsd: 30,
     cacheWritePerMTokUsd: null,
-    longContext: openAiLong(8, 0.8, 30),
+    longContext: openAiLong(10, 1, 45),
   },
   'gpt-5.6-terra': {
     inputPerMTokUsd: 2,
@@ -492,7 +554,7 @@ export const MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
 };
 
 /** ISO date the merged multi-provider price table was last verified. */
-export const MODEL_PRICING_AS_OF = '2026-11-16';
+export const MODEL_PRICING_AS_OF = '2026-12-30';
 
 const COMPACT_DATE_SUFFIX = /-\d{8}$/;
 const DASHED_DATE_SUFFIX = /-\d{4}-\d{2}-\d{2}$/;
@@ -675,8 +737,9 @@ export function appliedRates(
         CACHE_READ_INPUT_MULTIPLIER,
         false,
       ),
-      // Long-context cache writes share the TTL ambiguity: never priced.
-      cacheWrite: undefined,
+      // OpenAI long-context cache writes share the TTL ambiguity, so those
+      // rows set no rate and stay unpriced.
+      cacheWrite: long.cacheWritePerMTokUsd ?? undefined,
     };
   }
   return {
