@@ -8447,7 +8447,17 @@ function deriveTaskDescriptor(input) {
 var CACHE_WRITE_INPUT_MULTIPLIER = 1.25;
 var CACHE_READ_INPUT_MULTIPLIER = 0.1;
 var ANTHROPIC_MODEL_PRICING = {
+  "claude-fable-5-2": {
+    inputPerMTokUsd: 8,
+    outputPerMTokUsd: 40,
+    cachedInputPerMTokUsd: 0.2
+  },
   "claude-fable-5": { inputPerMTokUsd: 10, outputPerMTokUsd: 50 },
+  "claude-opus-5-6": {
+    inputPerMTokUsd: 4,
+    outputPerMTokUsd: 20,
+    cachedInputPerMTokUsd: 0.2
+  },
   "claude-opus-5-5": {
     inputPerMTokUsd: 4,
     outputPerMTokUsd: 20,
@@ -8458,12 +8468,38 @@ var ANTHROPIC_MODEL_PRICING = {
   "claude-opus-4-8": { inputPerMTokUsd: 5, outputPerMTokUsd: 25 },
   "claude-opus-4-7": { inputPerMTokUsd: 5, outputPerMTokUsd: 25 },
   "claude-opus-4-6": { inputPerMTokUsd: 5, outputPerMTokUsd: 25 },
+  "claude-sonnet-5-6": {
+    inputPerMTokUsd: 2,
+    outputPerMTokUsd: 10,
+    cachedInputPerMTokUsd: 0.1
+  },
+  "claude-sonnet-5-5": {
+    inputPerMTokUsd: 2,
+    outputPerMTokUsd: 10,
+    cachedInputPerMTokUsd: 0.1
+  },
   "claude-sonnet-5": { inputPerMTokUsd: 2, outputPerMTokUsd: 10 },
   "claude-sonnet-4-6": { inputPerMTokUsd: 3, outputPerMTokUsd: 15 },
+  // Prompts over 100K tokens (cache reads and writes included) cost 5x.
+  "claude-haiku-5-5": {
+    inputPerMTokUsd: 0.1,
+    outputPerMTokUsd: 0.5,
+    cachedInputPerMTokUsd: 0.01,
+    longContext: {
+      thresholdInputTokens: 1e5,
+      inputPerMTokUsd: 0.5,
+      outputPerMTokUsd: 2.5,
+      cachedInputPerMTokUsd: 0.05,
+      cacheWritePerMTokUsd: 0.625
+    }
+  },
   "claude-haiku-4-5": { inputPerMTokUsd: 1, outputPerMTokUsd: 5 }
 };
 var OPENAI_FAST_TIER_MULTIPLIER = 2;
 var OPENAI_FAST_TIER_MODELS = [
+  "gpt-6.3-astra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
   "gpt-6-astra",
   "gpt-6.1-sol",
   "gpt-6.1-terra",
@@ -8483,6 +8519,27 @@ function openAiLong(inputPerMTokUsd, cachedInputPerMTokUsd, outputPerMTokUsd) {
   };
 }
 var OPENAI_MODEL_PRICING = {
+  "gpt-6.3-astra": {
+    inputPerMTokUsd: 8,
+    cachedInputPerMTokUsd: 0.4,
+    outputPerMTokUsd: 40,
+    cacheWritePerMTokUsd: null,
+    longContext: openAiLong(16, 0.8, 60)
+  },
+  "gpt-6.2-astra": {
+    inputPerMTokUsd: 8,
+    cachedInputPerMTokUsd: 0.4,
+    outputPerMTokUsd: 40,
+    cacheWritePerMTokUsd: null,
+    longContext: openAiLong(16, 0.8, 60)
+  },
+  "gpt-6.2-sol": {
+    inputPerMTokUsd: 2,
+    cachedInputPerMTokUsd: 0.1,
+    outputPerMTokUsd: 10,
+    cacheWritePerMTokUsd: null,
+    longContext: openAiLong(4, 0.2, 15)
+  },
   "gpt-6-astra": {
     inputPerMTokUsd: 10,
     cachedInputPerMTokUsd: 1,
@@ -8518,13 +8575,12 @@ var OPENAI_MODEL_PRICING = {
     cacheWritePerMTokUsd: null,
     longContext: openAiLong(0.2, 0.02, 0.75)
   },
-  // Promotional pricing "until 2026-11-30": re-verify after then.
   "gpt-5.6-sol": {
-    inputPerMTokUsd: 4,
-    cachedInputPerMTokUsd: 0.4,
-    outputPerMTokUsd: 20,
+    inputPerMTokUsd: 5,
+    cachedInputPerMTokUsd: 0.5,
+    outputPerMTokUsd: 30,
     cacheWritePerMTokUsd: null,
-    longContext: openAiLong(8, 0.8, 30)
+    longContext: openAiLong(10, 1, 45)
   },
   "gpt-5.6-terra": {
     inputPerMTokUsd: 2,
@@ -8808,7 +8864,7 @@ var MODEL_PRICING = {
   ...OPENAI_MODEL_PRICING,
   ...GOOGLE_MODEL_PRICING
 };
-var MODEL_PRICING_AS_OF = "2026-11-16";
+var MODEL_PRICING_AS_OF = "2026-12-30";
 var COMPACT_DATE_SUFFIX = /-\d{8}$/;
 var DASHED_DATE_SUFFIX = /-\d{4}-\d{2}-\d{2}$/;
 var GEMINI_STABLE_SUFFIX = /-001$/;
@@ -8892,8 +8948,9 @@ function appliedRates(model, price, promptTokens, requestScoped) {
         CACHE_READ_INPUT_MULTIPLIER,
         false
       ),
-      // Long-context cache writes share the TTL ambiguity: never priced.
-      cacheWrite: void 0
+      // OpenAI long-context cache writes share the TTL ambiguity, so those
+      // rows set no rate and stay unpriced.
+      cacheWrite: long.cacheWritePerMTokUsd ?? void 0
     };
   }
   return {

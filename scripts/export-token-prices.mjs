@@ -58,12 +58,7 @@ const models = Object.fromEntries(
         model,
         {
           ...rates(model, price),
-          as_of: [
-            'gpt-5.6-terra',
-            'gpt-5.3-codex',
-            'gpt-5.6-sol',
-            'kimi-k3.1-pro',
-          ].includes(model)
+          as_of: ['gpt-5.3-codex', 'kimi-k3.1-pro'].includes(model)
             ? '2026-11-16'
             : asOf,
           source:
